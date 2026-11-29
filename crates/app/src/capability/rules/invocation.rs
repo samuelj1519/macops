@@ -651,6 +651,14 @@ pub fn manual_frontmatter(bytes: &[u8]) -> Result<bool> {
     }
 }
 
+pub(crate) fn skill_version(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let frontmatter = parts(MetadataKind::Frontmatter, text).ok()?;
+    let fields = yaml::parse(frontmatter.yaml.as_bytes()).ok()?;
+    let version = fields.pointer("/metadata/version")?.as_str()?;
+    crate::policy::operation::manifest::valid_version(version).then(|| version.to_owned())
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/invocation_policy.rs"]
 mod tests;

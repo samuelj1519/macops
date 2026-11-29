@@ -973,8 +973,11 @@ impl Browser {
                     Ok(value) => {
                         self.reload_detail(ctx, session);
                         let rows = value["results"].as_array().map_or(&[][..], Vec::as_slice);
-                        self.notice =
-                            crate::skills::portfolio::batch_text(rows, presentation::table_width());
+                        self.notice = crate::skills::portfolio::batch_text(
+                            rows,
+                            presentation::table_width(),
+                            false,
+                        );
                     }
                     Err(error) => self.notice = crate::output::error_text(&error),
                 }
@@ -1109,14 +1112,19 @@ impl Browser {
         let label = operation_label(action);
         self.refresh(ctx, session);
         self.notice = match result {
-            Ok(value) if value["status"] == "current" => "已是目标版本。".into(),
-            Ok(value) if value["status"] == "changed" => format!("{label}结果 已完成"),
             Ok(value) => {
                 let receipt = value.get("journal").unwrap_or(&value);
-                let mut notice = format!(
-                    "{label}结果 {}",
-                    crate::output::phase_text(receipt["phase"].as_str().unwrap_or_default())
-                );
+                let mut notice = match value["status"].as_str() {
+                    Some("current") => "已是目标版本。".into(),
+                    Some("changed") => format!("{label}结果 已完成"),
+                    _ => format!(
+                        "{label}结果 {}",
+                        crate::output::phase_text(receipt["phase"].as_str().unwrap_or_default())
+                    ),
+                };
+                if let Some(version) = crate::operations::result_version(ctx, &value) {
+                    let _ = write!(notice, "\n当前版本 {}", sanitize(&version, false));
+                }
                 if let Some(hint) = crate::output::recovery_hint(&value) {
                     let _ = write!(notice, "\n{hint}");
                 }

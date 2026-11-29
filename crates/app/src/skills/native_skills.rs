@@ -1163,9 +1163,15 @@ fn finish(ctx: &Context, store: &Store, journal: &mut Journal, frozen: &Frozen) 
         journal.message = error.code;
         store.save(journal)?;
     }
-    Ok(
-        json!({"backend":"rust","journal":journal,"deliveryStage":progress.stage,"sharedCanonical":disk::payload(ctx,&frozen.recipe.install_name)?}),
-    )
+    let payload = disk::payload(ctx, &frozen.recipe.install_name)?;
+    let mut value = json!({"backend":"rust","journal":journal,"deliveryStage":progress.stage,"sharedCanonical":payload});
+    if journal.phase == Phase::Succeeded
+        && matches!(journal.plan.action, Action::Install | Action::Upgrade)
+        && let Some(version) = capability_local::skill_version(&payload)
+    {
+        value["currentVersion"] = json!(version);
+    }
+    Ok(value)
 }
 fn persist_recipe(ctx: &Context, frozen: &Frozen) -> Result<()> {
     disk::write_new(
@@ -2041,6 +2047,11 @@ impl SharedMaintenance {
             }
             disk::same(actual, &expected)?;
         }
+        let names = self
+            .members
+            .iter()
+            .map(|(_, next)| next.install_name.clone())
+            .collect::<Vec<_>>();
         let mut writes = false;
         for (old, mut next) in self.members {
             let actual = current
@@ -2059,7 +2070,13 @@ impl SharedMaintenance {
             }
             writes = true;
         }
-        Ok(json!({"status":if writes {"changed"} else {"current"}}))
+        let version = (self.action == Action::Upgrade)
+            .then(|| common_version(names.iter().map(|name| installed_version(ctx, name))))
+            .flatten();
+        Ok(with_current_version(
+            json!({"status":if writes {"changed"} else {"current"}}),
+            version,
+        ))
     }
 }
 
@@ -2183,9 +2200,10 @@ fn upgrade_recipe(
     let generated = policy::generated(&recipe);
     if generated && revision.is_none() && recipe.source.tracking_ref.is_none() {
         verify_managed_skill(ctx, &recipe)?;
-        return Ok(
+        return Ok(with_current_version(
             json!({"name":recipe.install_name,"repository":recipe.source.repository,"status":"fixed-version"}),
-        );
+            installed_version(ctx, &recipe.install_name),
+        ));
     }
     let was_tracking = recipe.source.tracking_ref.is_some();
     let mut recipe = resolve_upgrade(ctx, recipe, revision)?;
@@ -2197,7 +2215,10 @@ fn upgrade_recipe(
         && was_tracking == recipe.source.tracking_ref.is_some()
     {
         verify_managed_skill(ctx, &recipe)?;
-        return Ok(json!({"name":recipe.install_name,"status":"up-to-date"}));
+        return Ok(with_current_version(
+            json!({"name":recipe.install_name,"status":"up-to-date"}),
+            installed_version(ctx, &recipe.install_name),
+        ));
     }
     if generated && !dry {
         crate::operations::confirm(
@@ -2218,6 +2239,24 @@ fn upgrade_recipe(
         yes,
         InputFence::default(),
     )
+}
+
+fn installed_version(ctx: &Context, name: &str) -> Option<String> {
+    capability_local::skill_version(&disk::payload(ctx, name).ok()?)
+}
+
+fn common_version(mut versions: impl Iterator<Item = Option<String>>) -> Option<String> {
+    let first = versions.next()??;
+    versions
+        .all(|other| other.as_ref() == Some(&first))
+        .then_some(first)
+}
+
+fn with_current_version(mut value: Value, version: Option<String>) -> Value {
+    if let Some(version) = version {
+        value["currentVersion"] = json!(version);
+    }
+    value
 }
 
 fn verify_managed_skill(ctx: &Context, recipe: &Recipe) -> Result<()> {
@@ -2383,15 +2422,14 @@ pub(crate) fn native_info(ctx: &Context, key: &str) -> Result<Option<Value>> {
     else {
         return Ok(None);
     };
-    if !matches!(
-        package.provider,
-        Provider::CapabilityObserved {
-            capability: CapabilityKind::SkillsCli,
-            ..
-        }
-    ) {
+    let Provider::CapabilityObserved {
+        capability: CapabilityKind::SkillsCli,
+        payload,
+        ..
+    } = &package.provider
+    else {
         return Ok(None);
-    }
+    };
     let (_, observation) = observation(&package)?;
     let (_, book) = load_book(ctx)?;
     let recipe = book.recipes.iter().find(|r| r.install_name == package.name);
@@ -2400,10 +2438,19 @@ pub(crate) fn native_info(ctx: &Context, key: &str) -> Result<Option<Value>> {
         .get("recipe")
         .cloned()
         .or(recipe.map(recipe_summary).transpose()?);
-    Ok(Some(
+    let version = if matches!(
+        &observation,
+        Observation::CapabilityPack { pack: Some(_), .. }
+    ) {
+        capability_local::skill_version(payload)
+    } else {
+        None
+    };
+    Ok(Some(with_current_version(
         json!({"package":package,"observation":observation,"recipe":summary,
         "delivery":delivery,"owner":"skills-cli","loaded":"unknown","persistentWrites":false}),
-    ))
+        version,
+    )))
 }
 fn delivery_summary(
     ctx: &Context,
@@ -2796,7 +2843,14 @@ fn outdated(ctx: &Context, name: Option<&str>, only: &[String]) -> Result<Value>
     let native_rows = policy::registry(scoped_files::regular(&disk::lock_path(ctx))?.as_deref())?;
     let results = recipes
         .iter()
-        .map(|recipe| cached_row(ctx, recipe, &cache, &native_rows))
+        .map(|recipe| {
+            let row = cached_row(ctx, recipe, &cache, &native_rows)?;
+            let version = native_rows
+                .contains_key(&recipe.install_name)
+                .then(|| installed_version(ctx, &recipe.install_name))
+                .flatten();
+            Ok(with_current_version(row, version))
+        })
         .collect::<Result<Vec<_>>>()?;
     let incomplete = results
         .iter()
@@ -2827,7 +2881,10 @@ fn unconfigured_outdated(ctx: &Context, name: Option<&str>, only: &[String]) -> 
         {
             continue;
         }
-        resources.push(json!({"id":id,"native_id":native_id,"name":native_id,"status":"unknown","reason":"recipe_required"}));
+        resources.push(with_current_version(
+            json!({"id":id,"native_id":native_id,"name":native_id,"status":"unknown","reason":"recipe_required"}),
+            installed_version(ctx, &native_id),
+        ));
     }
     Ok(
         json!({"backend":"rust","resources":resources,"results":resources,"incomplete":true,

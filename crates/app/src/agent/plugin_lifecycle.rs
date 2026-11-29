@@ -747,7 +747,7 @@ fn finish(
         )
     };
     journal.phase = phase;
-    journal.message = if let (Phase::Unknown, Err(error)) = (phase, verified) {
+    journal.message = if let (Phase::Unknown, Err(error)) = (phase, &verified) {
         format!(
             "{message} {}",
             crate::output::sanitize(&error.message, false)
@@ -756,7 +756,13 @@ fn finish(
         message.into()
     };
     store.save(journal)?;
-    Ok(json!({"journal":journal,"nativeOutcome":outcome}))
+    let mut value = json!({"journal":journal,"nativeOutcome":outcome});
+    if phase == Phase::Succeeded
+        && let Some(version) = verified.ok().and_then(|(facts, _)| facts.version)
+    {
+        value["currentVersion"] = json!(version);
+    }
+    Ok(value)
 }
 
 pub(crate) fn recover(

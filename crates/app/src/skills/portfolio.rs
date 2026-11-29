@@ -37,7 +37,7 @@ pub(crate) fn recommend(ctx: &Context, source: &str, kind: Operation) -> Result<
     if let Some(rows) = report["results"].as_array() {
         crate::terminal::presentation::panel(
             "操作结果",
-            &batch_text(rows, crate::terminal::presentation::table_width()),
+            &batch_text(rows, crate::terminal::presentation::table_width(), false),
         );
     }
     Ok(Some(report))
@@ -997,7 +997,7 @@ fn apply_sites(
         );
     }
     if sites.iter().any(|site| site.work.is_some()) {
-        let text = batch_text(&planned, crate::terminal::presentation::table_width());
+        let text = batch_text(&planned, crate::terminal::presentation::table_width(), true);
         let review_sources = !yes
             && sites
                 .iter()
@@ -1189,16 +1189,17 @@ fn perform_with(
     mut rows: Vec<Value>,
     mut execute: impl FnMut(Work) -> Result<Value>,
 ) -> Result<Value> {
-    let mut shared: Option<(&str, String)> = None;
+    let mut shared: Option<(&str, String, Option<String>)> = None;
     let mut physical = std::collections::BTreeMap::new();
     let mut stopped = false;
     for (site, row) in sites.into_iter().zip(&mut rows) {
         let Some(work) = site.work else { continue };
         if matches!(work, Work::Shared)
-            && let Some((status, reason)) = &shared
+            && let Some((status, reason, version)) = &shared
         {
             row["status"] = json!(status);
             row["reason"] = json!(reason);
+            row["currentVersion"] = json!(version);
             continue;
         }
         let physical_key = match &work {
@@ -1215,9 +1216,12 @@ fn perform_with(
             Work::Native(intent) => Some(intent.key()),
             Work::Switch(plan) => Some(plan.key()),
         };
-        if let Some((status, reason)) = physical_key.as_ref().and_then(|key| physical.get(key)) {
+        if let Some((status, reason, version)) =
+            physical_key.as_ref().and_then(|key| physical.get(key))
+        {
             row["status"] = json!(status);
             row["reason"] = json!(reason);
+            row["currentVersion"] = json!(version);
             continue;
         }
         if stopped {
@@ -1225,16 +1229,30 @@ fn perform_with(
             continue;
         }
         let is_shared = matches!(work, Work::Shared);
-        let (status, mut reason) = result_status(ctx, execute(work))?;
+        let outcome = execute(work);
+        let version = outcome.as_ref().ok().and_then(|value| {
+            if is_shared && value["incomplete"] != true {
+                value["currentVersion"].as_str().map(str::to_owned)
+            } else {
+                crate::operations::result_version(ctx, value)
+            }
+        });
+        let (status, mut reason) = result_status(ctx, outcome)?;
+        let version = version.or_else(|| {
+            (status == "current")
+                .then(|| row["currentVersion"].as_str().map(str::to_owned))
+                .flatten()
+        });
         if is_shared && status == "current" {
             reason = "共享技能已经符合目标，未启动 Skills CLI。".into();
         }
         row["status"] = json!(status);
         row["reason"] = json!(reason);
+        row["currentVersion"] = json!(version);
         if is_shared {
-            shared = Some((status, reason));
+            shared = Some((status, reason, version));
         } else if let Some(key) = physical_key {
-            physical.insert(key, (status, reason));
+            physical.insert(key, (status, reason, version));
         }
         stopped = status == "unknown";
     }
@@ -1304,10 +1322,22 @@ fn result_status(ctx: &Context, result: Result<Value>) -> Result<(&'static str, 
     })
 }
 
-pub(crate) fn batch_text(rows: &[Value], columns: usize) -> String {
+pub(crate) fn batch_text(rows: &[Value], columns: usize, preview: bool) -> String {
     use crate::terminal::presentation::table;
     use std::fmt::Write as _;
 
+    let mut headers = vec!["Agent", "状态"];
+    let mut versions = Vec::new();
+    for (key, label) in [
+        ("currentVersion", "当前版本"),
+        ("targetVersion", "目标版本"),
+    ] {
+        if preview || (key == "currentVersion" && rows.iter().any(|row| row[key].is_string())) {
+            headers.push(label);
+            versions.push(key);
+        }
+    }
+    headers.push("安装位置");
     let data = rows
         .iter()
         .map(|row| {
@@ -1323,20 +1353,17 @@ pub(crate) fn batch_text(rows: &[Value], columns: usize) -> String {
                 _ => "未完成",
             };
             let field = |key: &str| row[key].as_str().unwrap_or("—").to_owned();
-            vec![
-                field("agent"),
-                status.into(),
-                field("currentVersion"),
-                field("targetVersion"),
-                field("directory"),
-            ]
+            let mut cells = vec![field("agent"), status.into()];
+            cells.extend(
+                versions
+                    .iter()
+                    .map(|key| row[key].as_str().unwrap_or("").to_owned()),
+            );
+            cells.push(field("directory"));
+            cells
         })
         .collect::<Vec<_>>();
-    let mut text = table(
-        &["Agent", "状态", "当前版本", "目标版本", "安装位置"],
-        &data,
-        columns,
-    );
+    let mut text = table(&headers, &data, columns);
     let mut notes: Vec<(&str, Vec<&str>)> = Vec::new();
     for row in rows {
         if let Some(reason) = row["reason"].as_str().filter(|reason| !reason.is_empty()) {

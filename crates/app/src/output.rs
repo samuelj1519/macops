@@ -13,6 +13,7 @@ type Fields = &'static [(&'static str, &'static str)];
 const ID_NAME: Fields = &[("/id", "ID"), ("/name", "名称")];
 const RESOURCES: Fields = &[
     ("/name", "名称"),
+    ("/currentVersion", "当前版本"),
     ("/id", "ID"),
     ("/status", "状态"),
     ("/management", "管理方式"),
@@ -36,6 +37,13 @@ const VERSIONS: Fields = &[
     ("/installed/version", "当前版本"),
     ("/available", "可用版本"),
     ("/version", "索引版本"),
+    ("/status", "状态"),
+    ("/error/code", "原因"),
+];
+const APP_RESULTS: Fields = &[
+    ("/id", "ID"),
+    ("/currentVersion", "当前版本"),
+    ("/available", "可用版本"),
     ("/status", "状态"),
     ("/error/code", "原因"),
 ];
@@ -213,6 +221,22 @@ fn table(layout: TextLayout, title: &str, value: &Value, fields: Fields) -> Stri
         text.push_str("  本次没有记录。\n");
         return text;
     }
+    let fields: Vec<_> = fields
+        .iter()
+        .copied()
+        .filter(|(key, label)| {
+            *label != "当前版本" || rows.iter().any(|row| cell(row, key).is_some())
+        })
+        .collect();
+    let entry = |row: &Value, key: &str, label: &str| {
+        cell(row, key).unwrap_or_else(|| {
+            if label == "当前版本" {
+                String::new()
+            } else {
+                "—".into()
+            }
+        })
+    };
     if layout.terminal {
         let headers = fields.iter().map(|(_, name)| *name).collect::<Vec<_>>();
         let data = rows
@@ -220,7 +244,7 @@ fn table(layout: TextLayout, title: &str, value: &Value, fields: Fields) -> Stri
             .map(|row| {
                 fields
                     .iter()
-                    .map(|(key, _)| cell(row, key).unwrap_or_else(|| "—".into()))
+                    .map(|(key, label)| entry(row, key, label))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -243,7 +267,7 @@ fn table(layout: TextLayout, title: &str, value: &Value, fields: Fields) -> Stri
     for row in rows {
         let cells: Vec<_> = fields
             .iter()
-            .map(|(key, _)| cell(row, key).unwrap_or_else(|| "—".into()))
+            .map(|(key, label)| entry(row, key, label))
             .collect();
         let _ = writeln!(text, "{}", cells.join("\t"));
     }
@@ -263,11 +287,12 @@ fn resource_detail(layout: TextLayout, value: &Value) -> String {
             ("/config_dir", "档案目录"),
             ("/model/selected", "模型"),
             ("/runtime/binary", "程序"),
+            ("/runtime/version", "当前版本"),
         ],
         Some("capability") => &[
             ("/delivery_kind", "交付类型"),
             ("/origin/label", "来源"),
-            ("/revision/recorded", "记录版本"),
+            ("/currentVersion", "当前版本"),
             ("/configured_enabled", "配置启用"),
             ("/loaded", "会话载入"),
         ],
@@ -278,16 +303,22 @@ fn resource_detail(layout: TextLayout, value: &Value) -> String {
         ],
     };
     let extra = match value["kind"].as_str() {
-        Some("application") => table(
-            layout,
-            "本机版本",
-            &value["releases"],
-            &[
-                ("/version", "版本"),
-                ("/path", "位置"),
-                ("/active", "正在使用"),
-            ],
-        ),
+        Some("application")
+            if value["releases"]
+                .as_array()
+                .is_some_and(|releases| !releases.is_empty()) =>
+        {
+            table(
+                layout,
+                "本机版本",
+                &value["releases"],
+                &[
+                    ("/version", "版本"),
+                    ("/path", "位置"),
+                    ("/active", "正在使用"),
+                ],
+            )
+        }
         Some("capability") => table(
             layout,
             "部署范围",
@@ -306,7 +337,43 @@ fn resource_detail(layout: TextLayout, value: &Value) -> String {
         ),
         _ => String::new(),
     };
-    record("对象详情", value, RESOURCES) + &record("范围与证据", value, fields) + &extra
+    let mut detail = value.clone();
+    if value["kind"] == "capability"
+        && let Some(version) = resource_version(value)
+    {
+        detail["currentVersion"] = Value::String(version);
+    }
+    record("对象详情", value, RESOURCES) + &record("范围与证据", &detail, fields) + &extra
+}
+
+fn resource_version(value: &Value) -> Option<String> {
+    match value["kind"].as_str()? {
+        "agent" => value
+            .pointer("/runtime/version")?
+            .as_str()
+            .map(str::to_owned),
+        "capability" => crate::capability::capabilities::observed_version(
+            value.pointer("/revision/recorded").and_then(Value::as_str),
+            value["status"] == "present",
+        )
+        .map(str::to_owned),
+        "application" => {
+            crate::browser::preferred_versions(value["releases"].as_array()?.iter().filter_map(
+                |release| Some((release["version"].as_str()?, release["active"] == true)),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn resource_table(layout: TextLayout, title: &str, rows: &Value) -> String {
+    let mut rows = rows.clone();
+    for row in rows.as_array_mut().into_iter().flatten() {
+        if let Some(version) = resource_version(row) {
+            row["currentVersion"] = Value::String(version);
+        }
+    }
+    table(layout, title, &rows, RESOURCES)
 }
 
 fn preview(data: &Value) -> Option<String> {
@@ -670,7 +737,7 @@ fn app_summary(layout: TextLayout, command: &AppCmd, data: &Value) -> Option<Str
                     ("/status", "状态"),
                     ("/coverage/state", "覆盖"),
                 ],
-            ) + &table(layout, "发现的安装", &data["packages"], RESOURCES),
+            ) + &resource_table(layout, "发现的安装", &data["packages"]),
         ),
         AppCmd::Doctor { .. } if data.is_array() => {
             Some(table(layout, "软件诊断", data, OBSERVATIONS))
@@ -687,7 +754,11 @@ fn app_summary(layout: TextLayout, command: &AppCmd, data: &Value) -> Option<Str
                     "软件维护结果"
                 },
                 data,
-                VERSIONS,
+                if matches!(command, AppCmd::Upgrade { .. }) && data["mode"] != "dry-run" {
+                    APP_RESULTS
+                } else {
+                    VERSIONS
+                },
             ))
         }
         AppCmd::Service { .. } | AppCmd::Start { .. } | AppCmd::Stop { .. }
@@ -725,6 +796,7 @@ fn skill_summary(layout: TextLayout, command: &SkillCmd, data: &Value) -> Option
                 &[
                     ("/id", "ID"),
                     ("/name", "名称"),
+                    ("/currentVersion", "当前版本"),
                     ("/status", "状态"),
                     ("/reason", "原因"),
                 ],
@@ -750,6 +822,12 @@ fn skill_summary(layout: TextLayout, command: &SkillCmd, data: &Value) -> Option
             let rows = data["results"].as_array()?;
             if rows.iter().all(|row| row["status"] == "fixed-version") && !rows.is_empty() {
                 let mut text = String::from("所选技能固定在当前版本。\n");
+                for row in rows {
+                    if let Some(version) = cell(row, "/currentVersion") {
+                        let name = cell(row, "/name").unwrap_or_default();
+                        let _ = writeln!(text, "{name} · 当前版本 {version}");
+                    }
+                }
                 let repositories: std::collections::BTreeSet<_> = rows
                     .iter()
                     .filter_map(|row| row["repository"].as_str())
@@ -773,6 +851,7 @@ fn skill_summary(layout: TextLayout, command: &SkillCmd, data: &Value) -> Option
                     ("/recipe", "配方"),
                     ("/recipe/install_name", "安装名"),
                     ("/recipe/source/commit", "来源提交"),
+                    ("/currentVersion", "当前版本"),
                     ("/mode", "动作"),
                     ("/journal/phase", "阶段"),
                     ("/status", "状态"),
@@ -836,7 +915,8 @@ fn agent_summary(layout: TextLayout, command: &AgentCmd, data: &Value) -> Option
 }
 
 fn agent_batch(layout: TextLayout, data: &Value, rows: &[Value]) -> String {
-    let text = crate::skills::portfolio::batch_text(rows, layout.columns);
+    let text =
+        crate::skills::portfolio::batch_text(rows, layout.columns, data["mode"] == "dry-run");
     let achieved = rows
         .iter()
         .filter(|row| matches!(row["status"].as_str(), Some("changed" | "current")))
@@ -894,7 +974,7 @@ pub(crate) fn command_human(layout: TextLayout, command: &Command, data: &Value)
         .or_else(|| {
             data["resources"]
                 .is_array()
-                .then(|| table(layout, "资源清单", &data["resources"], RESOURCES))
+                .then(|| resource_table(layout, "资源清单", &data["resources"]))
         })
         .or_else(|| {
             matches!(command, Command::Search { .. })
@@ -910,23 +990,8 @@ pub(crate) fn command_human(layout: TextLayout, command: &Command, data: &Value)
                 })
         })
         .or_else(|| {
-            data.get("package").map(|package| {
-                record("对象详情", package, ID_NAME)
-                    + &record(
-                        "本机观察",
-                        &data["observation"],
-                        &[
-                            ("/status", "状态"),
-                            ("/version", "版本"),
-                            ("/reason", "原因"),
-                        ],
-                    )
-                    + &record(
-                        "管理证据",
-                        data,
-                        &[("/owner", "管理方"), ("/loaded", "会话载入")],
-                    )
-            })
+            data.get("package")
+                .map(|package| package_detail(package, data))
         })
         .or_else(|| {
             data["tools"]
@@ -952,6 +1017,30 @@ pub(crate) fn command_human(layout: TextLayout, command: &Command, data: &Value)
     text
 }
 
+fn package_detail(package: &Value, data: &Value) -> String {
+    let mut observation = data["observation"].clone();
+    if let Some(version) = data["currentVersion"].as_str()
+        && let Some(fields) = observation.as_object_mut()
+    {
+        fields.insert("version".into(), Value::String(version.to_owned()));
+    }
+    record("对象详情", package, ID_NAME)
+        + &record(
+            "本机观察",
+            &observation,
+            &[
+                ("/status", "状态"),
+                ("/version", "当前版本"),
+                ("/reason", "原因"),
+            ],
+        )
+        + &record(
+            "管理证据",
+            data,
+            &[("/owner", "管理方"), ("/loaded", "会话载入")],
+        )
+}
+
 pub(crate) fn skill_journey(data: &Value) -> Option<String> {
     let (title, done) = match data["skillAction"].as_str()? {
         "install" => ("安装技能", "已安装并接管"),
@@ -964,7 +1053,11 @@ pub(crate) fn skill_journey(data: &Value) -> Option<String> {
         return Some("这些技能已经接管。可以直接升级。\n".into());
     }
     if data["status"] == "up-to-date" {
-        return Some("这些技能已是所选版本。\n".into());
+        let mut text = String::from("这些技能已是所选版本。\n");
+        if let Some(version) = cell(data, "/currentVersion") {
+            let _ = writeln!(text, "当前版本 {version}");
+        }
+        return Some(text);
     }
     if data["mode"] == "dry-run" {
         let _ = writeln!(text, "{title} · 预览");
@@ -990,7 +1083,9 @@ pub(crate) fn skill_journey(data: &Value) -> Option<String> {
     for result in data["results"].as_array().into_iter().flatten() {
         if result["journal"]["phase"] == "succeeded" {
             let name = field(&result["journal"]["plan"]["package"], "name");
-            let _ = writeln!(text, "✓  {} · {done}", sanitize(name, false));
+            let version = cell(result, "/currentVersion")
+                .map_or_else(String::new, |version| format!(" · 当前版本 {version}"));
+            let _ = writeln!(text, "✓  {} · {done}{version}", sanitize(name, false));
         } else {
             let name = result["name"]
                 .as_str()
@@ -1074,7 +1169,12 @@ pub fn human(data: &Value) -> String {
         return text;
     }
     if let Some(journal) = data.get("journal") {
-        return human(journal) + data.get("output").and_then(Value::as_str).unwrap_or("");
+        let mut text = human(journal);
+        if let Some(version) = cell(data, "/currentVersion") {
+            let _ = writeln!(text, "当前版本 {version}");
+        }
+        text.push_str(data.get("output").and_then(Value::as_str).unwrap_or(""));
+        return text;
     }
     if data.get("phase").is_some() {
         let mut text = format!("结果 {}\n", phase_text(field(data, "phase")));
@@ -1085,6 +1185,7 @@ pub fn human(data: &Value) -> String {
             let _ = writeln!(text, "{}", sanitize(message, true));
         }
         for (key, label) in [
+            ("/currentVersion", "当前版本"),
             ("/nativeResult", "原生结果"),
             ("/verification", "文件核验"),
             ("/nativeExternalEffects", "外部效果"),

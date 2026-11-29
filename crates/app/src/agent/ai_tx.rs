@@ -23,7 +23,13 @@ pub fn is_native(journal: &Journal) -> bool {
             .is_some_and(|warning| warning.starts_with("ai-native-v1:"))
 }
 fn result(journal: &Journal) -> Value {
-    json!({"backend":"rust", "journal":journal})
+    let mut value = json!({"backend":"rust", "journal":journal});
+    if journal.phase == Phase::Succeeded
+        && let Some(version) = &journal.plan.target
+    {
+        value["currentVersion"] = json!(version);
+    }
+    value
 }
 fn program(journal: &Journal) -> Result<&Path> {
     journal
@@ -162,21 +168,28 @@ pub fn recover(
 }
 
 fn finish(ctx: &Context, store: &Store, journal: &mut Journal, upgrade: &Upgrade) -> Result<Value> {
-    if let Err(error) = store
+    let version = match store
         .verify_namespace()
         .and_then(|()| continue_upgrade(ctx, store, journal, upgrade))
     {
-        journal.phase = Phase::Unknown;
-        journal.message = format!(
-            "{} · {}",
-            error.code,
-            crate::output::sanitize(&error.message, false)
-        );
-        store.save(journal)?;
-        return Ok(json!({"backend":"rust", "journal":journal, "recoveryBlocker":error.code}));
-    }
+        Ok(version) => version,
+        Err(error) => {
+            journal.phase = Phase::Unknown;
+            journal.message = format!(
+                "{} · {}",
+                error.code,
+                crate::output::sanitize(&error.message, false)
+            );
+            store.save(journal)?;
+            return Ok(json!({"backend":"rust", "journal":journal, "recoveryBlocker":error.code}));
+        }
+    };
     store.save(journal)?;
-    Ok(result(journal))
+    let mut value = result(journal);
+    if let Some(version) = version {
+        value["currentVersion"] = json!(version);
+    }
+    Ok(value)
 }
 fn complete(journal: &mut Journal, succeeded: bool) {
     journal.phase = if succeeded {
@@ -197,7 +210,7 @@ fn continue_upgrade(
     store: &Store,
     journal: &mut Journal,
     upgrade: &Upgrade,
-) -> Result<()> {
+) -> Result<Option<String>> {
     upgrade.verify_profiles()?;
     let step = ai_state::read_step(store, journal)?;
     let Some(mise) = &upgrade.mise else {
@@ -220,7 +233,7 @@ fn continue_upgrade(
             ));
         }
         complete(journal, true);
-        return Ok(());
+        return Ok(Some(observed));
     };
     config_tx::check_mise_layers(&mise.live.anchor.canonical_parent)?;
     if config_tx::root_digest(ctx)? != mise.root_digest {
@@ -234,7 +247,8 @@ fn continue_upgrade(
         Step::Rollback => rollback(store, journal, upgrade),
         Step::Reshim => reshim(store, journal, upgrade),
         Step::Reconcile => reconcile(ctx, store, journal, upgrade),
-    }
+    }?;
+    Ok(None)
 }
 fn inspect(ctx: &Context, store: &Store, journal: &mut Journal, upgrade: &Upgrade) -> Result<()> {
     let mise = upgrade

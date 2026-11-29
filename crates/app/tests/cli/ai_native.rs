@@ -735,6 +735,7 @@ esac"#,
     let (out, v) = f.run(&["agent", "install", "mimo", "2.0.0"])?;
     assert_code(&out, 0);
     assert_eq!(v["data"]["journal"]["phase"], "succeeded");
+    assert_eq!(v["data"]["currentVersion"], "2.0.0");
     assert_eq!(
         fs::read_to_string(f.home.join("mimo-calls"))?,
         "upgrade\n2.0.0\n--method\ncurl\n"

@@ -313,6 +313,53 @@ pub(crate) fn execute_checked(
     Ok(json!(journal))
 }
 
+pub(crate) fn result_version(ctx: &Context, value: &serde_json::Value) -> Option<String> {
+    let journal = value.get("journal").unwrap_or(value);
+    if journal["phase"] != "succeeded"
+        || !matches!(
+            journal["plan"]["action"].as_str(),
+            Some("install" | "upgrade")
+        )
+    {
+        return None;
+    }
+    if let Some(version) = value["currentVersion"].as_str() {
+        return Some(version.to_owned());
+    }
+    let package_id = journal["plan"]["package"]["id"].as_str()?;
+    let operation = journal["id"].as_str()?;
+    let receipts = crate::catalog::target::receipts(ctx).ok()?;
+    let receipt = receipts.installations.get(package_id)?;
+    if receipt.operation_id != operation {
+        return None;
+    }
+    receipt.observation.version().map(str::to_owned)
+}
+
+pub(crate) fn report_result_versions(ctx: &Context, value: &mut serde_json::Value) {
+    if let Some(rows) = value
+        .get_mut("results")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for row in rows {
+            let operation = row.get("operation").unwrap_or(row);
+            if let Some(version) = result_version(ctx, operation) {
+                row["currentVersion"] = serde_json::Value::String(version);
+            } else if row.get("operation").is_none()
+                && let Some(version) = row
+                    .pointer("/installed/version")
+                    .and_then(serde_json::Value::as_str)
+            {
+                row["currentVersion"] = serde_json::Value::String(version.to_owned());
+            }
+        }
+    } else if value.get("currentVersion").is_none()
+        && let Some(version) = result_version(ctx, value)
+    {
+        value["currentVersion"] = serde_json::Value::String(version);
+    }
+}
+
 fn confirmation(ctx: &Context, plan: &Plan) -> String {
     if crate::software::mise_owner::retirement::bound_query(plan).is_some() {
         format!(

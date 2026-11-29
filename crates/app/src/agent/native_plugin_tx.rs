@@ -445,9 +445,11 @@ fn finish(
         json!({"registration":"present","configured_enabled":true,"effective_enabled":"unknown",
             "customization":"none","projection":projection})
     });
-    Ok(
-        json!({"journal":journal,"native_outcome":outcome,"reason":reason,"result":result,"loaded":"unknown"}),
-    )
+    let mut value = json!({"journal":journal,"native_outcome":outcome,"reason":reason,"result":result,"loaded":"unknown"});
+    if let Some(version) = value.pointer("/result/projection/version").cloned() {
+        value["currentVersion"] = version;
+    }
+    Ok(value)
 }
 
 pub fn upgrade(ctx: &Context, key: &str, dry_run: bool, yes: bool) -> Result<Value> {

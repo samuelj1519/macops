@@ -57,6 +57,7 @@ fn native_skill_fixture(f: &Fixture, names: &[&str]) -> TestResult {
 fn capability_agent_batch_changes_one_shared_installation_and_converges_on_retry() -> TestResult {
     let f = Fixture::new()?;
     native_skill_fixture(&f, &["demo"])?;
+    fs::write(f.home.join("fixture-skill-version"), "2.4.0")?;
     public_skill_runner(&f)?;
     fs::create_dir(f.home.join(".codex"))?;
     fs::create_dir(f.home.join(".cursor"))?;
@@ -90,6 +91,8 @@ fn capability_agent_batch_changes_one_shared_installation_and_converges_on_retry
     assert_code(&out, 0);
     assert_eq!(changed["data"]["results"][0]["status"], "changed");
     assert_eq!(changed["data"]["results"][1]["status"], "changed");
+    assert_eq!(changed["data"]["results"][0]["currentVersion"], "2.4.0");
+    assert_eq!(changed["data"]["results"][1]["currentVersion"], "2.4.0");
     assert_eq!(
         fs::read_to_string(f.home.join("native-calls.jsonl"))?
             .lines()
@@ -105,6 +108,7 @@ fn capability_agent_batch_changes_one_shared_installation_and_converges_on_retry
     assert_code(&out, 0);
     assert_eq!(current["data"]["results"][0]["status"], "current");
     assert_eq!(current["data"]["results"][1]["status"], "current");
+    assert_eq!(current["data"]["results"][0]["currentVersion"], "2.4.0");
     assert_eq!(
         fs::read_to_string(f.home.join("native-calls.jsonl"))?
             .lines()
@@ -950,6 +954,58 @@ fn list_opens_a_unified_inventory_in_the_terminal_and_keeps_structured_queries()
     assert!(json["data"]["resources"].is_array(), "{json}");
     chezmoi_native::run_browser_pty(&f, &["app"], "unified-list", &f.home, "100", "0")?;
     assert!(!f.file("state").exists());
+    Ok(())
+}
+
+#[test]
+fn software_results_report_the_verified_version_and_omit_missing_versions() -> TestResult {
+    let f = Fixture::new()?;
+    let absent = plain(&f, &["app", "fixture:demo"])?;
+    assert_code(&absent, 3);
+    assert!(!String::from_utf8(absent.stdout)?.contains("版本"));
+    for (action, version) in [("install", "1.0.0"), ("upgrade", "2.0.0")] {
+        let out = plain(&f, &["app", action, "demo", "--version", version, "--yes"])?;
+        assert_code(&out, 0);
+        let text = String::from_utf8(out.stdout)?;
+        assert!(text.contains("结果 已完成"), "{text}");
+        assert!(text.contains(&format!("当前版本 {version}")), "{text}");
+    }
+    let detail = plain(&f, &["app", "fixture:demo"])?;
+    assert_code(&detail, 0);
+    assert!(String::from_utf8(detail.stdout)?.contains("版本 2.0.0"));
+    let (out, json) = f.run(&["app", "upgrade", "demo", "--version", "2.0.0", "--yes"])?;
+    assert_code(&out, 0);
+    assert_eq!(json["data"]["phase"], "succeeded");
+    assert!(json["data"].get("currentVersion").is_none());
+    Ok(())
+}
+
+#[test]
+fn skill_queries_display_installed_metadata_versions_without_promoting_commit_ids() -> TestResult {
+    let f = Fixture::new()?;
+    native_skill_fixture(&f, &["demo", "other"])?;
+    let lock = f.home.join(".agents/.skill-lock.json");
+    let mut records: serde_json::Value = serde_json::from_slice(&fs::read(&lock)?)?;
+    records["skills"]["other"]["ref"] = json!("v9.9.9");
+    write_json(&lock, &records)?;
+    fs::write(
+        f.home.join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\nmetadata:\n  version: '1.4.2'\n---\nbody\n",
+    )?;
+    let output = plain(&f, &["skill", "resources"])?;
+    assert_code(&output, 0);
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        text.contains("当前版本") && text.contains("1.4.2"),
+        "{text}"
+    );
+    assert!(!text.contains(&"a".repeat(40)), "{text}");
+    let detail = plain(&f, &["skill", "demo"])?;
+    assert_code(&detail, 0);
+    assert!(String::from_utf8(detail.stdout)?.contains("当前版本 1.4.2"));
+    let detail = plain(&f, &["skill", "other"])?;
+    assert_code(&detail, 0);
+    assert!(!String::from_utf8(detail.stdout)?.contains("当前版本"));
     Ok(())
 }
 

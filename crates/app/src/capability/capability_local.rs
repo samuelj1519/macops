@@ -961,6 +961,11 @@ pub fn observe_default(id: &str, query: &LocalCapabilityQuery) -> Result<Observa
     observe(id, query, &mut budget)
 }
 
+pub(crate) fn skill_version(path: &std::path::Path) -> Option<String> {
+    let marker = crate::platform::fs::regular_bytes(&path.join("SKILL.md")).ok()?;
+    crate::capability::rules::invocation::skill_version(&marker)
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/capability_local.rs"]
 mod tests;

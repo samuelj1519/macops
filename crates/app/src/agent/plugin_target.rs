@@ -574,7 +574,13 @@ fn frozen(directory: &std::fs::File, journal: &Journal) -> Result<Publication> {
 }
 
 fn result(journal: &Journal, target: &InstallTarget) -> Value {
-    json!({"journal":journal,"targetName":target.name,"profile":target.directory.canonical,"loaded":"unknown"})
+    let mut value = json!({"journal":journal,"targetName":target.name,"profile":target.directory.canonical,"loaded":"unknown"});
+    if journal.phase == Phase::Succeeded
+        && let Some(version) = &journal.plan.target
+    {
+        value["currentVersion"] = json!(version);
+    }
+    value
 }
 
 pub(crate) fn publish(

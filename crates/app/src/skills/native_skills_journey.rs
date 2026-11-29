@@ -1,6 +1,7 @@
 use super::{
-    InputFence, Recipe, checked_snapshot, disk, execute, load_book, native_config_scope, policy,
-    run_upgrades, validate_action, verify_managed_skill,
+    InputFence, Recipe, checked_snapshot, common_version, disk, execute, installed_version,
+    load_book, native_config_scope, policy, run_upgrades, validate_action, verify_managed_skill,
+    with_current_version,
 };
 use crate::{
     context::Context,
@@ -127,7 +128,10 @@ impl InstallPlan {
         } = self;
         if available.is_empty() && !dry {
             if batch && all_verified {
-                return Ok(json!({"status":"current"}));
+                return Ok(with_current_version(
+                    json!({"status":"current"}),
+                    common_version(existing.iter().map(|name| installed_version(ctx, name))),
+                ));
             }
             return Err(Error::attention(
                 "skills_already_present",
@@ -192,7 +196,19 @@ impl InstallPlan {
         )?;
         done["skillAction"] = json!("install");
         done["source"] = json!(source);
-        Ok(done)
+        let version = if batch && done["incomplete"] == false {
+            common_version(
+                done["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|result| result["currentVersion"].as_str().map(str::to_owned))
+                    .chain(existing.iter().map(|name| installed_version(ctx, name))),
+            )
+        } else {
+            None
+        };
+        Ok(with_current_version(done, version))
     }
 }
 
@@ -414,7 +430,7 @@ fn upgrade_repository_resolving(
 ) -> Result<Value> {
     native_config_scope(ctx)?;
     let request = public_skill::Request::parse(source)?;
-    let (commit, recipes, fence) =
+    let (commit, recipes, fence, current_version) =
         crate::terminal::progress::during("核对目标版本和本机技能", || {
             let selection = installed_selection(ctx, request.repository.key())?
                 .filter(|selection| selection.unowned.is_empty())
@@ -426,6 +442,7 @@ fn upgrade_repository_resolving(
                 })?;
             let commit = resolve(&request)?;
             let mut changes = vec![];
+            let mut versions = vec![];
             for recipe in selection.managed {
                 verify_managed_skill(ctx, &recipe)?;
                 if !policy::generated(&recipe)
@@ -435,12 +452,22 @@ fn upgrade_repository_resolving(
                     let snapshot = checked_snapshot(ctx, &recipe).map_err(scope_guidance)?;
                     validate_action(ctx, &recipe, Action::Upgrade, &snapshot)?;
                     changes.push(recipe);
+                } else {
+                    versions.push(installed_version(ctx, &recipe.install_name));
                 }
             }
-            Ok((commit, changes, selection.fence))
+            Ok((
+                commit,
+                changes,
+                selection.fence,
+                common_version(versions.into_iter()),
+            ))
         })?;
     if recipes.is_empty() {
-        return Ok(json!({"skillAction":"upgrade","status":"up-to-date","source":source}));
+        return Ok(with_current_version(
+            json!({"skillAction":"upgrade","status":"up-to-date","source":source}),
+            current_version,
+        ));
     }
     let names = recipes
         .iter()

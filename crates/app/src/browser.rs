@@ -138,7 +138,7 @@ pub(crate) fn list_row(kind: Kind, item: &Item) -> Vec<String> {
     let version = || {
         metadata
             .and_then(|info| info.version.as_deref())
-            .unwrap_or(dash)
+            .unwrap_or("")
             .to_owned()
     };
     let channel = || {
@@ -158,7 +158,7 @@ pub(crate) fn list_row(kind: Kind, item: &Item) -> Vec<String> {
             },
         ) => vec![
             status(),
-            version.as_deref().unwrap_or("待核验").into(),
+            version.as_deref().unwrap_or("").into(),
             command.clone(),
             model.as_deref().unwrap_or(dash).into(),
             if *configuration { path() } else { dash.into() },
@@ -201,19 +201,9 @@ pub(crate) fn list_row(kind: Kind, item: &Item) -> Vec<String> {
                 ..
             },
         ) => {
-            use crate::domain::resource::State;
-            let version = metadata.map_or(dash, |info| {
-                info.version.as_deref().unwrap_or(
-                    if matches!(info.status, State::Present | State::Unknown) {
-                        "待核验"
-                    } else {
-                        dash
-                    },
-                )
-            });
             vec![
                 status(),
-                version.into(),
+                version(),
                 channel(),
                 scope.clone(),
                 version_count.to_string(),
@@ -604,11 +594,11 @@ fn agent_view(ctx: &Context) -> Result<View> {
     view.items.extend(rows.iter().filter_map(|tool| {
         let name = tool["tool"].as_str()?;
         let binary = tool["binary"].as_str()?;
-        let version = tool["version"].as_str().unwrap_or("未知");
+        let version = tool["version"].as_str();
         Some(Item {
             id: format!("ai:{name}"),
             name: name.into(),
-            summary: format!("CLI · {version}"),
+            summary: version.map_or_else(|| "CLI".into(), |version| format!("CLI · {version}")),
             managed: true,
             management: crate::domain::resource::Management::Native,
             directory: false,
@@ -618,23 +608,22 @@ fn agent_view(ctx: &Context) -> Result<View> {
             loaded: None,
             list: ListDetail::Agent {
                 command: crate::agent::ai_policy::binary(name).ok()?.into(),
-                version: tool["version"].as_str().map(str::to_owned),
+                version: version.map(str::to_owned),
                 model: None,
                 configuration: false,
             },
             inventory: None,
-            details: vec![
-                format!("程序 {binary}"),
-                format!("版本 {version}"),
-                format!(
-                    "本机固定版本 {}",
-                    tool["live_pin"].as_str().unwrap_or("未知")
-                ),
-                format!(
-                    "源配置固定版本 {}",
-                    tool["declared_pin"].as_str().unwrap_or("未知")
-                ),
-            ],
+            details: std::iter::once(format!("程序 {binary}"))
+                .chain(
+                    [
+                        ("当前版本", version),
+                        ("本机固定版本", tool["live_pin"].as_str()),
+                        ("源配置固定版本", tool["declared_pin"].as_str()),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, version)| version.map(|v| format!("{label} {v}"))),
+                )
+                .collect(),
         })
     }));
     view.items
@@ -726,12 +715,22 @@ fn release_detail(release: &crate::domain::resource::Release) -> String {
 }
 
 fn application_version(releases: &[crate::domain::resource::Release]) -> Option<String> {
-    let has_active = releases.iter().any(|release| release.active);
+    preferred_versions(
+        releases
+            .iter()
+            .map(|release| (release.version.as_str(), release.active)),
+    )
+}
+
+pub(crate) fn preferred_versions<'a>(
+    releases: impl Iterator<Item = (&'a str, bool)> + Clone,
+) -> Option<String> {
+    let has_active = releases.clone().any(|(_, active)| active);
     let mut seen = BTreeSet::new();
     let versions = releases
-        .iter()
-        .filter(|release| release.active || !has_active)
-        .map(|release| release.version.as_str())
+        .filter(|(_, active)| *active || !has_active)
+        .map(|(version, _)| version)
+        .filter(|version| !version.is_empty())
         .filter(|version| seen.insert(*version))
         .collect::<Vec<_>>();
     (!versions.is_empty()).then(|| versions.join(" / "))
@@ -802,17 +801,16 @@ fn resource_item(resource: crate::domain::resource::Resource, show_scope: bool) 
                 name = label;
                 format!("{client} · 单独配置")
             };
-            let details = vec![
+            let mut details = vec![
                 format!("命令 {command}"),
                 format!("档案 {}", config_dir.display()),
                 format!("运行时 {}", runtime.selector),
-                format!(
-                    "程序版本 {}",
-                    runtime.version.as_deref().unwrap_or("待核验")
-                ),
                 format!("模型 {}", model.selected.as_deref().unwrap_or("未知")),
                 format!("观察 {:?}", resource.status),
             ];
+            if let Some(version) = &runtime.version {
+                details.push(format!("程序版本 {version}"));
+            }
             list = ListDetail::profile(command, model.selected, runtime.version);
             (summary.clone(), Some(config_dir), vec![summary], details)
         }

@@ -19,7 +19,9 @@ if mode=='wait':
 source=args[1].split('github.com/')[1].split('/');commit=source[3]
 if target.exists():shutil.rmtree(target)
 target.mkdir(parents=True)
-(target/'SKILL.md').write_text('---\nname: '+name+'\ndescription: fixture\n---\nbody\n')
+version_file = home / "fixture-skill-version"
+metadata = "metadata:\n  version: " + json.dumps(version_file.read_text().strip()) + "\n" if version_file.exists() else ""
+(target/'SKILL.md').write_text('---\nname: '+name+'\ndescription: fixture\n'+metadata+'---\nbody\n')
 if mode=='bad-yaml':
     (target/'agents').mkdir();(target/'agents/openai.yaml').write_text('policy: []\n')
 book['skills'][name]={'source':'/'.join(source[:2]),'sourceType':'github','sourceUrl':'https://github.com/'+'/'.join(source[:2])+'.git','commit':commit,'ref':commit,'skillName':args[args.index('--skill')+1],'skillPath':'/'.join(source[4:])+'/SKILL.md','skillFolderHash':'b'*40,'installMode':'copy','installedAt':'2026-11-20T00:00:00.000Z','updatedAt':'2026-11-20T00:00:00.000Z'}

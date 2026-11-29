@@ -56,6 +56,27 @@ pub(crate) fn collect_observed(
         reports.push(report);
     }
     apply_receipts(ctx, &mut resources, &mut reports)?;
+    for resource in resources.values_mut() {
+        if resource.status == State::Present
+            && let Data::Capability {
+                delivery_kind,
+                revision,
+                contents,
+                ..
+            } = &mut resource.data
+            && delivery_kind == "skill"
+            && revision.recorded.is_none()
+        {
+            let mut versions = contents
+                .iter()
+                .map(|item| crate::capability::capability_local::skill_version(&item.path));
+            if let Some(Some(version)) = versions.next()
+                && versions.all(|other| other.as_ref() == Some(&version))
+            {
+                revision.recorded = Some(version);
+            }
+        }
+    }
     Ok((resources.into_values().collect(), reports))
 }
 

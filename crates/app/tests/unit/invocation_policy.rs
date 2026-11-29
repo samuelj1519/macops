@@ -3,6 +3,24 @@ use super::*;
 use crate::test_support::TestResult;
 
 #[test]
+fn skill_version_uses_only_valid_text_metadata() {
+    assert_eq!(
+        skill_version(b"---\nmetadata:\n  version: '2.4.0'\n---\nbody\n").as_deref(),
+        Some("2.4.0")
+    );
+    for document in [
+        b"\xff".as_slice(),
+        b"body",
+        b"---\nmetadata: [\n---\n",
+        b"---\nname: demo\n---\n",
+        b"---\nmetadata: {version: 2}\n---\n",
+        b"---\nmetadata: {version: 'feature/current'}\n---\n",
+    ] {
+        assert_eq!(skill_version(document), None);
+    }
+}
+
+#[test]
 fn invocation_transform_changes_only_the_requested_policy_and_preserves_body() -> TestResult {
     let skill =
         b"---\nname: example\ndescription: preserved\n---\nBody with code and whitespace.\n";

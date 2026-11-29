@@ -125,13 +125,26 @@ fn run_direct(
         && let Some(recovered) = recover_for_command(cli, ctx)?
     {
         if !skills::portfolio::routed(cli) && repeats_recovered(ctx, &cli.command, &recovered)? {
-            return Ok(recovered.result);
+            return Ok(report_result_versions(cli, ctx, recovered.result));
         }
         if !cli.json {
             eprintln!("已检查上一次操作。现在准备本次操作。");
         }
     }
-    run_scoped(cli, ctx, chezmoi_requested)
+    run_scoped(cli, ctx, chezmoi_requested).map(|result| report_result_versions(cli, ctx, result))
+}
+
+fn report_result_versions(cli: &cli::Cli, ctx: &context::Context, mut result: Value) -> Value {
+    if !cli.json
+        && !cli.dry_run
+        && matches!(
+            cli.command,
+            cli::Command::Agent { .. } | cli::Command::App { .. } | cli::Command::Skill { .. }
+        )
+    {
+        operations::report_result_versions(ctx, &mut result);
+    }
+    result
 }
 
 fn run_inventory_command(ctx: &context::Context, command: cli::Command) -> error::Result<String> {

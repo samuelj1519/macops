@@ -355,7 +355,7 @@ fn previews_and_resource_details_keep_selected_evidence_and_escape_terminal_inpu
         ("capability", "部署范围"),
         ("config", "候选来源"),
     ] {
-        let resource = json!({"resource":{"kind":kind,"name":"对象\x1b","config_dir":"/fixture/config","configured_enabled":false}});
+        let resource = json!({"resource":{"kind":kind,"name":"对象\x1b","config_dir":"/fixture/config","configured_enabled":false,"releases":[{"version":"2.0.0","active":true}]}});
         let text = journey(&["search", "sample"], &resource)?;
         assert!(text.contains("对象\\u{1b}"), "{text}");
         assert!(!text.contains('\x1b'));
@@ -607,6 +607,72 @@ fn agent_batch_summary_distinguishes_work_done_from_existing_state() {
     assert!(skipped.contains("已跳过 1"));
     data["mode"] = json!("dry-run");
     assert!(command_human(layout, &command, &data).starts_with("预演 · 升级\n"));
+}
+
+#[test]
+fn operation_summaries_use_current_version_separately_from_the_target()
+-> crate::test_support::TestResult {
+    let journal =
+        json!({"phase":"succeeded","plan":{"target":"9.0.0","package":{"name":"fixture"}}});
+    let confirmed = json!({"journal":journal,"currentVersion":"2.0.0"});
+    let text = journey(&["agent", "upgrade", "codex"], &confirmed)?;
+    assert!(
+        text.contains("当前版本 2.0.0") && !text.contains("9.0.0"),
+        "{text}"
+    );
+    let result = json!({"skillAction":"install","incomplete":false,"results":[confirmed, {"journal":journal}]});
+    let text = journey(&["skill", "install", "owner/repo"], &result)?;
+    assert_eq!(text.matches("当前版本").count(), 1);
+    assert!(text.contains("当前版本 2.0.0"));
+    let batch = json!({"agentBatch":true,"verb":"升级","results":[
+        {"agent":"claude","status":"changed","currentVersion":"2.0.0","targetVersion":"9.0.0"}
+    ]});
+    let text = journey(&["skill", "upgrade", "owner/repo"], &batch)?;
+    assert!(text.contains("当前版本") && text.contains("2.0.0"));
+    assert!(!text.contains("目标版本") && !text.contains("9.0.0"));
+    Ok(())
+}
+
+#[test]
+fn queries_show_observed_versions_for_existing_resources_only() -> crate::test_support::TestResult {
+    let resources = json!({"resources":[
+        {"kind":"agent","name":"known-agent","runtime":{"version":"2.1.0"}},
+        {"kind":"agent","name":"unknown-agent"},
+        {"kind":"application","name":"app","releases":[{"version":"1.0.0","active":false},{"version":"2.2.0","active":true}]},
+        {"kind":"application","name":"no-release"},
+        {"kind":"application","name":"unversioned","releases":[{"active":false}]},
+        {"kind":"capability","name":"plugin","status":"present","revision":{"recorded":"2.3.0"}},
+        {"kind":"capability","name":"missing","status":"missing","revision":{"recorded":"8.0.0"}},
+        {"kind":"config","name":"config"}
+    ]});
+    let text = journey(&["agent", "resources"], &resources)?;
+    for known in ["2.1.0", "2.2.0", "2.3.0"] {
+        assert!(text.contains(known), "{text}");
+    }
+    assert!(!text.contains("1.0.0") && !text.contains("8.0.0"), "{text}");
+
+    let empty = json!({"resource":{"kind":"application","name":"app","releases":[]}});
+    assert!(!journey(&["search", "app"], &empty)?.contains("本机版本"));
+    let plugin = json!({"resource":{"kind":"capability","name":"plugin","status":"present","revision":{"recorded":"2.3.0"}}});
+    assert!(journey(&["search", "plugin"], &plugin)?.contains("当前版本 2.3.0"));
+    Ok(())
+}
+
+#[test]
+fn maintenance_reports_keep_versions_for_fixed_and_unchanged_skills()
+-> crate::test_support::TestResult {
+    let fixed = json!({"results":[{
+        "name":"demo","status":"fixed-version","repository":"owner/repo","currentVersion":"2.3.0"
+    }]});
+    let unchanged = json!({"skillAction":"upgrade","status":"up-to-date","currentVersion":"2.3.0"});
+    for outcome in [fixed, unchanged] {
+        assert!(journey(&["skill", "upgrade", "owner/repo"], &outcome)?.contains("当前版本 2.3.0"));
+    }
+    let completed =
+        json!({"results":[{"id":"app:demo","status":"upgraded","currentVersion":"4.2.0"}]});
+    let text = journey(&["app", "upgrade"], &completed)?;
+    assert!(text.contains("软件维护结果") && text.contains("当前版本") && text.contains("4.2.0"));
+    Ok(())
 }
 
 #[test]

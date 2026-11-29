@@ -991,11 +991,14 @@ try:
         expect("Agent CLI 版本或档案证据不完整", offset)
         type_key(b"q")
     elif scenario == "agent-profile-version":
-        expect("待核验")
+        expect("版本")
+        expect("claude:mi")
         assert not (Path(target) / "version-probe").exists()
         type_key(b"r")
         expect_screen_row(6, "8.7.6", exact=False)
-        expect_screen_row(7, "待核验", exact=False)
+        expect_screen_row(7, "claude:mi", exact=False)
+        assert "8.7.6" not in "".join(screen_cells(7))
+        assert "待核验" not in "".join(screen_cells(7))
         type_key(b"q")
     elif scenario == "archived":
         expect("绑定已变化")

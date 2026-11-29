@@ -213,14 +213,20 @@ fn skill_item(
     }
     let incomplete = matches!(resource.status, State::Unknown | State::Missing)
         || baseline.is_some_and(|b| b.comparison != crate::domain::resource::Comparison::Same);
-    let version = revision.recorded.or(revision.declared).or(revision.source);
+    let version = observed_version(
+        revision.recorded.as_deref(),
+        resource.status == State::Present,
+    )
+    .map(str::to_owned);
     let mut details = vec![
         format!("管理器 {}", origin.manager),
         format!("来源 {}", origin.label.as_deref().unwrap_or("待核对")),
-        format!("版本 {}", version.as_deref().unwrap_or("未知")),
         format!("安装状态 {}", state_label(&resource.status)),
         format!("会话载入 {}", label_bool(loaded)),
     ];
+    if let Some(version) = &version {
+        details.push(format!("当前版本 {version}"));
+    }
     if include_other_capabilities {
         details.insert(0, format!("类型 {delivery_kind}"));
     }
@@ -251,22 +257,13 @@ fn skill_item(
             &mut details,
         )
     };
-    let version_label = version.as_deref().unwrap_or("未知");
-    let display_version: String = version_label.chars().take(12).collect();
     let agents: Vec<_> = agents.into_iter().collect();
     let groups = if delivery_kind == "skill" {
         skill_groups(home, profiles, &contents, &deployments)
     } else {
         agents.clone()
     };
-    let profiles = agents.join(", ");
-    let summary = match delivery_kind.as_str() {
-        "skill" if agents.is_empty() => format!("{display_version} · 未观察到可发现档案"),
-        "skill" => format!("{display_version} · 可发现 {profiles}"),
-        "plugin" if agents.is_empty() => format!("{display_version} · 插件配置 {plugin_enabled}"),
-        "plugin" => format!("{display_version} · {profiles} · {plugin_enabled}"),
-        _ => format!("{display_version} · {profiles}"),
-    };
+    let summary = capability_summary(&delivery_kind, &agents, plugin_enabled, version.as_deref());
     Some((
         Item {
             id: resource.id,
@@ -293,6 +290,31 @@ fn skill_item(
         },
         incomplete,
     ))
+}
+
+fn capability_summary(
+    kind: &str,
+    agents: &[String],
+    enabled: &str,
+    version: Option<&str>,
+) -> String {
+    let profiles = agents.join(", ");
+    let placement = match kind {
+        "skill" if agents.is_empty() => "未观察到可发现档案".into(),
+        "skill" => format!("可发现 {profiles}"),
+        "plugin" if agents.is_empty() => format!("插件配置 {enabled}"),
+        "plugin" => format!("{profiles} · {enabled}"),
+        _ => profiles,
+    };
+    if let Some(version) = version {
+        format!("{version} · {placement}")
+    } else {
+        placement
+    }
+}
+
+pub(crate) fn observed_version(recorded: Option<&str>, present: bool) -> Option<&str> {
+    recorded.filter(|v| present && crate::policy::operation::manifest::valid_version(v))
 }
 
 fn manual_only(recipes: Option<&Value>, id: &str) -> Option<bool> {
