@@ -2071,6 +2071,15 @@ fn member_version_facts(
     members: &[(Recipe, Recipe)],
     action: Action,
 ) -> (Vec<Option<String>>, Vec<Option<String>>) {
+    member_version_facts_using(ctx, members, action, public_skill::member_versions)
+}
+
+fn member_version_facts_using(
+    ctx: &Context,
+    members: &[(Recipe, Recipe)],
+    action: Action,
+    mut resolve: impl FnMut(&str, &str, &[&policy::Source]) -> Result<Vec<Option<String>>>,
+) -> (Vec<Option<String>>, Vec<Option<String>>) {
     let mut current = members
         .iter()
         .map(|(old, _)| installed_version(ctx, &old.install_name))
@@ -2110,7 +2119,7 @@ fn member_version_facts(
                 .values()
                 .filter_map(|entries| entries.first().map(|entry| entry.0))
                 .collect::<Vec<_>>();
-            if let Ok(versions) = public_skill::member_versions(repository, commit, &sources) {
+            if let Ok(versions) = resolve(repository, commit, &sources) {
                 for (entries, version) in grouped.values().zip(versions) {
                     for (_, index, after) in entries {
                         (if *after { &mut target } else { &mut current })[*index]

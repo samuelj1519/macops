@@ -804,3 +804,48 @@ fn inventory_preview_uses_fixed_recipe_and_rechecks_the_original_lock_after_conf
     assert!(!ctx.home.join("check-called").exists());
     Ok(())
 }
+
+#[test]
+fn release_evidence_is_resolved_once_per_commit_and_applied_only_to_matching_members() -> TestResult
+{
+    let (_temp, mut ctx, mut installed) = fixture()?;
+    ctx.isolated = false;
+    installed.id = "github-alpha".into();
+    let mut next = installed.clone();
+    "b".repeat(40).clone_into(&mut next.source.commit);
+    let mut unrelated = installed.clone();
+    "elsewhere/repo".clone_into(&mut unrelated.source.repository);
+    let mut observed = Vec::new();
+    let (current, target) = member_version_facts_using(
+        &ctx,
+        &[
+            (installed.clone(), next),
+            (installed.clone(), installed),
+            (unrelated.clone(), unrelated),
+        ],
+        Action::Upgrade,
+        |source, revision, members| {
+            observed.push((source.to_owned(), revision.to_owned(), members.len()));
+            assert_eq!(members[0].member_name, "alpha");
+            if source != "owner/repo" {
+                return Err(Error::attention(
+                    "version_unavailable",
+                    "missing fixture source",
+                ));
+            }
+            Ok(vec![Some(
+                if revision.starts_with('a') {
+                    "1.0.0"
+                } else {
+                    "2.0.0"
+                }
+                .into(),
+            )])
+        },
+    );
+    assert_eq!(current, [Some("1.0.0".into()), Some("1.0.0".into()), None]);
+    assert_eq!(target, [Some("2.0.0".into()), Some("1.0.0".into()), None]);
+    assert_eq!(observed.len(), 3);
+    assert!(observed.iter().all(|(_, _, members)| *members == 1));
+    Ok(())
+}

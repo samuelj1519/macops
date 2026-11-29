@@ -331,3 +331,21 @@ fn release_version_requires_a_matching_manifest_and_member() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn unavailable_version_evidence_does_not_invent_release_versions() -> TestResult {
+    let request = Request::parse("owner/repo")?;
+    let f = Repo::new(&request)?;
+    let empty = f.tree("")?;
+    let source = Source {
+        repository: request.repository.key().into(),
+        commit: "a".repeat(40),
+        skill_directory: "skills/missing".into(),
+        member_name: "missing".into(),
+        tracking_ref: None,
+    };
+    assert_eq!(member_versions_in_tree(&f.git, &empty, &[&source])?, [None]);
+    assert!(member_versions("not a repository", &source.commit, &[&source]).is_err());
+    assert!(member_versions(&source.repository, "not a SHA", &[&source]).is_err());
+    Ok(())
+}

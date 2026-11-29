@@ -383,3 +383,29 @@ fn ai_native_upgrade_and_compatibility_alias_honor_explicit_chezmoi_scope() -> T
     )?;
     Ok(())
 }
+
+#[test]
+fn adoption_selector_ignores_non_adoption_and_preserves_exact_ids() -> TestResult {
+    let unrelated = Command::Search {
+        query: "demo".into(),
+    };
+    assert!(adopt_target(&unrelated).is_none());
+    let command = |target, id| Command::App {
+        project: None,
+        command: Some(AppCmd::Adopt {
+            target,
+            id,
+            bind_recipe: false,
+        }),
+    };
+    let name = command(Some("demo".into()), None);
+    let exact = command(None, Some("app:demo".into()));
+    let named = adopt_target(&name).ok_or("named selection")?;
+    assert_eq!(named.key, "demo");
+    assert!(!named.exact);
+    let bound = adopt_target(&exact).ok_or("exact selection")?;
+    assert_eq!(bound.key, "app:demo");
+    assert!(bound.exact);
+    assert!(adopt_target(&command(None, None)).is_none());
+    Ok(())
+}
