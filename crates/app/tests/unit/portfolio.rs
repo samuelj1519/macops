@@ -654,3 +654,44 @@ fn batch_text_shows_same_release_version_and_distinct_commit_ids() {
     assert!(text.contains("2.1.0 · aaaaaaa"), "{text}");
     assert!(text.contains("2.1.0 · bbbbbbb"), "{text}");
 }
+
+#[test]
+fn install_request_for_a_verified_claude_plugin_reports_current_without_a_writer() -> TestResult {
+    let (_temp, ctx, offer, binary) = crate::test_support::PluginTargetFixture::published_claude()?;
+    let id = offer.native_id();
+    let commit = offer.commit.clone();
+    let version = offer.version.clone();
+    let profiles = supported_profiles(&ctx)?;
+    let agents = agents(&profiles);
+    let profile = ctx.home.join(".claude-glm");
+    let registry = profile.join("plugins/installed_plugins.json");
+    let mut entries: Value = serde_json::from_slice(&fs::read(&registry)?)?;
+    entries["plugins"][&id][0]["gitCommitSha"] = json!(commit);
+    fs::write(&registry, serde_json::to_vec(&entries)?)?;
+    let (local, _) =
+        crate::capability::resource_capabilities::collect_observed(&ctx, &profiles, None, false)?;
+    let names = SkillAgents::default();
+    let request = Request::for_target(&id, Operation::Install, &names);
+    let offers = [plugin_install::Offer::Claude(Box::new(offer), binary)];
+    let sites = agents
+        .iter()
+        .map(|agent| classify(&ctx, &request, agent, &offers, &local, None))
+        .collect::<Vec<_>>();
+    let rows = preview(&ctx, &request, &sites, &offers, &agents, None);
+    let row = rows
+        .iter()
+        .find(|row| row["agent"] == "claude-glm")
+        .ok_or("profile")?;
+    assert_eq!(row["status"], "current");
+    assert_eq!(row["currentVersion"], version);
+    assert_eq!(row["targetVersion"], version);
+    assert_eq!(row["currentRevision"], commit);
+    assert_eq!(row["targetRevision"], commit);
+    let before = fs::read(&registry)?;
+    let report = perform_with(&ctx, &request, sites, &offers, rows, |_| {
+        Err(Error::new("unexpected_writer", "already installed"))
+    })?;
+    assert_eq!(report["incomplete"], false);
+    assert_eq!(fs::read(registry)?, before);
+    Ok(())
+}
