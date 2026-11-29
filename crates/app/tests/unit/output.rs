@@ -765,3 +765,20 @@ fn skill_journey_reports_install_preview_and_recovery_without_operation_ids() {
 
     assert!(terminal_line(TerminalLine::Section, "本机状态", false).contains("──  本机状态"));
 }
+
+#[test]
+fn fixed_target_upgrade_text_renders_both_commits_for_no_op() -> crate::test_support::TestResult {
+    let report = json!({"results":[{
+        "name":"demo",
+        "status":"up-to-date",
+        "currentVersion":"2.1.0",
+        "targetVersion":"2.1.0",
+        "currentRevision":"a".repeat(40),
+        "targetRevision":"a".repeat(40)
+    }]});
+    let text = journey(&["skill", "upgrade", "owner/repo"], &report)?;
+    assert!(text.contains("当前提交"), "{text}");
+    assert!(text.contains("目标提交"), "{text}");
+    assert!(!text.contains("来源提交"), "{text}");
+    Ok(())
+}

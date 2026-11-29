@@ -429,6 +429,35 @@ fn selected_plugin_plans_are_blocked_if_configuration_roots_overlap() -> TestRes
 }
 
 #[test]
+fn published_claude_at_target_keeps_both_revisions_without_switching_market() -> TestResult {
+    let (_temp, ctx, offer, binary) = crate::test_support::PluginTargetFixture::published_claude()?;
+    let id = offer.native_id();
+    let version = offer.version.clone();
+    let commit = offer.commit.clone();
+    let profiles = supported_profiles(&ctx)?;
+    let agents = agents(&profiles);
+    let (local, _) =
+        crate::capability::resource_capabilities::collect_observed(&ctx, &profiles, None, false)?;
+    let name = SkillAgents::default();
+    let request = Request::for_target(&id, Operation::Upgrade, &name);
+    let offers = [plugin_install::Offer::Claude(Box::new(offer), binary)];
+    let sites = agents
+        .iter()
+        .map(|agent| classify(&ctx, &request, agent, &offers, &local, None))
+        .collect::<Vec<_>>();
+    let rows = preview(&ctx, &request, &sites, &offers, &agents, None);
+    let row = rows
+        .iter()
+        .find(|row| row["status"] == "current")
+        .ok_or_else(|| format!("installed plugin should be current: {rows:?}"))?;
+    assert_eq!(row["currentVersion"], version);
+    assert_eq!(row["targetVersion"], version);
+    assert_eq!(row["currentRevision"], commit);
+    assert_eq!(row["targetRevision"], commit);
+    Ok(())
+}
+
+#[test]
 fn verified_source_switch_previews_new_version_and_skips_already_verified_target() -> TestResult {
     for installed in [false, true] {
         let (_temp, ctx, offer, basis) =

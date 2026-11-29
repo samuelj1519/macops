@@ -2343,6 +2343,51 @@ fn uninstall_archives_a_verified_profile_without_rewriting_its_receipt() -> Test
     Ok(())
 }
 
+impl crate::test_support::PluginTargetFixture {
+    pub(crate) fn published_claude()
+    -> std::result::Result<(tempfile::TempDir, Context, Offer, PathBuf), Box<dyn std::error::Error>>
+    {
+        let (temp, ctx, offer, binary) = fixture()?;
+        let path = ctx.home.join(".claude-glm");
+        let target = crate::agent::resource_agents::InstallTarget {
+            client: "claude".into(),
+            name: "claude:glm".into(),
+            directory: crate::capability::capability_store::binding(
+                &Directory::open(&path)?,
+                &path,
+            )?,
+            command: None,
+        };
+        install_with_target(
+            &ctx,
+            offer.clone(),
+            binary.clone(),
+            true,
+            &FIXTURE,
+            Some(target),
+        )?;
+        let markets: Value =
+            serde_json::from_slice(&fs::read(path.join("plugins/known_marketplaces.json"))?)?;
+        let checkout = Path::new(
+            markets[&offer.marketplace]["installLocation"]
+                .as_str()
+                .ok_or("checkout")?,
+        );
+        let payload = path
+            .join("plugins/cache")
+            .join(&offer.marketplace)
+            .join(&offer.plugin)
+            .join(&offer.version);
+        for (relative, _, _) in FILES {
+            fs::set_permissions(
+                payload.join(relative),
+                fs::metadata(checkout.join(relative))?.permissions(),
+            )?;
+        }
+        Ok((temp, ctx, offer, binary))
+    }
+}
+
 #[test]
 fn published_checkout_identity_cannot_be_reused_for_a_different_target_or_changed_tree()
 -> TestResult {

@@ -462,14 +462,18 @@ fn plan_plugin(
             Some((index, offer)) => {
                 match resource_agents::InstallTarget::capture(ctx, agent.profile) {
                     Ok(target) => {
-                        let done = offer.plugin_info().is_ok_and(|(_, version, _, commit)| {
+                        let known = offer.plugin_info().ok();
+                        let done = known.as_ref().is_some_and(|(_, version, _, commit)| {
                             crate::agent::plugin_lifecycle::matches_install(
                                 ctx, &target, id, version, commit,
                             )
                             .unwrap_or_default()
                         });
+                        site.target = known
+                            .map(|(_, version, _, commit)| (version.to_owned(), commit.to_owned()));
                         if done {
                             site.status = "current";
+                            site.revision = site.target.as_ref().map(|(_, commit)| commit.clone());
                         } else {
                             site.status = "planned";
                             site.work = Some(Work::Install(index, Box::new(target)));
@@ -506,7 +510,14 @@ fn plan_plugin(
                 site.work = Some(Work::Native(Box::new(intent)));
                 site.status = "planned";
             }
-            Ok(None) => site.status = "current",
+            Ok(None) => {
+                site.status = "current";
+                if operation == Operation::Upgrade
+                    && let Some((_, commit)) = &site.target
+                {
+                    site.revision = Some(commit.clone());
+                }
+            }
             Err(error) => site.reason = error.message,
         }
     }

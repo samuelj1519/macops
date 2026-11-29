@@ -8,31 +8,31 @@ pub(crate) struct TextLayout {
     pub terminal: bool,
 }
 
-type Fields = &'static [(&'static str, &'static str)];
+type Fields<'a> = &'a [(&'static str, &'static str)];
 
-const ID_NAME: Fields = &[("/id", "ID"), ("/name", "名称")];
-const RESOURCES: Fields = &[
+const ID_NAME: Fields<'static> = &[("/id", "ID"), ("/name", "名称")];
+const RESOURCES: Fields<'static> = &[
     ("/name", "名称"),
     ("/currentVersion", "当前版本"),
     ("/id", "ID"),
     ("/status", "状态"),
     ("/management", "管理方式"),
 ];
-const TOOLS: Fields = &[
+const TOOLS: Fields<'static> = &[
     ("/tool", "工具"),
     ("/version", "当前版本"),
     ("/live_pin", "本机固定版本"),
     ("/declared_pin", "源固定版本"),
     ("/status", "状态"),
 ];
-const OBSERVATIONS: Fields = &[
+const OBSERVATIONS: Fields<'static> = &[
     ("/id", "ID"),
     ("/observation/status", "观察"),
     ("/observation/version", "版本"),
     ("/baseline/comparison", "基线"),
     ("/observation/reason", "原因"),
 ];
-const VERSIONS: Fields = &[
+const VERSIONS: Fields<'static> = &[
     ("/id", "ID"),
     ("/installed/version", "当前版本"),
     ("/available", "可用版本"),
@@ -40,14 +40,14 @@ const VERSIONS: Fields = &[
     ("/status", "状态"),
     ("/error/code", "原因"),
 ];
-const APP_RESULTS: Fields = &[
+const APP_RESULTS: Fields<'static> = &[
     ("/id", "ID"),
     ("/currentVersion", "当前版本"),
     ("/available", "可用版本"),
     ("/status", "状态"),
     ("/error/code", "原因"),
 ];
-const JOURNALS: Fields = &[
+const JOURNALS: Fields<'static> = &[
     ("/id", "操作号"),
     ("/plan/package/name", "目标"),
     ("/plan/action", "动作"),
@@ -204,7 +204,7 @@ fn cell(value: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn record(title: &str, value: &Value, fields: Fields) -> String {
+fn record(title: &str, value: &Value, fields: Fields<'_>) -> String {
     let mut text = format!("{title}\n");
     for &(key, label) in fields {
         if let Some(value) = cell(value, key) {
@@ -214,7 +214,7 @@ fn record(title: &str, value: &Value, fields: Fields) -> String {
     text
 }
 
-fn table(layout: TextLayout, title: &str, value: &Value, fields: Fields) -> String {
+fn table(layout: TextLayout, title: &str, value: &Value, fields: Fields<'_>) -> String {
     let mut text = format!("{title}\n");
     let rows = value.as_array().map_or(&[][..], Vec::as_slice);
     if rows.is_empty() {
@@ -275,7 +275,7 @@ fn table(layout: TextLayout, title: &str, value: &Value, fields: Fields) -> Stri
 }
 
 fn resource_detail(layout: TextLayout, value: &Value) -> String {
-    let fields: Fields = match value["kind"].as_str() {
+    let fields: Fields<'_> = match value["kind"].as_str() {
         Some("application") => &[
             ("/manager", "维护渠道"),
             ("/scope", "安装范围"),
@@ -466,7 +466,7 @@ pub(crate) fn recovery_hint(data: &Value) -> Option<&'static str> {
     original_operation(data).map(|_| "重试时会先检查这次结果。运行 mo recover 可查看记录。")
 }
 
-fn batches(layout: TextLayout, title: &str, data: &Value, fields: Fields) -> String {
+fn batches(layout: TextLayout, title: &str, data: &Value, fields: Fields<'_>) -> String {
     let mut text = table(layout, title, &data["results"], fields);
     for row in data["results"].as_array().into_iter().flatten() {
         if let Some(hint) = recovery_hint(row.get("operation").unwrap_or(row)) {
@@ -818,49 +818,7 @@ fn skill_summary(layout: TextLayout, command: &SkillCmd, data: &Value) -> Option
                 ("/reason", "原因"),
             ],
         )),
-        SkillCmd::Upgrade(_) => {
-            let rows = data["results"].as_array()?;
-            if rows.iter().all(|row| row["status"] == "fixed-version") && !rows.is_empty() {
-                let mut text = String::from("所选技能固定在当前版本。\n");
-                for row in rows {
-                    if let Some(version) = cell(row, "/currentVersion") {
-                        let name = cell(row, "/name").unwrap_or_default();
-                        let _ = writeln!(text, "{name} · 当前版本 {version}");
-                    }
-                }
-                let repositories: std::collections::BTreeSet<_> = rows
-                    .iter()
-                    .filter_map(|row| row["repository"].as_str())
-                    .collect();
-                for source in repositories {
-                    let _ = writeln!(
-                        text,
-                        "查看其他版本　mo recommend {}",
-                        sanitize(source, false)
-                    );
-                }
-                return Some(text);
-            }
-            Some(batches(
-                layout,
-                "技能维护结果",
-                data,
-                &[
-                    ("/journal/plan/package/name", "目标"),
-                    ("/name", "技能"),
-                    ("/recipe", "配方"),
-                    ("/recipe/install_name", "安装名"),
-                    ("/recipe/source/commit", "来源提交"),
-                    ("/currentVersion", "当前版本"),
-                    ("/currentRevision", "当前提交"),
-                    ("/targetVersion", "目标版本"),
-                    ("/mode", "动作"),
-                    ("/journal/phase", "阶段"),
-                    ("/status", "状态"),
-                    ("/error/code", "原因"),
-                ],
-            ))
-        }
+        SkillCmd::Upgrade(_) => skill_upgrade_summary(layout, data),
         SkillCmd::Sync(_) | SkillCmd::Policy { .. }
             if data.get("status").is_some() || data.get("plan").is_some() =>
         {
@@ -880,6 +838,55 @@ fn skill_summary(layout: TextLayout, command: &SkillCmd, data: &Value) -> Option
         }
         _ => None,
     }
+}
+
+fn skill_upgrade_summary(layout: TextLayout, data: &Value) -> Option<String> {
+    let rows = data["results"].as_array()?;
+    if rows.iter().all(|row| row["status"] == "fixed-version") && !rows.is_empty() {
+        let mut text = String::from("所选技能固定在当前版本。\n");
+        for row in rows {
+            if let Some(version) = cell(row, "/currentVersion") {
+                let name = cell(row, "/name").unwrap_or_default();
+                let _ = writeln!(text, "{name} · 当前版本 {version}");
+            }
+        }
+        let repositories: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter_map(|row| row["repository"].as_str())
+            .collect();
+        for source in repositories {
+            let _ = writeln!(
+                text,
+                "查看其他版本　mo recommend {}",
+                sanitize(source, false)
+            );
+        }
+        return Some(text);
+    }
+    let revision_column = if rows.iter().any(|row| row["targetRevision"].is_string()) {
+        ("/targetRevision", "目标提交")
+    } else {
+        ("/recipe/source/commit", "来源提交")
+    };
+    Some(batches(
+        layout,
+        "技能维护结果",
+        data,
+        &[
+            ("/journal/plan/package/name", "目标"),
+            ("/name", "技能"),
+            ("/recipe", "配方"),
+            ("/recipe/install_name", "安装名"),
+            revision_column,
+            ("/currentVersion", "当前版本"),
+            ("/currentRevision", "当前提交"),
+            ("/targetVersion", "目标版本"),
+            ("/mode", "动作"),
+            ("/journal/phase", "阶段"),
+            ("/status", "状态"),
+            ("/error/code", "原因"),
+        ],
+    ))
 }
 
 fn agent_summary(layout: TextLayout, command: &AgentCmd, data: &Value) -> Option<String> {
