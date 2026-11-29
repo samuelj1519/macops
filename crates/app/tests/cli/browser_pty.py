@@ -145,6 +145,10 @@ try:
         choose_all = scenario == "skill-agent-picker-all-cancel"
         offset = type_key(b"\x1b[A \r" if choose_all else b" \r")
         expect("共享目录会影响", offset)
+        expect("提交 aaaaaaa", offset)
+        expect("提交 bbbbbbb", offset)
+        expect("原生命令", offset)
+        expect("https://github.com/owner/repo/tree/" + "b" * 40, offset)
         expect("确认执行", offset)
         plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(capture[offset:]))
         headers = ("Agent", "状态", "当前版本", "目标版本", "安装位置")

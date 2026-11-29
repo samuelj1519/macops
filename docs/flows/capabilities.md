@@ -9,8 +9,8 @@ mo skill upgrade owner/repo --agent claude-mi --agent claude-glm --dry-run
 ```
 
 1. CLI 将命令交给 `lib::run_pipeline`，命中按 Agent 编排的请求时由 `skills::portfolio` 处理。它解析名称和来源，读取配置及现有安装。
-2. `portfolio` 按目标生成计划，核对共享范围和固定来源。预演列出 Agent、位置、现有版本、目标版本和原因。
-3. 确认后执行计划。相同物理目标与相同操作复用一次结果。原生插件交给客户端适配器，共享技能交给 Skills CLI 安装和核验流程。
+2. `portfolio` 为仓库升级解析一次目标提交。未指定引用时解析仓库当前默认引用；`@REF` 或 `--revision SHA` 指定本次目标。Claude、Codex、Cursor 的适配器使用同一目标，再按实际安装生成计划并核对共享范围。预演列出 Agent、位置、现有版本、目标版本和原因；缺少语义版本时显示提交号。
+3. 确认时核对计划、可确定的原生命令和共享目录影响。确认后执行固定计划，不重新解析浮动引用。相同物理目标与相同操作复用一次结果。原生插件交给客户端适配器，共享技能交给 Skills CLI 安装和核验流程。
 4. 每项写完核对实际状态，将结果填回关联的 Agent。遇到未知结果时停止启动后续独立操作。
 
 | 计划或执行遇到的情况 | 行为 | 下一步 |
@@ -27,7 +27,7 @@ mo skill upgrade owner/repo --agent claude-mi --agent claude-glm --dry-run
 
 ## 共享技能的安装与接管
 
-共享技能的安装先解析固定 Git 来源和技能成员。用户确认范围后，由 Skills CLI 写入，macops 按原计划核对实际安装，再记录来源、成员、安装名和客户端等后续维护证据。一个仓库可以选择多个成员。仓库版本固定到标签或提交后，在命令中提供新的明确引用才会改变固定目标。
+共享技能的安装先解析固定 Git 来源和技能成员。用户确认范围后，由 Skills CLI 写入，macops 按原计划核对实际安装，再记录来源、成员、安装名和客户端等后续维护证据。一个仓库可以选择多个成员。`mo skill upgrade OWNER/REPO` 为本次仓库升级确定新目标，即使现有安装记录固定在旧提交也会比较和升级。按成员或旧 `--only`、`--all` 入口维护固定配方时，仍需明确指定新引用才会改变固定目标。
 
 第一次维护其他方式装好的兼容技能时，程序可先提出接管当前安装。确认后以已核对的实际目录和版本记录基线。目录、来源或成员有歧义时，以结果提示为准。固定来源的派生交付走另一条受控路径，从固定 Git 对象构建，再按配方选择成员、应用许可约束、精确编辑及调用元数据。 [共享技能实现](../../crates/app/src/skills/native_skills_journey.rs) · [来源载荷实现](../../crates/app/src/source/source_payload.rs) · [共享技能模型](../models/control_plane/SharedSkillJourney.tla)
 

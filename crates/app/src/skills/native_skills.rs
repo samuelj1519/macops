@@ -19,6 +19,7 @@ use crate::{
         native_skills_assets::{self, Prepared},
         native_skills_files::{self as disk, Snapshot},
         native_skills_steps::{self, Customization},
+        public_skill,
         rules::native_skills::{self as policy, Book, Recipe},
     },
 };
@@ -1955,6 +1956,16 @@ pub(super) struct SharedMaintenance {
     fence: InputFence,
     members: Vec<(Recipe, Recipe)>,
     action: Action,
+    preview: SharedPreview,
+}
+
+pub(super) struct SharedPreview {
+    pub current_version: Option<String>,
+    pub current_revision: Option<String>,
+    pub target_version: Option<String>,
+    pub target_revision: Option<String>,
+    pub changes: bool,
+    pub commands: Vec<domain::CommandSpec>,
 }
 
 pub(super) fn plan_shared(
@@ -1981,10 +1992,18 @@ pub(super) fn plan_shared(
             reference.repository.key().to_owned(),
             Some(commit.as_str().to_owned()),
         )
+    } else if operation == Operation::Upgrade && public_skill::Request::parse(source).is_ok() {
+        let commit = public_skill::Request::upgrade_target(
+            source,
+            revision,
+            public_skill::Request::resolve,
+        )?;
+        (source.to_owned(), Some(commit.as_str().to_owned()))
     } else {
         (source.to_owned(), revision.map(str::to_owned))
     };
     let installed = journey::installed_selection(ctx, &source)?.ok_or_else(required)?;
+    let needs_adoption = !installed.unowned.is_empty();
     let action = match operation {
         Operation::Upgrade => Action::Upgrade,
         Operation::Uninstall => Action::Uninstall,
@@ -2005,15 +2024,64 @@ pub(super) fn plan_shared(
         members.push((old, next));
     }
     installed.fence.verify()?;
+    let current_version = common_version(
+        members
+            .iter()
+            .map(|(old, _)| installed_version(ctx, &old.install_name)),
+    );
+    let current_revision = common_version(
+        members
+            .iter()
+            .map(|(old, _)| Some(old.source.commit.clone())),
+    );
+    let target_revision = (action == Action::Upgrade)
+        .then(|| {
+            common_version(
+                members
+                    .iter()
+                    .map(|(_, next)| Some(next.source.commit.clone())),
+            )
+        })
+        .flatten();
+    let target_version = (action == Action::Upgrade
+        && members
+            .iter()
+            .all(|(old, next)| old.source.commit == next.source.commit))
+    .then(|| current_version.clone())
+    .flatten();
+    let changes = needs_adoption
+        || members
+            .iter()
+            .any(|(old, next)| action != Action::Upgrade || old != next);
+    let commands = members
+        .iter()
+        .filter(|(old, next)| (action != Action::Upgrade || old != next) && policy::generated(next))
+        .filter_map(|(_, next)| mutation_command(next, action, None).transpose())
+        .collect::<Result<Vec<_>>>()?;
     Ok(SharedPlan::Maintain(SharedMaintenance {
         source,
         fence: installed.fence,
         members,
         action,
+        preview: SharedPreview {
+            current_version,
+            current_revision,
+            target_version,
+            target_revision,
+            changes,
+            commands,
+        },
     }))
 }
 
 impl SharedPlan {
+    pub(super) fn preview(&self) -> Option<&SharedPreview> {
+        match self {
+            Self::Install(_) => None,
+            Self::Maintain(plan) => Some(&plan.preview),
+        }
+    }
+
     pub(super) fn run(self, ctx: &Context) -> Result<Value> {
         match self {
             Self::Install(plan) => plan.run(ctx, false, true, true),
@@ -2074,7 +2142,8 @@ impl SharedMaintenance {
             .then(|| common_version(names.iter().map(|name| installed_version(ctx, name))))
             .flatten();
         Ok(with_current_version(
-            json!({"status":if writes {"changed"} else {"current"}}),
+            json!({"status":if writes {"changed"} else {"current"},
+                "currentRevision":self.preview.target_revision}),
             version,
         ))
     }
@@ -2139,6 +2208,25 @@ fn upgrade(
         return Ok(report);
     }
     let recipes = selected_recipes(ctx, &selection)?;
+    if let Some(target) = selection.name.as_deref()
+        && !selection.all
+        && selection.only.is_empty()
+        && selection.change_id.is_none()
+        && public_skill::Request::parse(target.strip_prefix("source:").unwrap_or(target)).is_ok()
+    {
+        for recipe in &recipes {
+            verify_managed_skill(ctx, recipe)?;
+        }
+        selection.revision = Some(
+            public_skill::Request::upgrade_target(
+                target,
+                selection.revision.as_deref(),
+                public_skill::Request::resolve,
+            )?
+            .as_str()
+            .to_owned(),
+        );
+    }
     run_upgrades(ctx, recipes, selection.revision.as_deref(), dry, yes)
 }
 

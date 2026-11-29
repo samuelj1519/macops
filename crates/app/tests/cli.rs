@@ -127,10 +127,11 @@ fn capability_agent_picker_explains_shared_scope_before_cancel() -> TestResult {
     fs::create_dir(f.home.join(".cursor"))?;
     let lock = f.home.join(".agents/.skill-lock.json");
     let before = fs::read(&lock)?;
+    let source = format!("owner/repo@{}", "b".repeat(40));
     for scenario in ["skill-agent-picker-cancel", "skill-agent-picker-all-cancel"] {
         chezmoi_native::run_browser_pty(
             &f,
-            &["skill", "upgrade", "owner/repo"],
+            &["skill", "upgrade", &source],
             scenario,
             &f.home,
             "100",
@@ -408,7 +409,15 @@ fn skill_adoption_by_repository_uses_local_evidence_without_running_the_installe
     );
     assert_eq!(adopted["data"]["results"][0]["nativeInvoked"], false);
     assert_eq!(fs::read(&lock)?, before);
-    let (out, next) = f.run(&["skill", "upgrade", "owner/repo", "--dry-run"])?;
+    let (out, next) = f.run(&[
+        "skill",
+        "upgrade",
+        "--only",
+        "example",
+        "--only",
+        "extra",
+        "--dry-run",
+    ])?;
     assert_code(&out, 0);
     assert_eq!(next["data"]["results"][0]["status"], "fixed-version");
     Ok(())
@@ -553,7 +562,7 @@ fn explicit_skill_upgrade_pins_the_new_version_and_checks_local_presence() -> Te
         result["data"]["results"][0]["journal"]["phase"],
         "succeeded"
     );
-    let (out, result) = f.run(&["skill", "upgrade", "owner/repo", "--dry-run"])?;
+    let (out, result) = f.run(&["skill", "upgrade", "--only", "example", "--dry-run"])?;
     assert_code(&out, 0);
     assert_eq!(result["data"]["results"][0]["status"], "fixed-version");
     let record: serde_json::Value = serde_json::from_slice(&fs::read(&lock)?)?;

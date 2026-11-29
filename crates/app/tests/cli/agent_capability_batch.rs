@@ -34,6 +34,144 @@ fn rows(report: &Value) -> Option<&Vec<Value>> {
 }
 
 #[test]
+fn shared_upgrade_preview_and_execution_use_the_same_revision_for_all_consumers() -> TestResult {
+    let f = Fixture::new()?;
+    native_skill_fixture(&f, &["demo"])?;
+    super::public_skill_runner(&f)?;
+    fs::create_dir(f.home.join(".codex"))?;
+    fs::create_dir(f.home.join(".cursor"))?;
+    let skill = f.home.join(".agents/skills/demo/SKILL.md");
+    fs::write(
+        &skill,
+        "---\nname: demo\nmetadata:\n  version: '1.0.0'\n---\nbody\n",
+    )?;
+    fs::write(f.home.join("fixture-skill-version"), "2.0.0")?;
+    let commit = "b".repeat(40);
+    let args = [
+        "skill",
+        "upgrade",
+        "owner/repo",
+        "--agent",
+        "codex",
+        "--agent",
+        "cursor-agent",
+        "--shared",
+        "--revision",
+        &commit,
+    ];
+    let original = fs::read(f.home.join(".agents/.skill-lock.json"))?;
+    let (out, preview) = f.run(&[&args[..], &["--dry-run"]].concat())?;
+    assert_code(&out, 0);
+    let planned = rows(&preview).ok_or("preview rows")?;
+    assert_eq!(planned.len(), 2);
+    for row in planned {
+        assert_eq!(row["currentVersion"], "1.0.0");
+        assert_eq!(row["currentRevision"], "a".repeat(40));
+        assert_eq!(row["targetRevision"], commit);
+        assert_eq!(row["status"], "planned");
+    }
+    assert_eq!(fs::read(f.home.join(".agents/.skill-lock.json"))?, original);
+    assert!(!f.home.join("native-calls.jsonl").exists());
+    assert!(!f.file("state").exists());
+
+    let (out, changed) = f.run(&[&args[..], &["--yes"]].concat())?;
+    assert_code(&out, 0);
+    for row in rows(&changed).ok_or("changed rows")? {
+        assert_eq!(row["status"], "changed");
+        assert_eq!(row["currentVersion"], "2.0.0");
+        assert_eq!(row["currentRevision"], commit);
+        assert_eq!(row["targetRevision"], commit);
+    }
+    let lock: Value = serde_json::from_slice(&fs::read(f.home.join(".agents/.skill-lock.json"))?)?;
+    assert_eq!(lock["skills"]["demo"]["commit"], commit);
+    assert!(fs::read_to_string(&skill)?.contains("2.0.0"));
+    let calls = fs::read_to_string(f.home.join("native-calls.jsonl"))?;
+    assert_eq!(calls.lines().count(), 1);
+    let call: Value = serde_json::from_str(calls.trim())?;
+    assert!(
+        call["args"]
+            .as_array()
+            .ok_or("native argv")?
+            .iter()
+            .any(|arg| arg.as_str().is_some_and(|arg| arg.contains(&commit)))
+    );
+    let (out, current) = f.run(&[&args[..], &["--dry-run"]].concat())?;
+    assert_code(&out, 0);
+    for row in rows(&current).ok_or("current rows")? {
+        assert_eq!(row["status"], "current");
+        assert_eq!(row["currentVersion"], "2.0.0");
+        assert_eq!(row["currentRevision"], commit);
+    }
+    assert_eq!(
+        fs::read_to_string(f.home.join("native-calls.jsonl"))?,
+        calls
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_repository_upgrade_changes_only_old_members_and_rejects_conflicting_targets() -> TestResult
+{
+    let f = Fixture::new()?;
+    native_skill_fixture(&f, &["demo", "helper"])?;
+    super::public_skill_runner(&f)?;
+    fs::create_dir(f.home.join(".codex"))?;
+    fs::create_dir(f.home.join(".cursor"))?;
+    let lock = f.home.join(".agents/.skill-lock.json");
+    let mut records: Value = serde_json::from_slice(&fs::read(&lock)?)?;
+    records["skills"]["helper"]["commit"] = json!("b".repeat(40));
+    records["skills"]["helper"]["ref"] = json!("b".repeat(40));
+    write_json(&lock, &records)?;
+    let (out, _) = f.run(&["skill", "adopt", "owner/repo", "--yes"])?;
+    assert_code(&out, 0);
+    let source = format!("owner/repo@{}", "b".repeat(40));
+    let args = ["skill", "upgrade", &source, "--agent", "all", "--shared"];
+    let original = fs::read(&lock)?;
+    let (out, conflict) =
+        f.run(&[&args[..], &["--revision", &"c".repeat(40), "--yes"]].concat())?;
+    assert_code(&out, 3);
+    assert_eq!(conflict["error"]["code"], "source_revision_selection");
+    assert_eq!(fs::read(&lock)?, original);
+    assert!(!f.home.join("native-calls.jsonl").exists());
+    let (out, preview) = f.run(&[&args[..], &["--dry-run"]].concat())?;
+    assert_code(&out, 0);
+    for row in rows(&preview).ok_or("mixed preview")? {
+        assert!(row["currentVersion"].is_null());
+        assert!(row["currentRevision"].is_null());
+        assert_eq!(row["targetRevision"], "b".repeat(40));
+        assert_eq!(row["status"], "planned");
+    }
+    let helper = fs::read(f.home.join(".agents/skills/helper/SKILL.md"))?;
+    let (out, changed) = f.run(&[&args[..], &["--yes"]].concat())?;
+    assert_code(&out, 0);
+    for row in rows(&changed).ok_or("mixed result")? {
+        assert_eq!(row["status"], "changed");
+        assert_eq!(row["currentRevision"], "b".repeat(40));
+        assert!(row["currentVersion"].is_null());
+    }
+    let calls = fs::read_to_string(f.home.join("native-calls.jsonl"))?;
+    assert_eq!(calls.lines().count(), 1);
+    assert_eq!(serde_json::from_str::<Value>(calls.trim())?["name"], "demo");
+    assert_eq!(
+        fs::read(f.home.join(".agents/skills/helper/SKILL.md"))?,
+        helper
+    );
+    let (out, current) = f.run(&[&args[..], &["--yes"]].concat())?;
+    assert_code(&out, 0);
+    assert!(
+        rows(&current)
+            .ok_or("current result")?
+            .iter()
+            .all(|row| row["status"] == "current")
+    );
+    assert_eq!(
+        fs::read_to_string(f.home.join("native-calls.jsonl"))?,
+        calls
+    );
+    Ok(())
+}
+
+#[test]
 fn preview_resolves_exact_agent_plugin_and_separates_unsupported_and_missing_targets() -> TestResult
 {
     let f = Fixture::new()?;

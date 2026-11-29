@@ -53,6 +53,21 @@ impl Request {
         })
     }
 
+    pub(super) fn upgrade_target(
+        input: &str,
+        revision: Option<&str>,
+        resolve: impl FnOnce(&Self) -> Result<ObjectId>,
+    ) -> Result<ObjectId> {
+        if input.contains('@') && revision.is_some() {
+            return Err(Error::attention(
+                "source_revision_selection",
+                "指定 @版本时不能同时指定 --revision。",
+            ));
+        }
+        let request = Self::parse(input.strip_prefix("source:").unwrap_or(input))?;
+        revision.map_or_else(|| resolve(&request), ObjectId::parse)
+    }
+
     pub(super) fn claude_offer_at(
         &self,
         commit: &ObjectId,

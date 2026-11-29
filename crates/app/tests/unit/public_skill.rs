@@ -17,6 +17,38 @@ struct Repo {
     runner: Runner,
 }
 
+#[test]
+fn repository_upgrade_target_uses_default_or_explicit_input_and_rejects_conflicts() -> TestResult {
+    let target = Request::upgrade_target("owner/repo", None, |request| {
+        assert_eq!(request.repository.key(), "owner/repo");
+        assert!(matches!(request.reference, Reference::Head));
+        ObjectId::parse(&"b".repeat(40))
+    })?;
+    assert_eq!(target.as_str(), "b".repeat(40));
+    let tagged = Request::upgrade_target("source:owner/repo@v2.0.0", None, |request| {
+        assert!(matches!(request.reference, Reference::Named(_)));
+        ObjectId::parse(&"c".repeat(40))
+    })?;
+    assert_eq!(tagged.as_str(), "c".repeat(40));
+    let explicit = Request::upgrade_target("owner/repo", Some(&"a".repeat(40)), |_| {
+        Err(Error::attention(
+            "unexpected_resolve",
+            "explicit target must not resolve again",
+        ))
+    })?;
+    assert_eq!(explicit.as_str(), "a".repeat(40));
+    let conflict = Request::upgrade_target("owner/repo@v2.0.0", Some(&"a".repeat(40)), |_| {
+        Err(Error::attention(
+            "unexpected_resolve",
+            "conflict must reject before resolution",
+        ))
+    })
+    .err()
+    .ok_or("target conflict")?;
+    assert_eq!(conflict.code, "source_revision_selection");
+    Ok(())
+}
+
 impl Repo {
     fn new(request: &Request) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir_in("/private/tmp")?;

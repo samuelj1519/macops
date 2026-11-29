@@ -155,12 +155,13 @@ fn plugin_catalog_keeps_only_verified_target_commit_and_uses_exact_fallback() ->
         },
     };
     let repo = public_skill::Request::parse(request.name)?;
-    let first = verified_offers(&ctx, &request, Some(&repo), &agents, &[0], &[], &sources)?;
+    let first = verified_offers(&ctx, &request, Some(&repo), &agents, &[0], &[], &sources)?.offers;
     assert_eq!(first[0].plugin_info()?.3, "a".repeat(40));
 
     request.name = "owner/repo@v2.0.0";
     let pinned = public_skill::Request::parse(request.name)?;
-    let tagged = verified_offers(&ctx, &request, Some(&pinned), &agents, &[0], &[], &sources)?;
+    let tagged =
+        verified_offers(&ctx, &request, Some(&pinned), &agents, &[0], &[], &sources)?.offers;
     assert_eq!(tagged.len(), 1);
     assert_eq!(tagged[0].plugin_info()?.3, "b".repeat(40));
     let a = "a".repeat(40);
@@ -168,11 +169,12 @@ fn plugin_catalog_keeps_only_verified_target_commit_and_uses_exact_fallback() ->
     assert!(verified_offers(&ctx, &request, Some(&pinned), &agents, &[0], &[], &sources).is_err());
 
     request.name = "owner/repo";
-    let exact = verified_offers(&ctx, &request, Some(&repo), &agents, &[0], &[], &sources)?;
+    let exact = verified_offers(&ctx, &request, Some(&repo), &agents, &[0], &[], &sources)?.offers;
     assert_eq!(exact.len(), 1);
     assert_eq!(exact[0].plugin_info()?.3, a);
     request.kind = Operation::Upgrade;
-    let no_install = verified_offers(&ctx, &request, Some(&repo), &agents, &[0], &[], &sources)?;
+    let no_install =
+        verified_offers(&ctx, &request, Some(&repo), &agents, &[0], &[], &sources)?.offers;
     assert_eq!(no_install.len(), 0);
     assert!(!ctx.state.exists());
     Ok(())
@@ -197,6 +199,159 @@ fn observed_claude_plugin(profile: &Path) -> TestResult {
         }))?,
     )?;
     Ok(())
+}
+
+#[test]
+fn repository_upgrade_catalog_resolves_a_new_target_without_an_explicit_revision() -> TestResult {
+    let (_temp, ctx) = fixture()?;
+    observed_claude_plugin(&ctx.home.join(".claude-mi"))?;
+    observed_claude_plugin(&ctx.home.join(".claude-glm"))?;
+    let profiles = resource_agents::profile_roots_matching(&ctx, |client, _| client == "claude")?;
+    let agents = agents(&profiles);
+    let (local, _) =
+        crate::capability::resource_capabilities::collect_observed(&ctx, &profiles, None, false)?;
+    let names = SkillAgents::default();
+    let request = Request::for_target("owner/repo", Operation::Upgrade, &names);
+    let repo = public_skill::Request::parse(request.name)?;
+    let sources = PluginSources {
+        initial: |_, _| Ok(vec![offer()?]),
+        resolve: |_| ObjectId::parse(&"b".repeat(40)),
+        claude_at: |_, _, commit| Ok(Some(offer_at(commit)?)),
+    };
+    let plan = verified_offers(&ctx, &request, Some(&repo), &agents, &[0], &local, &sources)?;
+    assert_eq!(
+        plan.target.as_ref().map(ObjectId::as_str),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    let offers = plan.offers;
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].plugin_info()?.3, "b".repeat(40));
+    assert!(!ctx.state.exists());
+    Ok(())
+}
+
+fn shared_repository_fixture(ctx: &Context) -> TestResult {
+    let root = ctx.home.join(".agents/skills");
+    let mut records = serde_json::Map::new();
+    for (name, revision, version) in [("demo", "a", "1.0.0"), ("helper", "b", "2.0.0")] {
+        let path = root.join(name);
+        fs::create_dir_all(&path)?;
+        fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\nmetadata:\n  version: '{version}'\n---\nbody\n"),
+        )?;
+        records.insert(
+            name.into(),
+            json!({"source":"owner/repo","sourceType":"github",
+            "sourceUrl":"https://github.com/owner/repo","commit":revision.repeat(40),
+            "ref":revision.repeat(40),"skillPath":format!("skills/{name}/SKILL.md"),
+            "skillFolderHash":"a".repeat(40),"installMode":"copy",
+            "installedAt":"2026-11-20T00:00:00.000Z","updatedAt":"2026-11-20T00:00:00.000Z"}),
+        );
+    }
+    fs::write(
+        ctx.home.join(".agents/.skill-lock.json"),
+        serde_json::to_vec(&json!({"version":3,"skills":records}))?,
+    )?;
+    let node = ctx
+        .home
+        .join(".local/share/mise/installs/node/latest/bin/node");
+    fs::create_dir_all(node.parent().ok_or("node parent")?)?;
+    fs::copy("/usr/bin/true", node)?;
+    let runner = ctx.home.join(".npm/_npx/fixture/node_modules/skills");
+    fs::create_dir_all(runner.join("bin"))?;
+    fs::write(runner.join("bin/cli.mjs"), "// Synthetic plan fixture")?;
+    fs::write(
+        runner.join("package.json"),
+        br#"{"name":"skills","version":"1.9.0","bin":{"skills":"./bin/cli.mjs"}}"#,
+    )?;
+    fs::create_dir(ctx.home.join(".codex"))?;
+    fs::create_dir(ctx.home.join(".cursor"))?;
+    Ok(())
+}
+
+#[test]
+fn repository_upgrade_freezes_one_default_target_for_plugins_and_shared_members() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RESOLUTIONS: AtomicUsize = AtomicUsize::new(0);
+    RESOLUTIONS.store(0, Ordering::SeqCst);
+    let (_temp, ctx) = fixture()?;
+    shared_repository_fixture(&ctx)?;
+    observed_claude_plugin(&ctx.home.join(".claude-mi"))?;
+    observed_claude_plugin(&ctx.home.join(".claude-glm"))?;
+    let profiles = supported_profiles(&ctx)?;
+    let agents = agents(&profiles);
+    let (local, _) =
+        crate::capability::resource_capabilities::collect_observed(&ctx, &profiles, None, false)?;
+    let names = SkillAgents {
+        shared: true,
+        ..SkillAgents::default()
+    };
+    let request = Request::for_target("owner/repo", Operation::Upgrade, &names);
+    let repo = public_skill::Request::parse(request.name)?;
+    let sources = PluginSources {
+        initial: |_, _| Ok(vec![offer()?]),
+        resolve: |_| {
+            let calls = RESOLUTIONS.fetch_add(1, Ordering::SeqCst);
+            ObjectId::parse(&if calls == 0 { "b" } else { "c" }.repeat(40))
+        },
+        claude_at: |_, _, commit| Ok(Some(offer_at(commit)?)),
+    };
+    let picked = (0..agents.len()).collect::<Vec<_>>();
+    let plan = verified_offers(
+        &ctx,
+        &request,
+        Some(&repo),
+        &agents,
+        &picked,
+        &local,
+        &sources,
+    )?;
+    let frozen = plan.request(request, Some(repo.repository.key()));
+    assert_eq!(RESOLUTIONS.load(Ordering::SeqCst), 1);
+    assert_eq!(plan.offers.len(), 1);
+    assert_eq!(plan.offers[0].plugin_info()?.3, "b".repeat(40));
+    assert_eq!(
+        frozen.revision,
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    for _ in 0..2 {
+        let shared = native_skills::plan_shared(&ctx, frozen.name, frozen.kind, frozen.revision)?;
+        let summary = shared.preview().ok_or("shared maintenance")?;
+        assert_eq!(summary.target_revision.as_deref(), frozen.revision);
+        assert_eq!(summary.current_revision, None);
+        assert_eq!(summary.current_version, None);
+        assert!(summary.changes);
+        assert_eq!(summary.commands.len(), 1);
+        let command = &summary.commands[0];
+        assert!(command.args.iter().any(|arg| arg.contains(&"b".repeat(40))));
+        assert!(command.args.iter().any(|arg| arg == "demo"));
+        assert!(!command.args.iter().any(|arg| arg == "helper"));
+    }
+    assert_eq!(RESOLUTIONS.load(Ordering::SeqCst), 1);
+    assert!(!ctx.state.exists());
+    Ok(())
+}
+
+#[test]
+fn shared_version_columns_show_verified_revisions_when_metadata_is_missing() {
+    let rows = [
+        json!({"agent":"codex","status":"planned","directory":"/fixture/shared",
+        "currentVersion":null,"targetVersion":null,
+        "currentRevision":"a".repeat(40),"targetRevision":"b".repeat(40)}),
+    ];
+    let text = batch_text(&rows, 140, true);
+    assert!(text.contains("提交 aaaaaaa"), "{text}");
+    assert!(text.contains("提交 bbbbbbb"), "{text}");
+    let result = batch_text(&rows, 140, false);
+    assert!(result.contains("当前版本"), "{result}");
+    assert!(result.contains("提交 aaaaaaa"), "{result}");
+    let unknown = batch_text(
+        &[json!({"agent":"cursor-agent","status":"blocked"})],
+        140,
+        true,
+    );
+    assert!(unknown.contains("未知"), "{unknown}");
 }
 
 #[test]

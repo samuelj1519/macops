@@ -38,6 +38,8 @@ mo skill upgrade owner/repo --agent all --dry-run
 
 插件可按可核验的来源仓库查找，也可使用清单显示的完整名称，例如 `widget@fixture-market`。预演时核对所选的 Agent 和安装位置。
 
+仓库升级为本次请求解析同一个目标提交，各 Agent 使用各自的安装适配器执行。现有安装记录固定在旧提交，不会阻止 `mo skill upgrade OWNER/REPO` 更新。需要固定本次目标时使用 `OWNER/REPO@REF` 或 `--revision SHA`，两者不能同时使用。缺少语义版本时，按 Agent 的预览和结果显示提交号。
+
 ## 配方与兼容入口
 
 | 命令 | 用途 |

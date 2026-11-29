@@ -196,8 +196,14 @@ fn configured_native_source_does_not_hide_an_unconfigured_source() -> TestResult
     let receipts = fs::read(&receipt)?;
     let raw_lock = fs::read(&lock)?;
 
-    let (out, original) =
-        n.f.run(&["skill", "upgrade", "source:owner/repo", "--dry-run"])?;
+    let (out, original) = n.f.run(&[
+        "skill",
+        "upgrade",
+        "source:owner/repo",
+        "--revision",
+        &"a".repeat(40),
+        "--dry-run",
+    ])?;
     assert_code(&out, 0);
     assert_eq!(
         original["data"]["results"][0]["recipe"]["installName"],

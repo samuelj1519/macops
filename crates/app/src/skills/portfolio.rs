@@ -51,6 +51,7 @@ struct Request<'a> {
     agents: &'a SkillAgents,
     revision: Option<&'a str>,
     switch_source: bool,
+    shared_approved: bool,
 }
 
 impl<'a> Request<'a> {
@@ -62,6 +63,7 @@ impl<'a> Request<'a> {
             agents,
             revision: None,
             switch_source: false,
+            shared_approved: agents.shared,
         }
     }
 }
@@ -584,7 +586,7 @@ fn verified_offers(
     picked: &[usize],
     local: &[Resource],
     sources: &PluginSources,
-) -> Result<Vec<plugin_install::Offer>> {
+) -> Result<RepositoryPlan> {
     let repository = repo.map(|parsed| parsed.repository.key());
     let query = request.name;
     let needs_offer = request.kind == Operation::Install
@@ -604,7 +606,21 @@ fn verified_offers(
                         .any(|deployment| deployment.harness == agents[index].profile.id)
                 })
         });
-    if let Some(repository) = repository
+    let target = if request.kind == Operation::Upgrade
+        && repository.is_some()
+        && (needs_offer
+            || request.shared_approved
+            || (query.contains('@') && request.revision.is_some()))
+    {
+        Some(public_skill::Request::upgrade_target(
+            request.name,
+            request.revision,
+            sources.resolve,
+        )?)
+    } else {
+        None
+    };
+    let offers = if let Some(repository) = repository
         && matches!(request.kind, Operation::Install | Operation::Upgrade)
         && needs_offer
         && picked
@@ -612,8 +628,10 @@ fn verified_offers(
             .any(|&i| agents[i].client == "claude" || agents[i].client == "codex")
     {
         let mut offers = (sources.initial)(ctx, repository)?;
-        if query.contains('@') || request.revision.is_some() {
-            let commit = if let Some(revision) = request.revision {
+        if target.is_some() || query.contains('@') || request.revision.is_some() {
+            let commit = if let Some(target) = &target {
+                target.clone()
+            } else if let Some(revision) = request.revision {
                 if query.contains('@') {
                     return Err(selector_error());
                 }
@@ -634,13 +652,33 @@ fn verified_offers(
                 offers.push(offer);
             }
         }
-        Ok(offers)
+        offers
     } else {
-        Ok(vec![])
-    }
+        vec![]
+    };
+    Ok(RepositoryPlan { target, offers })
 }
 
 type ObjectId = crate::policy::source_git::ObjectId;
+
+struct RepositoryPlan {
+    target: Option<ObjectId>,
+    offers: Vec<plugin_install::Offer>,
+}
+
+impl RepositoryPlan {
+    fn request<'a>(&'a self, request: Request<'a>, repository: Option<&'a str>) -> Request<'a> {
+        if let Some(target) = &self.target {
+            Request {
+                name: repository.unwrap_or(request.name),
+                revision: Some(target.as_str()),
+                ..request
+            }
+        } else {
+            request
+        }
+    }
+}
 
 struct PluginSources {
     initial: fn(&Context, &str) -> Result<Vec<plugin_install::Offer>>,
@@ -774,6 +812,10 @@ fn execute(
     dry: bool,
     yes: bool,
 ) -> Result<Value> {
+    let request = Request {
+        shared_approved: request.agents.shared || interactive,
+        ..request
+    };
     let profiles = supported_profiles(ctx)?;
     let agents = agents(&profiles);
     let picked = selected(&agents, &request, interactive, dry)?;
@@ -812,14 +854,16 @@ fn execute(
             &PUBLIC_PLUGIN_SOURCES,
         )
     };
-    let offers = if dry {
+    let repository_plan = if dry {
         fetch_offers()?
     } else {
         crate::terminal::progress::during("核对来源和安装版本", fetch_offers)?
     };
+    let request = repository_plan.request(request, repository);
+    let offers = &repository_plan.offers;
     let mut sites = picked
         .iter()
-        .map(|&index| classify(ctx, &request, &agents[index], &offers, &local, repository))
+        .map(|&index| classify(ctx, &request, &agents[index], offers, &local, repository))
         .collect::<Vec<_>>();
     if request.kind == Operation::Upgrade
         && let Some(repo) = repository
@@ -828,7 +872,7 @@ fn execute(
             ctx,
             &request,
             &mut sites,
-            &offers,
+            offers,
             &local,
             SwitchRequest {
                 repository: repo,
@@ -837,8 +881,8 @@ fn execute(
             crate::agent::plugin_lifecycle::SwitchOffer::prepare,
         );
     }
-    check_target_scope(&mut sites, &agents, request.agents.shared || interactive);
-    apply_sites(ctx, &request, sites, &offers, &agents, dry, yes)
+    check_target_scope(&mut sites, &agents, request.shared_approved);
+    apply_sites(ctx, &request, sites, offers, &agents, dry, yes)
 }
 
 pub(crate) fn maintain_from_inventory(ctx: &Context, id: &str, kind: Operation) -> Result<Value> {
@@ -991,13 +1035,41 @@ fn apply_sites(
 ) -> Result<Value> {
     let shared = plan_shared_work(ctx, request, &mut sites);
     let mut planned = preview(ctx, request, &sites, offers, agents);
+    if let Some(summary) = shared.as_ref().and_then(native_skills::SharedPlan::preview) {
+        for (site, row) in sites.iter_mut().zip(&mut planned) {
+            if matches!(site.work, Some(Work::Shared)) {
+                site.status = if summary.changes {
+                    "planned"
+                } else {
+                    "current"
+                };
+                row["status"] = json!(site.status);
+                row["currentVersion"] = json!(summary.current_version);
+                row["currentRevision"] = json!(summary.current_revision);
+                row["targetVersion"] = json!(summary.target_version);
+                row["targetRevision"] = json!(summary.target_revision);
+                if !summary.changes {
+                    row["reason"] = json!("共享技能已经符合目标，无需启动 Skills CLI。");
+                }
+            }
+        }
+    }
     if dry {
         return Ok(
             json!({"agentBatch":true,"mode":"dry-run","verb":request.kind.label(),"results":planned,"persistentWrites":false}),
         );
     }
-    if sites.iter().any(|site| site.work.is_some()) {
-        let text = batch_text(&planned, crate::terminal::presentation::table_width(), true);
+    if sites
+        .iter()
+        .any(|site| site.work.is_some() && site.status == "planned")
+    {
+        let mut text = batch_text(&planned, crate::terminal::presentation::table_width(), true);
+        if let Some(summary) = shared.as_ref().and_then(native_skills::SharedPlan::preview) {
+            for command in &summary.commands {
+                text.push_str("\n原生命令 · ");
+                text.push_str(&crate::terminal::plan::native_command(command, None));
+            }
+        }
         let review_sources = !yes
             && sites
                 .iter()
@@ -1026,7 +1098,10 @@ fn apply_sites(
             crate::operations::confirm(&format!("{action} {name}\n{text}"), yes)?;
         }
     }
-    if sites.iter().any(|site| site.work.is_some()) {
+    if sites
+        .iter()
+        .any(|site| site.work.is_some() && site.status == "planned")
+    {
         crate::operations::recover_before_write(ctx, None)?;
     }
     perform(ctx, request, sites, offers, planned, shared)
@@ -1155,7 +1230,8 @@ fn preview(
             None => None,
         };
         json!({"agent":site.agent.name,"directory":if shared {ctx.home.join(".agents/skills")} else {site.agent.path.to_path_buf()},
-            "status":site.status,"currentVersion":site.version,"targetVersion":version,"reason":if shared {
+            "status":site.status,"currentVersion":site.version,"targetVersion":version,
+            "targetRevision":request.revision,"reason":if shared {
                 &shared_reason
             } else {&site.reason}})
     }).collect()
@@ -1189,17 +1265,18 @@ fn perform_with(
     mut rows: Vec<Value>,
     mut execute: impl FnMut(Work) -> Result<Value>,
 ) -> Result<Value> {
-    let mut shared: Option<(&str, String, Option<String>)> = None;
+    let mut shared: Option<(&str, String, Option<String>, Option<String>)> = None;
     let mut physical = std::collections::BTreeMap::new();
     let mut stopped = false;
     for (site, row) in sites.into_iter().zip(&mut rows) {
         let Some(work) = site.work else { continue };
         if matches!(work, Work::Shared)
-            && let Some((status, reason, version)) = &shared
+            && let Some((status, reason, version, revision)) = &shared
         {
             row["status"] = json!(status);
             row["reason"] = json!(reason);
             row["currentVersion"] = json!(version);
+            row["currentRevision"] = json!(revision);
             continue;
         }
         let physical_key = match &work {
@@ -1230,6 +1307,10 @@ fn perform_with(
         }
         let is_shared = matches!(work, Work::Shared);
         let outcome = execute(work);
+        let revision = outcome
+            .as_ref()
+            .ok()
+            .and_then(|value| value["currentRevision"].as_str().map(str::to_owned));
         let version = outcome.as_ref().ok().and_then(|value| {
             if is_shared && value["incomplete"] != true {
                 value["currentVersion"].as_str().map(str::to_owned)
@@ -1250,7 +1331,8 @@ fn perform_with(
         row["reason"] = json!(reason);
         row["currentVersion"] = json!(version);
         if is_shared {
-            shared = Some((status, reason, version));
+            row["currentRevision"] = json!(revision);
+            shared = Some((status, reason, version, revision));
         } else if let Some(key) = physical_key {
             physical.insert(key, (status, reason, version));
         }
@@ -1332,7 +1414,12 @@ pub(crate) fn batch_text(rows: &[Value], columns: usize, preview: bool) -> Strin
         ("currentVersion", "当前版本"),
         ("targetVersion", "目标版本"),
     ] {
-        if preview || (key == "currentVersion" && rows.iter().any(|row| row[key].is_string())) {
+        if preview
+            || (key == "currentVersion"
+                && rows
+                    .iter()
+                    .any(|row| row[key].is_string() || row["currentRevision"].is_string()))
+        {
             headers.push(label);
             versions.push(key);
         }
@@ -1354,11 +1441,22 @@ pub(crate) fn batch_text(rows: &[Value], columns: usize, preview: bool) -> Strin
             };
             let field = |key: &str| row[key].as_str().unwrap_or("—").to_owned();
             let mut cells = vec![field("agent"), status.into()];
-            cells.extend(
-                versions
-                    .iter()
-                    .map(|key| row[key].as_str().unwrap_or("").to_owned()),
-            );
+            cells.extend(versions.iter().map(|key| {
+                row[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let revision = if *key == "currentVersion" {
+                            "currentRevision"
+                        } else {
+                            "targetRevision"
+                        };
+                        row[revision].as_str().map(|revision| {
+                            format!("提交 {}", revision.chars().take(7).collect::<String>())
+                        })
+                    })
+                    .unwrap_or_else(|| "未知".into())
+            }));
             cells.push(field("directory"));
             cells
         })
