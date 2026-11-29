@@ -981,6 +981,24 @@ fn software_results_report_the_verified_version_and_omit_missing_versions() -> T
 }
 
 #[test]
+fn software_batch_upgrade_prints_the_newly_verified_installed_version() -> TestResult {
+    let f = Fixture::new()?;
+    let (out, _) = f.run(&["app", "install", "demo", "--version", "1.0.0"])?;
+    assert_code(&out, 0);
+    for expected in ["upgraded", "current"] {
+        let out = plain(&f, &["app", "upgrade", "--yes"])?;
+        assert_code(&out, 0);
+        let text = String::from_utf8(out.stdout)?;
+        assert!(text.contains("当前版本"), "{text}");
+        assert!(text.contains("fixture:demo\t2.0.0\t"), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("1.0.0"), "{text}");
+    }
+    assert_eq!(fs::read_to_string(f.file("calls"))?, "install\nupgrade\n");
+    Ok(())
+}
+
+#[test]
 fn skill_queries_display_installed_metadata_versions_without_promoting_commit_ids() -> TestResult {
     let f = Fixture::new()?;
     native_skill_fixture(&f, &["demo", "other"])?;

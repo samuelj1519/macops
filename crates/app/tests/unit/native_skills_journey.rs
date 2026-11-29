@@ -155,6 +155,35 @@ fn shared_install_uses_verified_runner_once_per_member_and_reports_remaining_wor
 }
 
 #[test]
+fn shared_install_reports_a_version_only_when_existing_and_new_members_agree() -> TestResult {
+    for (new_version, expected) in [
+        (Some("2.4.0"), Some("2.4.0")),
+        (Some("3.0.0"), None),
+        (None, None),
+    ] {
+        let (_tmp, ctx, fallback) = super::super::tests::fixture()?;
+        fs::write(
+            disk::payload(&ctx, "alpha")?.join("SKILL.md"),
+            b"---\nname: alpha\nmetadata: {version: '2.4.0'}\n---\nbody\n",
+        )?;
+        let installed = installed_recipe(&ctx, &fallback)?;
+        let plan = plan_recipes(
+            &ctx,
+            "owner/repo",
+            vec![installed, another(&fallback, "beta")],
+        )?;
+        let report = plan.run_with(&ctx, false, true, true, |_, recipe, action, _| {
+            assert_eq!(recipe.install_name, "beta");
+            assert_eq!(action, Action::Install);
+            Ok(json!({"journal":{"phase":"succeeded"},"currentVersion":new_version}))
+        })?;
+        assert_eq!(report["incomplete"], false);
+        assert_eq!(report["currentVersion"].as_str(), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn recommended_upgrade_preserves_fixed_version_if_user_cancels_new_target() -> TestResult {
     use crate::policy::source_git::ObjectId;
     let (_tmp, ctx, fallback) = super::super::tests::fixture()?;

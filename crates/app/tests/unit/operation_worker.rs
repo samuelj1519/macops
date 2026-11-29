@@ -4,6 +4,43 @@ use clap::Parser;
 use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt as _};
 
 #[test]
+fn result_versions_in_a_batch_require_evidence_from_the_same_operation() -> TestResult {
+    let root = tempfile::tempdir_in("/private/tmp")?;
+    let home = root.path().join("home");
+    fs::create_dir(&home)?;
+    let cli = Cli::try_parse_from(["macops", "--home", home.to_str().ok_or("home")?, "app"])?;
+    let ctx = Context::from_cli(&cli, &mut vec![])?;
+    let mut plan = crate::test_support::journal()?.plan;
+    plan.action = Action::Upgrade;
+    let mut journal = new_journal(&ctx, plan)?;
+    let store = Store::lock(&ctx)?;
+    store.commit(
+        &journal,
+        Observation::Present {
+            version: "2.0.0".into(),
+            evidence: None,
+        },
+    )?;
+    journal.phase = Phase::Succeeded;
+    drop(store);
+    let mut previous = json!(journal);
+    previous["id"] = json!("OP-previous");
+    let mut report = json!({"results":[
+        {"operation":journal},
+        {"operation":previous,"installed":{"version":"1.0.0"}},
+        {"installed":{"version":"3.0.0"}},
+        {"status":"not_installed"}
+    ]});
+    report_result_versions(&ctx, &mut report);
+    let rows = report["results"].as_array().ok_or("results")?;
+    assert_eq!(rows[0]["currentVersion"], "2.0.0");
+    assert!(rows[1].get("currentVersion").is_none());
+    assert_eq!(rows[2]["currentVersion"], "3.0.0");
+    assert!(rows[3].get("currentVersion").is_none());
+    Ok(())
+}
+
+#[test]
 fn recovery_text_distinguishes_no_operations_from_incomplete_evidence() {
     let empty = recovery_text(&json!({"pending":[],"incomplete":false}), false);
     assert_eq!(empty, "目前没有要检查的操作。\n");
