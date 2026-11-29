@@ -514,23 +514,16 @@ fn native_rows(
         .collect()
 }
 
-fn simple_manager(ctx: &Context, manager: &str) -> Result<(Vec<Resource>, Coverage)> {
-    let mut report = Coverage {
-        source: manager.into(),
-        state: CoverageState::Complete,
-        count: 0,
-        roots: vec![],
-        issues: vec![],
+pub(crate) fn discovery_command(
+    ctx: &Context,
+    manager: &str,
+    program: std::path::PathBuf,
+) -> Result<(CommandSpec, Option<std::path::PathBuf>)> {
+    use crate::policy::operation::commands::{self, Template};
+    let Template::Named { mut args, .. } = commands::discovery_query(manager)? else {
+        return Err(crate::error::Error::new("unsupported_manager", manager));
     };
-    let program = match crate::catalog::resource_inventory::native_program(ctx, manager) {
-        Ok(p) => p,
-        Err(error) => {
-            report.state = CoverageState::Absent;
-            report.issues.push(error.code);
-            return Ok((vec![], report));
-        }
-    };
-    let (root, args) = match manager {
+    let root = match manager {
         "cargo" => {
             let explicit = if ctx.isolated {
                 None
@@ -547,37 +540,42 @@ fn simple_manager(ctx: &Context, manager: &str) -> Result<(Vec<Resource>, Covera
                 })
                 .unwrap_or_else(|| ctx.home.join(".cargo"));
             paths::read_path(&root)?;
-            let args = vec![
-                "install".into(),
-                "--list".into(),
-                "--root".into(),
-                root.display().to_string(),
-            ];
-            (root, args)
+            args.extend(["--root".into(), root.display().to_string()]);
+            Some(root)
         }
-        "bun" => (
+        "bun" => Some(
             ctx.scope
                 .paths
                 .get("BUN_INSTALL_GLOBAL_DIR")
                 .and_then(Option::as_ref)
                 .cloned()
                 .unwrap_or_else(|| ctx.home.join(".bun/install/global")),
-            vec!["pm".into(), "ls".into(), "-g".into()],
         ),
-        _ => {
-            return Err(crate::error::Error::new(
-                "unsupported_manager",
-                "未支持的清单来源",
-            ));
+        _ => None,
+    };
+    Ok((CommandSpec { program, args }, root))
+}
+
+fn simple_manager(ctx: &Context, manager: &str) -> Result<(Vec<Resource>, Coverage)> {
+    let mut report = Coverage {
+        source: manager.into(),
+        state: CoverageState::Complete,
+        count: 0,
+        roots: vec![],
+        issues: vec![],
+    };
+    let program = match crate::catalog::resource_inventory::native_program(ctx, manager) {
+        Ok(p) => p,
+        Err(error) => {
+            report.state = CoverageState::Absent;
+            report.issues.push(error.code);
+            return Ok((vec![], report));
         }
     };
+    let (command, root) = discovery_command(ctx, manager, program)?;
+    let root = root.ok_or_else(|| crate::error::Error::new("unsupported_manager", manager))?;
     report.roots.push(root.clone());
-    let output = crate::catalog::resource_inventory::native_query(
-        ctx,
-        &CommandSpec { program, args },
-        &ctx.home,
-        None,
-    )?;
+    let output = crate::catalog::resource_inventory::native_query(ctx, &command, &ctx.home, None)?;
     if manager == "bun" && crate::operations::providers::empty_bun_scope(&ctx.scope, &output)? {
         return Ok((vec![], report));
     }
@@ -620,17 +618,8 @@ fn environments(ctx: &Context, manager: &str) -> Result<(Vec<Resource>, Coverage
             return Ok((vec![], report));
         }
     };
-    let args = if manager == "conda" {
-        vec!["env".into(), "list".into(), "--json".into()]
-    } else {
-        vec!["toolchain".into(), "list".into()]
-    };
-    let output = crate::catalog::resource_inventory::native_query(
-        ctx,
-        &CommandSpec { program, args },
-        &ctx.home,
-        None,
-    )?;
+    let (command, _) = discovery_command(ctx, manager, program)?;
+    let output = crate::catalog::resource_inventory::native_query(ctx, &command, &ctx.home, None)?;
     if output.uncertain || output.code != Some(0) {
         report.state = CoverageState::Unavailable;
         report.issues.push("environment_query_failed".into());

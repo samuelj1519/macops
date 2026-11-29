@@ -60,7 +60,7 @@ fn physical_install_is_executed_once_and_unknown_stops_only_unattempted_writes()
             })
             .collect::<Vec<_>>();
         assert!(sites.iter().all(|site| site.status == "planned"));
-        let preview = preview(&ctx, &request, &sites, &candidates, &agents);
+        let preview = preview(&ctx, &request, &sites, &candidates, &agents, None);
         assert_eq!(preview[0]["targetVersion"], "2.0.0");
         let mut called = Vec::new();
         let result = perform_with(&ctx, &request, sites, &candidates, preview, |work| {
@@ -464,10 +464,21 @@ fn verified_source_switch_previews_new_version_and_skips_already_verified_target
             },
             |_, _| prepared.take().ok_or_else(selector_error),
         );
-        let mut rows = preview(&ctx, &request, &sites, &offers, &agents);
+        let mut rows = preview(&ctx, &request, &sites, &offers, &agents, None);
         if installed {
             assert_eq!(rows[0]["status"], "current");
             assert!(sites[0].work.is_none());
+            assert_eq!(rows[0]["targetVersion"], "2.0.0");
+            assert_eq!(rows[0]["targetVersion"], rows[0]["currentVersion"]);
+            assert!(rows[0]["currentRevision"].is_string());
+            assert_eq!(rows[0]["targetRevision"], rows[0]["currentRevision"]);
+            let report = perform_with(&ctx, &request, sites, &offers, rows, |_| {
+                Err(Error::new(
+                    "unexpected_write",
+                    "current plugin must not execute",
+                ))
+            })?;
+            assert_eq!(report["results"][0]["status"], "current");
         } else {
             assert_eq!(rows[0]["status"], "planned");
             assert_eq!(rows[0]["targetVersion"], "2.0.0");
@@ -601,4 +612,16 @@ fn inventory_market_upgrade_can_be_skipped_in_the_actual_terminal_picker() -> Te
     assert_eq!(fs::read(&settings)?, before);
     assert!(!ctx.state.exists());
     Ok(())
+}
+
+#[test]
+fn batch_text_shows_same_release_version_and_distinct_commit_ids() {
+    let row = json!({
+        "agent": "codex", "status": "planned", "directory": "/fixture",
+        "currentVersion": "2.1.0", "targetVersion": "2.1.0",
+        "currentRevision": "a".repeat(40), "targetRevision": "b".repeat(40),
+    });
+    let text = batch_text(&[row], 100, true);
+    assert!(text.contains("2.1.0 · aaaaaaa"), "{text}");
+    assert!(text.contains("2.1.0 · bbbbbbb"), "{text}");
 }

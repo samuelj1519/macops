@@ -12,6 +12,98 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Owner {
+    PluginTarget,
+    ChezMoi,
+    SharedSkill,
+    AgentCli,
+    CodexInstall,
+    CodexPublication,
+    ClaudeInstall,
+    ClaudePublication,
+    NativePlugin,
+    PluginLifecycle,
+    LegacyConfig,
+    Source,
+    Capability,
+    Brew,
+    NpmBinding,
+}
+
+impl Owner {
+    pub(crate) fn worker(journal: &Journal) -> Option<Self> {
+        Self::identify(journal, true)
+    }
+
+    fn recovery(journal: &Journal) -> Option<Self> {
+        Self::identify(journal, false)
+    }
+
+    fn identify(journal: &Journal, worker: bool) -> Option<Self> {
+        use Owner::{
+            AgentCli, Brew, Capability, ChezMoi, ClaudeInstall, ClaudePublication, CodexInstall,
+            CodexPublication, LegacyConfig, NativePlugin, NpmBinding, PluginLifecycle,
+            PluginTarget, SharedSkill, Source,
+        };
+        // Preserve the precedence of both historical entry points.
+        let order: &[Self] = if worker {
+            &[
+                ChezMoi,
+                CodexInstall,
+                ClaudeInstall,
+                NativePlugin,
+                PluginLifecycle,
+                Brew,
+                SharedSkill,
+            ]
+        } else {
+            &[
+                NpmBinding,
+                PluginTarget,
+                ChezMoi,
+                SharedSkill,
+                AgentCli,
+                CodexInstall,
+                CodexPublication,
+                ClaudeInstall,
+                ClaudePublication,
+                NativePlugin,
+                PluginLifecycle,
+                LegacyConfig,
+                Source,
+                Capability,
+            ]
+        };
+        order.iter().copied().find(|owner| match owner {
+            NpmBinding => journal.plan.npm_binding.is_some(),
+            PluginTarget => crate::agent::plugin_target::is_publication(journal),
+            ChezMoi => crate::config::rules::chezmoi_native::is_native(&journal.plan),
+            SharedSkill => crate::skills::native_skills::is_native(journal),
+            AgentCli => crate::agent::ai_tx::is_native(journal),
+            CodexInstall => crate::agent::codex_install::is_install(journal),
+            CodexPublication => crate::agent::codex_install::is_publication(journal),
+            ClaudeInstall => crate::agent::claude_install::is_install(journal),
+            ClaudePublication => crate::agent::claude_install::is_publication(journal),
+            NativePlugin => crate::agent::native_plugin_tx::is_plugin(journal),
+            PluginLifecycle => crate::agent::plugin_lifecycle::owns(journal),
+            LegacyConfig => matches!(
+                journal.plan.action,
+                Action::Apply | Action::Restore | Action::Reconcile
+            ),
+            Source => matches!(
+                journal.plan.package.provider,
+                Provider::Governance {
+                    category: crate::domain::GovernanceCategory::Source,
+                    ..
+                }
+            ),
+            Capability => matches!(journal.plan.package.provider, Provider::Governance { .. }),
+            Brew => journal.plan.brew.is_some(),
+        })
+    }
+}
+
 fn recover_owned(
     ctx: &Context,
     store: &Store,
@@ -19,43 +111,54 @@ fn recover_owned(
     resolve_failed: bool,
     yes: bool,
 ) -> Result<Option<Value>> {
-    let result = if crate::agent::plugin_target::is_publication(journal) {
-        crate::agent::plugin_target::recover(ctx, store, journal, resolve_failed, yes)?
-    } else if crate::config::rules::chezmoi_native::is_native(&journal.plan) {
-        crate::config::chezmoi_native::recover(ctx, store, journal, resolve_failed, yes)?
-    } else if crate::skills::native_skills::is_native(journal) {
-        crate::skills::native_skills::recover(ctx, store, journal, resolve_failed, yes)?
-    } else if crate::agent::ai_tx::is_native(journal) {
-        crate::agent::ai_tx::recover(ctx, store, journal, resolve_failed, yes)?
-    } else if crate::agent::codex_install::is_install(journal) {
-        crate::agent::codex_install::recover(ctx, store, journal, resolve_failed, yes)?
-    } else if crate::agent::codex_install::is_publication(journal) {
-        crate::agent::codex_install::recover_publication(ctx, store, journal, resolve_failed)?
-    } else if crate::agent::claude_install::is_install(journal) {
-        crate::agent::claude_install::recover(ctx, store, journal, resolve_failed, yes)?
-    } else if crate::agent::claude_install::is_publication(journal) {
-        crate::agent::claude_install::recover_publication(ctx, store, journal, resolve_failed)?
-    } else if crate::agent::native_plugin_tx::is_plugin(journal) {
-        crate::agent::native_plugin_tx::recover(ctx, store, journal, resolve_failed, yes)?
-    } else if crate::agent::plugin_lifecycle::owns(journal) {
-        crate::agent::plugin_lifecycle::recover(store, journal, resolve_failed, yes)?
-    } else if matches!(
-        journal.plan.action,
-        Action::Apply | Action::Restore | Action::Reconcile
-    ) {
-        crate::config::config_tx::recover_journal(store, journal, resolve_failed, yes)?
-    } else if matches!(
-        journal.plan.package.provider,
-        Provider::Governance {
-            category: crate::domain::GovernanceCategory::Source,
-            ..
+    let result = match Owner::recovery(journal) {
+        Some(Owner::NpmBinding) => {
+            crate::software::npm_adoption::recover(ctx, store, journal, resolve_failed)?
         }
-    ) {
-        crate::source::source_tx::recover_journal(ctx, store, journal, resolve_failed, yes)?
-    } else if matches!(journal.plan.package.provider, Provider::Governance { .. }) {
-        crate::capability::capability_tx::recover_journal(ctx, store, journal, resolve_failed, yes)?
-    } else {
-        return Ok(None);
+        Some(Owner::PluginTarget) => {
+            crate::agent::plugin_target::recover(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::ChezMoi) => {
+            crate::config::chezmoi_native::recover(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::SharedSkill) => {
+            crate::skills::native_skills::recover(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::AgentCli) => {
+            crate::agent::ai_tx::recover(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::CodexInstall) => {
+            crate::agent::codex_install::recover(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::CodexPublication) => {
+            crate::agent::codex_install::recover_publication(ctx, store, journal, resolve_failed)?
+        }
+        Some(Owner::ClaudeInstall) => {
+            crate::agent::claude_install::recover(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::ClaudePublication) => {
+            crate::agent::claude_install::recover_publication(ctx, store, journal, resolve_failed)?
+        }
+        Some(Owner::NativePlugin) => {
+            crate::agent::native_plugin_tx::recover(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::PluginLifecycle) => {
+            crate::agent::plugin_lifecycle::recover(store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::LegacyConfig) => {
+            crate::config::config_tx::recover_journal(store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::Source) => {
+            crate::source::source_tx::recover_journal(ctx, store, journal, resolve_failed, yes)?
+        }
+        Some(Owner::Capability) => crate::capability::capability_tx::recover_journal(
+            ctx,
+            store,
+            journal,
+            resolve_failed,
+            yes,
+        )?,
+        Some(Owner::Brew) | None => return Ok(None),
     };
     Ok(Some(result))
 }
@@ -670,9 +773,6 @@ fn recover_locked(
     resolve_failed: bool,
     yes: bool,
 ) -> Result<Value> {
-    if journal.plan.npm_binding.is_some() {
-        return crate::software::npm_adoption::recover(ctx, store, &mut journal, resolve_failed);
-    }
     if let Some(value) = recover_owned(ctx, store, &mut journal, resolve_failed, yes)? {
         return Ok(value);
     }

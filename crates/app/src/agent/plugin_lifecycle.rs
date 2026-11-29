@@ -512,6 +512,16 @@ impl Intent {
                     && current.origin == self.before.origin)))
     }
 
+    fn verified_revision<'a>(&'a self, current: &'a Facts) -> Option<&'a str> {
+        if let Desired::PinnedVersion { wanted, .. } = &self.desired {
+            return Some(&wanted.commit);
+        }
+        current
+            .revision
+            .as_deref()
+            .filter(|value| crate::policy::source_git::ObjectId::parse(value).is_ok())
+    }
+
     fn command(&self) -> CommandSpec {
         let (verbs, argument): (&[&str], String) =
             match (&self.desired, self.target.client.as_str()) {
@@ -594,7 +604,9 @@ impl Intent {
         store.check_pending()?;
         let current = read_facts(&self.target, &self.id)?;
         if self.reached(&current)? {
-            return Ok(json!({"status":"current"}));
+            return Ok(
+                json!({"status":"current","currentVersion":current.version,"currentRevision":self.verified_revision(&current)}),
+            );
         }
         if current != self.before || digest_binary(&self.binary)? != self.binary_digest {
             return Err(changed());
@@ -758,9 +770,14 @@ fn finish(
     store.save(journal)?;
     let mut value = json!({"journal":journal,"nativeOutcome":outcome});
     if phase == Phase::Succeeded
-        && let Some(version) = verified.ok().and_then(|(facts, _)| facts.version)
+        && let Ok((facts, _)) = verified
     {
-        value["currentVersion"] = json!(version);
+        if let Some(revision) = intent.verified_revision(&facts) {
+            value["currentRevision"] = json!(revision);
+        }
+        if let Some(version) = facts.version {
+            value["currentVersion"] = json!(version);
+        }
     }
     Ok(value)
 }

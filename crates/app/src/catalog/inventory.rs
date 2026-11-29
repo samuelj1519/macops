@@ -149,8 +149,6 @@ fn observe_result(ctx: &Context, p: &Package) -> Result<Observation> {
     }
 }
 
-pub use crate::policy::operation::parsers::parse_service;
-
 pub fn discover(ctx: &Context, manager: &str) -> Result<Value> {
     if manager == "brew" {
         return crate::software::brew::discover(ctx);
@@ -172,7 +170,10 @@ pub fn discover(ctx: &Context, manager: &str) -> Result<Value> {
             json!({"manager":"npm","namespaces":namespaces,"packages":packages,"coverage":coverage,"incomplete":incomplete}),
         );
     }
-    let command = crate::operations::providers::resolve(commands::discovery_query(manager)?)?;
+    let template = commands::discovery_query(manager)?;
+    let command = crate::operations::providers::resolve(template)?;
+    let (command, _) =
+        crate::software::resource_software::discovery_command(ctx, manager, command.program)?;
     let out = crate::operations::command::query(&ctx.scope, &command)?;
     if manager == "bun" && crate::operations::providers::empty_bun_scope(&ctx.scope, &out)? {
         return Ok(json!({"manager":manager,"status":"empty","data":[],"adopted":false}));

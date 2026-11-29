@@ -218,21 +218,35 @@ impl Snapshot {
             .iter()
             .any(|c| !matches!(c.state, CoverageState::Complete | CoverageState::Absent));
     }
-    pub fn select(&self, key: &str) -> Result<&Resource> {
-        if let Some(resource) = self.resources.iter().find(|r| r.id == key) {
-            return Ok(resource);
+    pub(crate) fn candidates(&self, exact_key: &str, fallback: Option<&str>) -> Vec<&Resource> {
+        if let Some(resource) = self.resources.iter().find(|r| r.id == exact_key) {
+            return vec![resource];
         }
-        self.by_name(key)?
+        self.resources
+            .iter()
+            .filter(|resource| {
+                resource.matches_name(exact_key)
+                    || fallback.is_some_and(|name| resource.matches_name(name))
+            })
+            .collect()
+    }
+
+    pub fn select(&self, key: &str) -> Result<&Resource> {
+        Self::unique(&self.candidates(key, None))?
             .ok_or_else(|| Error::attention("not_found", "没有发现对应对象"))
     }
 
     pub(crate) fn by_name(&self, key: &str) -> Result<Option<&Resource>> {
-        let matches: Vec<_> = self
+        let matches = self
             .resources
             .iter()
-            .filter(|r| r.matches_name(key))
-            .collect();
-        match matches.as_slice() {
+            .filter(|resource| resource.matches_name(key))
+            .collect::<Vec<_>>();
+        Self::unique(&matches)
+    }
+
+    fn unique<'a>(matches: &[&'a Resource]) -> Result<Option<&'a Resource>> {
+        match matches {
             [resource] => Ok(Some(*resource)),
             [] => Ok(None),
             _ => Err(Error::attention(

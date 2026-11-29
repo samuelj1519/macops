@@ -1,7 +1,7 @@
 use crate::{
     catalog::index_store::{BOOK_FILE, Book, Namespace, Registry},
     context::Context,
-    domain::Package,
+    domain::{Observation, Package},
     error::{Error, Result},
     operations::store::{self, Store},
 };
@@ -39,13 +39,47 @@ pub fn read(ctx: &Context) -> Result<Index> {
 }
 
 pub fn update(ctx: &Context, packages: &[&Package], dry_run: bool) -> Result<Value> {
-    for package in packages {
-        crate::software::rules::uv_local::action(&package.provider, crate::domain::Action::Update)?;
-    }
     if dry_run {
+        for package in packages {
+            crate::software::rules::uv_local::action(
+                &package.provider,
+                crate::domain::Action::Update,
+            )?;
+        }
         return Ok(
             json!({"mode":"dry-run","action":"update","ids":packages.iter().map(|p|&p.id).collect::<Vec<_>>(),"network":"not-run","persistentWrites":false}),
         );
+    }
+    Ok(refresh(ctx, packages)?.into_report())
+}
+
+pub(crate) struct Refresh {
+    pub versions: Vec<Result<String>>,
+    ids: Vec<String>,
+    cache: std::path::PathBuf,
+    index: String,
+    created: bool,
+    owned: bool,
+}
+
+impl Refresh {
+    fn into_report(self) -> Value {
+        let results = self
+            .ids
+            .into_iter()
+            .zip(self.versions)
+            .map(|(id, result)| match result {
+                Ok(version) => json!({"id":id,"status":"updated","version":version}),
+                Err(error) => json!({"id":id,"status":"unknown","error":error}),
+            })
+            .collect::<Vec<_>>();
+        json!({"results":results,"cache":self.cache,"index":self.index,"created":self.created,"owned":self.owned})
+    }
+}
+
+pub(crate) fn refresh(ctx: &Context, packages: &[&Package]) -> Result<Refresh> {
+    for package in packages {
+        crate::software::rules::uv_local::action(&package.provider, crate::domain::Action::Update)?;
     }
     let store = Store::lock(ctx)?;
     store.check_pending()?;
@@ -59,7 +93,7 @@ pub fn update_queried(
     version: &str,
 ) -> Result<Value> {
     store.verify_namespace()?;
-    update_locked(ctx, store, &[package], |_| Ok(version.into()))
+    Ok(update_locked(ctx, store, &[package], |_| Ok(version.into()))?.into_report())
 }
 
 fn update_locked(
@@ -67,7 +101,7 @@ fn update_locked(
     store: &Store,
     packages: &[&Package],
     mut latest: impl FnMut(&Package) -> Result<String>,
-) -> Result<Value> {
+) -> Result<Refresh> {
     let mut registry = Registry::load(ctx)?;
     let namespace = Namespace::open(ctx, true, &registry)?
         .ok_or_else(|| Error::new("cache_namespace_missing", "没有缓存命名空间"))?;
@@ -90,9 +124,9 @@ fn update_locked(
                     version.clone(),
                     store::now(),
                 )?;
-                results.push(json!({"id":package.id,"status":"updated","version":version}));
+                results.push(Ok(version));
             }
-            Err(error) => results.push(json!({"id":package.id,"status":"unknown","error":error})),
+            Err(error) => results.push(Err(error)),
         }
     }
     namespace.assert_current(ctx, &registry)?;
@@ -101,22 +135,55 @@ fn update_locked(
     let owned = crate::policy::catalog::cache::register_current(&mut book, &hash, created);
     registry.scopes.insert(namespace.key.clone(), book);
     Store::atomic(&store.root, BOOK_FILE, &registry)?;
-    Ok(json!({"results":results,"cache":ctx.cache,"index":hash,"created":created,"owned":owned}))
+    Ok(Refresh {
+        versions: results,
+        ids: packages.iter().map(|package| package.id.clone()).collect(),
+        cache: ctx.cache.clone(),
+        index: hash,
+        created,
+        owned,
+    })
+}
+
+pub(crate) struct VersionFacts {
+    pub id: String,
+    pub installed: Observation,
+    pub available: Option<String>,
+    pub queried_at: Option<u64>,
+}
+
+pub(crate) fn version_facts(ctx: &Context, packages: &[&Package]) -> Result<Vec<VersionFacts>> {
+    let (index, book) = load(ctx)?;
+    packages
+        .iter()
+        .map(|p| {
+            let installed = crate::catalog::inventory::observe(ctx, p);
+            let available = crate::policy::operation::state::cache_version(
+                p,
+                &ctx.scope,
+                index.entries.get(&p.id),
+            )?;
+            Ok(VersionFacts {
+                id: p.id.clone(),
+                installed,
+                available,
+                queried_at: book.as_ref().and_then(|b| b.queried_at.get(&p.id)).copied(),
+            })
+        })
+        .collect()
 }
 
 pub fn outdated(ctx: &Context, packages: &[&Package]) -> Result<Value> {
-    let (index, book) = load(ctx)?;
-    let mut rows = vec![];
-    for p in packages {
-        let installed = crate::catalog::inventory::observe(ctx, p);
-        let row = crate::policy::catalog::cache::outdated_row(
-            p,
-            &ctx.scope,
-            &installed,
-            index.entries.get(&p.id),
-            book.as_ref().and_then(|b| b.queried_at.get(&p.id)).copied(),
-        )?;
-        rows.push(row);
-    }
+    let rows = version_facts(ctx, packages)?
+        .into_iter()
+        .map(|facts| {
+            crate::policy::catalog::cache::outdated_report(
+                &facts.id,
+                &facts.installed,
+                facts.available.as_deref(),
+                facts.queried_at,
+            )
+        })
+        .collect::<Vec<_>>();
     Ok(json!(rows))
 }

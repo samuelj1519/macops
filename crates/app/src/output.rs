@@ -852,6 +852,8 @@ fn skill_summary(layout: TextLayout, command: &SkillCmd, data: &Value) -> Option
                     ("/recipe/install_name", "安装名"),
                     ("/recipe/source/commit", "来源提交"),
                     ("/currentVersion", "当前版本"),
+                    ("/currentRevision", "当前提交"),
+                    ("/targetVersion", "目标版本"),
                     ("/mode", "动作"),
                     ("/journal/phase", "阶段"),
                     ("/status", "状态"),

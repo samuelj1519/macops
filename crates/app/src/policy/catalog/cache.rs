@@ -102,19 +102,17 @@ pub fn apply_refresh(
     Ok(())
 }
 
-pub fn outdated_row(
-    package: &crate::domain::Package,
-    scope: &crate::domain::Scope,
+pub fn outdated_report(
+    id: &str,
     installed: &crate::domain::Observation,
-    entry: Option<&crate::domain::Available>,
+    available: Option<&str>,
     queried_at: Option<u64>,
-) -> Result<serde_json::Value> {
-    let version = crate::policy::operation::state::cache_version(package, scope, entry)?;
-    Ok(if let Some(version) = version {
-        serde_json::json!({"id":package.id,"installed":installed,"available":version,"queried_at":queried_at,"status":if installed.version()==Some(version.as_str()) {"current"}else{"different"}})
+) -> serde_json::Value {
+    if let Some(version) = available {
+        serde_json::json!({"id":id,"installed":installed,"available":version,"queried_at":queried_at,"status":if installed.version()==Some(version) {"current"}else{"different"}})
     } else {
-        serde_json::json!({"id":package.id,"installed":installed,"available":null,"status":"unknown","hint":"先运行 mo app refresh；索引缺失或来源/作用域已改变"})
-    })
+        serde_json::json!({"id":id,"installed":installed,"available":null,"status":"unknown","hint":"先运行 mo app refresh；索引缺失或来源/作用域已改变"})
+    }
 }
 
 pub fn registered_scope(registry: &Registry, key: &str, path: &std::path::Path) -> Result<()> {

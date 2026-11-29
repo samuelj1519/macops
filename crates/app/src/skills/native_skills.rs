@@ -2024,11 +2024,9 @@ pub(super) fn plan_shared(
         members.push((old, next));
     }
     installed.fence.verify()?;
-    let current_version = common_version(
-        members
-            .iter()
-            .map(|(old, _)| installed_version(ctx, &old.install_name)),
-    );
+    let (current, target) = member_version_facts(ctx, &members, action);
+    let current_version = common_version(current.into_iter());
+    let target_version = common_version(target.into_iter());
     let current_revision = common_version(
         members
             .iter()
@@ -2043,12 +2041,6 @@ pub(super) fn plan_shared(
             )
         })
         .flatten();
-    let target_version = (action == Action::Upgrade
-        && members
-            .iter()
-            .all(|(old, next)| old.source.commit == next.source.commit))
-    .then(|| current_version.clone())
-    .flatten();
     let changes = needs_adoption
         || members
             .iter()
@@ -2072,6 +2064,63 @@ pub(super) fn plan_shared(
             commands,
         },
     }))
+}
+
+fn member_version_facts(
+    ctx: &Context,
+    members: &[(Recipe, Recipe)],
+    action: Action,
+) -> (Vec<Option<String>>, Vec<Option<String>>) {
+    let mut current = members
+        .iter()
+        .map(|(old, _)| installed_version(ctx, &old.install_name))
+        .collect::<Vec<_>>();
+    let mut target = members
+        .iter()
+        .enumerate()
+        .map(|(index, (old, next))| {
+            (old.source.commit == next.source.commit)
+                .then(|| current[index].clone())
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    if action != Action::Upgrade {
+        return (current, vec![]);
+    }
+
+    // A source lookup can enrich a plan but cannot grant permission to write.
+    // Isolated contexts preserve offline observation of synthetic/local plans.
+    if !ctx.isolated {
+        let mut groups = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
+        for (index, (old, next)) in members.iter().enumerate() {
+            for (after, recipe, known) in [(false, old, &current), (true, next, &target)] {
+                if known[index].is_none() && policy::generated(recipe) {
+                    let source = &recipe.source;
+                    groups
+                        .entry((&source.repository, &source.commit))
+                        .or_default()
+                        .entry((&source.skill_directory, &source.member_name))
+                        .or_default()
+                        .push((source, index, after));
+                }
+            }
+        }
+        for ((repository, commit), grouped) in groups {
+            let sources = grouped
+                .values()
+                .filter_map(|entries| entries.first().map(|entry| entry.0))
+                .collect::<Vec<_>>();
+            if let Ok(versions) = public_skill::member_versions(repository, commit, &sources) {
+                for (entries, version) in grouped.values().zip(versions) {
+                    for (_, index, after) in entries {
+                        (if *after { &mut target } else { &mut current })[*index]
+                            .clone_from(&version);
+                    }
+                }
+            }
+        }
+    }
+    (current, target)
 }
 
 impl SharedPlan {
@@ -2141,6 +2190,7 @@ impl SharedMaintenance {
         let version = (self.action == Action::Upgrade)
             .then(|| common_version(names.iter().map(|name| installed_version(ctx, name))))
             .flatten();
+        let version = version.or(self.preview.target_version);
         Ok(with_current_version(
             json!({"status":if writes {"changed"} else {"current"},
                 "currentRevision":self.preview.target_revision}),
@@ -2237,15 +2287,51 @@ fn run_upgrades(
     dry: bool,
     yes: bool,
 ) -> Result<Value> {
+    let versions = revision.map(|commit| {
+        let members = recipes
+            .iter()
+            .cloned()
+            .map(|old| {
+                let mut next = old.clone();
+                commit.clone_into(&mut next.source.commit);
+                (old, next)
+            })
+            .collect::<Vec<_>>();
+        member_version_facts(ctx, &members, Action::Upgrade)
+    });
     let mut recipes = recipes.into_iter();
     let single = recipes.len() == 1;
     let mut results = vec![];
     let mut incomplete = false;
-    for recipe in recipes.by_ref() {
+    for (index, recipe) in recipes.by_ref().enumerate() {
         let id = recipe.id.clone();
         let name = recipe.install_name.clone();
+        let old_commit = recipe.source.commit.clone();
         match upgrade_recipe(ctx, recipe, revision, dry, yes) {
-            Ok(result) => {
+            Ok(mut result) => {
+                if let Some(commit) = revision {
+                    result["targetRevision"] = json!(commit);
+                    let changed = result["journal"]["phase"] == "succeeded";
+                    if changed || dry || result["status"] == "up-to-date" {
+                        result["currentRevision"] =
+                            json!(if changed { commit } else { &old_commit });
+                        if let Some((current, target)) = &versions {
+                            let observed = if changed {
+                                &target[index]
+                            } else {
+                                &current[index]
+                            };
+                            if result["currentVersion"].is_null()
+                                && let Some(version) = observed
+                            {
+                                result["currentVersion"] = json!(version);
+                            }
+                            if let Some(version) = &target[index] {
+                                result["targetVersion"] = json!(version);
+                            }
+                        }
+                    }
+                }
                 incomplete = !dry
                     && result["journal"]["phase"] != "succeeded"
                     && !matches!(

@@ -288,6 +288,18 @@ impl Git {
         self.object_command(&["ls-tree", "-rlz", tree.as_str()], 16 * 1024 * 1024)
     }
 
+    pub(crate) fn mirror_listing_paths(&self, tree: &ObjectId, paths: &[&str]) -> Result<Vec<u8>> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-tree",
+            "-rlz",
+            tree.as_str(),
+            "--",
+        ];
+        args.extend_from_slice(paths);
+        self.object_command(&args, 1024 * 1024)
+    }
+
     pub fn mirror_blobs(&self, objects: &[&ObjectId], limit: u64) -> Result<Vec<u8>> {
         use std::ffi::OsString;
         use std::io::{Seek as _, Write as _};

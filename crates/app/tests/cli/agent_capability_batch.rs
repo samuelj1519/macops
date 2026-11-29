@@ -85,6 +85,21 @@ fn shared_upgrade_preview_and_execution_use_the_same_revision_for_all_consumers(
     let lock: Value = serde_json::from_slice(&fs::read(f.home.join(".agents/.skill-lock.json"))?)?;
     assert_eq!(lock["skills"]["demo"]["commit"], commit);
     assert!(fs::read_to_string(&skill)?.contains("2.0.0"));
+    let (out, direct) = f.run(&[
+        "skill",
+        "upgrade",
+        "owner/repo",
+        "--revision",
+        &commit,
+        "--dry-run",
+    ])?;
+    assert_code(&out, 0);
+    let row = &rows(&direct).ok_or("direct preview rows")?[0];
+    assert_eq!(row["status"], "up-to-date");
+    assert_eq!(row["currentRevision"], commit);
+    assert_eq!(row["targetRevision"], commit);
+    assert_eq!(row["currentVersion"], "2.0.0");
+    assert_eq!(row["targetVersion"], "2.0.0");
     let calls = fs::read_to_string(f.home.join("native-calls.jsonl"))?;
     assert_eq!(calls.lines().count(), 1);
     let call: Value = serde_json::from_str(calls.trim())?;

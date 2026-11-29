@@ -649,12 +649,44 @@ pub(crate) fn route_object(
     yes: bool,
     selected: Option<&crate::domain::Package>,
 ) -> Result<Option<serde_json::Value>> {
+    Ok(
+        route(ctx, request, dry_run, yes, selected, None)?.map(|result| match result {
+            ObjectResult::Report(report) | ObjectResult::Refreshed { report, .. } => report,
+        }),
+    )
+}
+
+pub(crate) enum ObjectResult {
+    Report(serde_json::Value),
+    Refreshed {
+        report: serde_json::Value,
+        observed: Box<Observation>,
+        available: String,
+    },
+}
+
+pub(crate) fn route(
+    ctx: &Context,
+    request: &ObjectRequest,
+    dry_run: bool,
+    yes: bool,
+    selected: Option<&crate::domain::Package>,
+    expected: Option<(&crate::domain::Package, &str)>,
+) -> Result<Option<ObjectResult>> {
     use serde_json::json;
     let Some((package, doctor)) = selected_recipe(ctx, request, selected)? else {
         return Ok(None);
     };
+    if let Some((expected, _)) = expected
+        && crate::domain::fingerprint(&package)? != crate::domain::fingerprint(expected)?
+    {
+        return Err(Error::attention(
+            "plan_stale",
+            "Homebrew 安装身份已改变，请重新检查",
+        ));
+    }
     if let Some(value) = unbound_formula(dry_run, &package)? {
-        return Ok(Some(value));
+        return Ok(Some(ObjectResult::Report(value)));
     }
     let crate::domain::Provider::BrewFormula {
         query: original, ..
@@ -664,9 +696,9 @@ pub(crate) fn route_object(
     };
     request.check_version_request()?;
     if dry_run {
-        return Ok(Some(
+        return Ok(Some(ObjectResult::Report(
             json!({"mode":"dry-run","backend":"brew-native","id":package.id,"scope":{"program":original.binding.invocation,"prefix":original.key.canonical_prefix,"cellar":original.binding.cellar,"full_name":original.key.full_name},"target":null,"unresolved":true,"reason":"仅使用已登记/缓存证据；预演不运行 Native 查询","nativeRuns":0,"persistentWrites":false}),
-        ));
+        )));
     }
     let exists = match std::fs::symlink_metadata(ctx.state.join(REGISTRY)) {
         Ok(_) => true,
@@ -674,9 +706,9 @@ pub(crate) fn route_object(
         Err(e) => return Err(e.into()),
     };
     if !exists && doctor {
-        return Ok(Some(
+        return Ok(Some(ObjectResult::Report(
             json!([{"id":package.id,"observation":{"status":"unknown","reason":"brew_context_unregistered"}}]),
-        ));
+        )));
     }
     let store = Store::lock(ctx)?;
     store.check_pending()?;
@@ -706,31 +738,44 @@ pub(crate) fn route_object(
         record_observation(ctx, &store, &current, &observed)?;
     }
     if doctor {
-        return Ok(Some(
+        return Ok(Some(ObjectResult::Report(
             json!([{"id":package.id,"observation":observed,"nativeQuery":true}]),
-        ));
+        )));
     }
     if requested == crate::domain::Action::Update {
-        let report = report_of(&observed)?;
-        let info = policy::formula_identity(&current, report)?;
-        let mut refreshed =
-            crate::catalog::updates::update_queried(ctx, &store, &package, &info.pkg_version)?;
-        refreshed["observed"] = json!(observed);
-        return Ok(Some(refreshed));
+        return refresh_formula(ctx, &store, &package, &current, observed).map(Some);
     }
-    let mandatory_action_confirmation = selected.is_some()
-        || matches!(
-            requested,
-            crate::domain::Action::Adopt | crate::domain::Action::Uninstall
-        );
-    let consent = if yes {
-        crate::domain::BrewConsent::Yes
-    } else if first_use || mandatory_action_confirmation {
-        crate::domain::BrewConsent::Interactive
-    } else {
-        crate::domain::BrewConsent::ExistingContext
-    };
+    let (consent, mandatory_action_confirmation) =
+        action_consent(requested, selected.is_some(), yes, first_use);
     let plan = prepared_plan(ctx, &package, current, observed, owner, requested, consent)?;
+    if let Some((_, expected)) = expected
+        && plan.target.as_deref() != Some(expected)
+    {
+        return Err(Error::attention(
+            "plan_stale",
+            "Homebrew 目标版本已改变，请重新检查",
+        ));
+    }
+    run_bound_plan(
+        ctx,
+        &store,
+        plan,
+        &env,
+        mandatory_action_confirmation,
+        first_use,
+        yes,
+    )
+}
+
+fn run_bound_plan(
+    ctx: &Context,
+    store: &Store,
+    plan: crate::domain::Plan,
+    env: &query::ConfirmedEnvironment,
+    mandatory_action_confirmation: bool,
+    first_use: bool,
+    yes: bool,
+) -> Result<Option<ObjectResult>> {
     let view = policy::checked_plan(&plan)?
         .ok_or_else(|| Error::attention("invalid_brew_plan", "缺少Brew投影"))?;
     if mandatory_action_confirmation
@@ -738,13 +783,54 @@ pub(crate) fn route_object(
     {
         confirm_action(&view, yes)?;
         if view.data.execution == crate::domain::BrewExecution::NativeMutator {
-            record_writer_scope(ctx, &store, &view)?;
+            record_writer_scope(ctx, store, &view)?;
         }
     }
     if view.data.execution != crate::domain::BrewExecution::NativeMutator {
-        return finish_without_mutator(ctx, &store, plan, &env).map(Some);
+        return finish_without_mutator(ctx, store, plan, env)
+            .map(ObjectResult::Report)
+            .map(Some);
     }
-    execute_native(ctx, &store, plan, &env).map(Some)
+    execute_native(ctx, store, plan, env)
+        .map(ObjectResult::Report)
+        .map(Some)
+}
+
+fn action_consent(
+    action: crate::domain::Action,
+    selected: bool,
+    yes: bool,
+    first_use: bool,
+) -> (crate::domain::BrewConsent, bool) {
+    use crate::domain::{Action, BrewConsent};
+    let mandatory = selected || matches!(action, Action::Adopt | Action::Uninstall);
+    let consent = if yes {
+        BrewConsent::Yes
+    } else if first_use || mandatory {
+        BrewConsent::Interactive
+    } else {
+        BrewConsent::ExistingContext
+    };
+    (consent, mandatory)
+}
+
+fn refresh_formula(
+    ctx: &Context,
+    store: &Store,
+    package: &crate::domain::Package,
+    query: &crate::domain::BrewQuerySpec,
+    observed: Observation,
+) -> Result<ObjectResult> {
+    let available = policy::formula_identity(query, report_of(&observed)?)?
+        .pkg_version
+        .clone();
+    let mut report = crate::catalog::updates::update_queried(ctx, store, package, &available)?;
+    report["observed"] = serde_json::json!(observed);
+    Ok(ObjectResult::Refreshed {
+        report,
+        observed: Box::new(observed),
+        available,
+    })
 }
 
 pub(super) struct BrewDiscovery {

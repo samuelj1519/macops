@@ -68,6 +68,26 @@ fn resolve_scoped(ctx: &context::Context, noun: &str, key: &str) -> error::Resul
     }
 }
 
+pub(crate) struct Execution<'a> {
+    pub command: &'a cli::Command,
+    pub json: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub verbose: u8,
+}
+
+impl cli::Cli {
+    pub(crate) fn execution(&self) -> Execution<'_> {
+        Execution {
+            command: &self.command,
+            json: self.json,
+            dry_run: self.dry_run,
+            yes: self.yes,
+            verbose: self.verbose,
+        }
+    }
+}
+
 enum CommandOutput {
     Data(Value),
     Browser(browser::Output),
@@ -112,29 +132,24 @@ fn run(cli: &cli::Cli, warnings: &mut Vec<String>) -> error::Result<CommandOutpu
     if let Some(output) = browser::run(cli, &ctx)? {
         return Ok(CommandOutput::Browser(output));
     }
-    run_direct(cli, &ctx, chezmoi_requested).map(CommandOutput::Data)
+    run_direct(&cli.execution(), &ctx).map(CommandOutput::Data)
 }
 
-fn run_direct(
-    cli: &cli::Cli,
-    ctx: &context::Context,
-    chezmoi_requested: bool,
-) -> error::Result<Value> {
+fn run_direct(cli: &Execution<'_>, ctx: &context::Context) -> error::Result<Value> {
     if !cli.dry_run
-        && writes_managed_state(&cli.command)
         && let Some(recovered) = recover_for_command(cli, ctx)?
     {
-        if !skills::portfolio::routed(cli) && repeats_recovered(ctx, &cli.command, &recovered)? {
+        if !skills::portfolio::routed(cli) && repeats_recovered(ctx, cli.command, &recovered)? {
             return Ok(report_result_versions(cli, ctx, recovered.result));
         }
         if !cli.json {
             eprintln!("已检查上一次操作。现在准备本次操作。");
         }
     }
-    run_scoped(cli, ctx, chezmoi_requested).map(|result| report_result_versions(cli, ctx, result))
+    run_scoped(cli, ctx).map(|result| report_result_versions(cli, ctx, result))
 }
 
-fn report_result_versions(cli: &cli::Cli, ctx: &context::Context, mut result: Value) -> Value {
+fn report_result_versions(cli: &Execution<'_>, ctx: &context::Context, mut result: Value) -> Value {
     if !cli.json
         && !cli.dry_run
         && matches!(
@@ -147,48 +162,38 @@ fn report_result_versions(cli: &cli::Cli, ctx: &context::Context, mut result: Va
     result
 }
 
-fn run_inventory_command(ctx: &context::Context, command: cli::Command) -> error::Result<String> {
-    let cli = cli::Cli {
+fn run_inventory_command(ctx: &context::Context, command: &cli::Command) -> error::Result<String> {
+    let explicit = ctx.chezmoi.explicit();
+    let cli = Execution {
         command,
-        timeout_secs: ctx.timeout_secs,
         json: false,
         dry_run: false,
         yes: false,
         verbose: 0,
-        home: None,
-        settings: None,
-        config_dir: None,
-        data_dir: None,
-        state_dir: None,
-        cache_dir: None,
-        catalog: None,
-        chezmoi_source: ctx.chezmoi.source.clone(),
-        chezmoi_destination: ctx.chezmoi.destination.clone(),
-        chezmoi_config: ctx.chezmoi.config.clone(),
     };
-    let explicit = cli.chezmoi_source.is_some()
-        || cli.chezmoi_destination.is_some()
-        || cli.chezmoi_config.is_some();
-    policy::cli::config_scope(&cli.command, explicit)?;
+    policy::cli::config_scope(cli.command, explicit)?;
     if migration_tx::pending(ctx)? {
         return Err(migration_tx::recovery_required(ctx));
     }
-    let result = run_direct(&cli, ctx, explicit)?;
+    let result = run_direct(&cli, ctx)?;
     Ok(output::command_human(
         output::TextLayout {
             columns: terminal::presentation::table_width(),
             terminal: true,
         },
-        &cli.command,
+        cli.command,
         &result,
     ))
 }
 
 fn recover_for_command(
-    cli: &cli::Cli,
+    cli: &Execution<'_>,
     ctx: &context::Context,
 ) -> error::Result<Option<operations::Recovered>> {
-    let command = &cli.command;
+    let command = cli.command;
+    let Some(admission) = write_admission(command) else {
+        return Ok(None);
+    };
     if let cli::Command::Agent {
         command: Some(cli::AgentCmd::Resume { operation_id }),
         ..
@@ -202,132 +207,104 @@ fn recover_for_command(
         return operations::recover_before_write(ctx, local_agent(command));
     }
     operations::recover_before_new_plan(ctx, false, |journal| {
-        Ok(!may_request_confirmation(ctx, command)
+        Ok(!admission.may_confirm(ctx)
             || repeats_resource(ctx, command, journal, None, false).unwrap_or(false))
     })
 }
 
-fn may_request_confirmation(ctx: &context::Context, command: &cli::Command) -> bool {
-    use cli::{AppCmd, Command, Config, NativePlugins, Policy, SkillCmd};
-    match command {
-        Command::App {
-            command:
-                Some(
-                    AppCmd::Install { id, .. }
-                    | AppCmd::Upgrade { id: Some(id), .. }
-                    | AppCmd::Refresh { id: Some(id) },
-                ),
-            ..
-        } => brew_candidate(ctx, id).map_or(true, |package| package.is_some()),
-        Command::App {
-            command: Some(AppCmd::Upgrade { id: None, .. }),
-            ..
-        } => inventory::load(ctx).is_ok_and(|catalog| {
-            catalog
-                .packages
-                .iter()
-                .any(|package| matches!(package.provider, domain::Provider::BrewFormula { .. }))
-        }),
-        _ => matches!(
-            command,
-            Command::App {
-                command: Some(
-                    AppCmd::Uninstall { .. }
-                        | AppCmd::Adopt { .. }
-                        | AppCmd::Start { .. }
-                        | AppCmd::Stop { .. }
-                ),
-                ..
-            } | Command::Config {
-                command: Some(
-                    Config::Adopt { .. }
-                        | Config::Forget { .. }
-                        | Config::Apply { .. }
-                        | Config::Reconcile { id: Some(_) }
-                ),
-                ..
-            } | Command::Skill {
-                command: Some(
-                    SkillCmd::Adopt { .. }
-                        | SkillCmd::Install {
-                            source: Some(_),
-                            ..
-                        }
-                        | SkillCmd::Upgrade(_)
-                        | SkillCmd::Remove { .. }
-                        | SkillCmd::Enable { .. }
-                        | SkillCmd::Disable { .. }
-                        | SkillCmd::Sync(_)
-                        | SkillCmd::Policy {
-                            command: Policy::Sync { .. }
-                        }
-                        | SkillCmd::Plugins {
-                            command: NativePlugins::Upgrade { .. }
-                        }
-                ),
-                ..
-            } | Command::Cleanup { .. }
-        ),
+enum WriteAdmission<'a> {
+    Automatic,
+    Interactive,
+    BrewCandidate(&'a str),
+    BrewBatch,
+}
+
+impl WriteAdmission<'_> {
+    fn may_confirm(self, ctx: &context::Context) -> bool {
+        match self {
+            Self::Automatic => false,
+            Self::Interactive => true,
+            Self::BrewCandidate(id) => {
+                brew_candidate(ctx, id).map_or(true, |package| package.is_some())
+            }
+            Self::BrewBatch => inventory::load(ctx).is_ok_and(|catalog| {
+                catalog
+                    .packages
+                    .iter()
+                    .any(|package| matches!(package.provider, domain::Provider::BrewFormula { .. }))
+            }),
+        }
     }
 }
 
-fn writes_managed_state(command: &cli::Command) -> bool {
+fn write_admission(command: &cli::Command) -> Option<WriteAdmission<'_>> {
+    use WriteAdmission::{Automatic, BrewBatch, BrewCandidate, Interactive};
     use cli::{AgentCmd, AppCmd, Command, Config, NativePlugins, Policy, SkillCmd};
-    matches!(
-        command,
+    match command {
         Command::App {
-            command: Some(
-                AppCmd::Install { .. }
-                    | AppCmd::Upgrade { .. }
-                    | AppCmd::Uninstall { .. }
-                    | AppCmd::Adopt {
-                        target: Some(_),
-                        ..
-                    }
-                    | AppCmd::Adopt { id: Some(_), .. }
-                    | AppCmd::Start { .. }
-                    | AppCmd::Stop { .. }
-                    | AppCmd::Refresh { .. }
-            ),
+            command: Some(action),
             ..
-        } | Command::Config {
-            command: Some(
-                Config::Adopt { .. }
-                    | Config::Forget { .. }
-                    | Config::Enroll
-                    | Config::Apply { .. }
-                    | Config::Reconcile { id: Some(_) }
-                    | Config::List { refresh: true }
-            ),
+        } => match action {
+            AppCmd::Install { id, .. }
+            | AppCmd::Upgrade { id: Some(id), .. }
+            | AppCmd::Refresh { id: Some(id) } => Some(BrewCandidate(id)),
+            AppCmd::Upgrade { id: None, .. } => Some(BrewBatch),
+            AppCmd::Refresh { id: None } => Some(Automatic),
+            AppCmd::Uninstall { .. }
+            | AppCmd::Start { .. }
+            | AppCmd::Stop { .. }
+            | AppCmd::Adopt { id: Some(_), .. }
+            | AppCmd::Adopt {
+                target: Some(_), ..
+            } => Some(Interactive),
+            _ => None,
+        },
+        Command::Config {
+            command: Some(action),
             ..
-        } | Command::Skill {
-            command: Some(
-                SkillCmd::Install { .. }
-                    | SkillCmd::Upgrade(_)
-                    | SkillCmd::Remove { .. }
-                    | SkillCmd::Enable { .. }
-                    | SkillCmd::Disable { .. }
-                    | SkillCmd::Adopt { .. }
-                    | SkillCmd::Refresh(_)
-                    | SkillCmd::Sync(_)
-                    | SkillCmd::Policy {
-                        command: Policy::Sync { .. }
-                    }
-                    | SkillCmd::Plugins {
-                        command: NativePlugins::Upgrade { .. }
-                    }
-            ),
+        } => match action {
+            Config::Adopt { .. }
+            | Config::Forget { .. }
+            | Config::Apply { .. }
+            | Config::Reconcile { id: Some(_) } => Some(Interactive),
+            Config::Enroll | Config::List { refresh: true } => Some(Automatic),
+            _ => None,
+        },
+        Command::Skill {
+            command: Some(action),
             ..
-        } | Command::Agent {
-            command: Some(
-                AgentCmd::Install { .. }
+        } => match action {
+            SkillCmd::Install { source: None, .. } | SkillCmd::Refresh(_) => Some(Automatic),
+            SkillCmd::Install {
+                source: Some(_), ..
+            }
+            | SkillCmd::Adopt { .. }
+            | SkillCmd::Upgrade(_)
+            | SkillCmd::Remove { .. }
+            | SkillCmd::Enable { .. }
+            | SkillCmd::Disable { .. }
+            | SkillCmd::Sync(_)
+            | SkillCmd::Policy {
+                command: Policy::Sync { .. },
+            }
+            | SkillCmd::Plugins {
+                command: NativePlugins::Upgrade { .. },
+            } => Some(Interactive),
+            _ => None,
+        },
+        Command::Agent {
+            command:
+                Some(
+                    AgentCmd::Install { .. }
                     | AgentCmd::Add { .. }
                     | AgentCmd::Upgrade { tool: Some(_), .. }
-                    | AgentCmd::Resume { .. }
-            ),
+                    | AgentCmd::Resume { .. },
+                ),
             ..
-        } | Command::Cleanup { .. }
-    )
+        } => Some(Automatic),
+        Command::Cleanup { .. } => Some(Interactive),
+        _ => None,
+    }
 }
 
 fn local_agent(command: &cli::Command) -> Option<&str> {
@@ -570,43 +547,111 @@ fn repeats_application(
     }
 }
 
-fn run_scoped(
-    cli: &cli::Cli,
-    ctx: &context::Context,
-    chezmoi_requested: bool,
-) -> error::Result<Value> {
-    if let Some(value) = run_scoped_entry(cli, ctx, chezmoi_requested)? {
-        return Ok(value);
-    }
-    if matches!(cli.command, cli::Command::Dirs { roots: true, .. }) {
-        return Ok(
+fn run_scoped(cli: &Execution<'_>, ctx: &context::Context) -> error::Result<Value> {
+    use cli::{AppCmd, Command, SkillCmd};
+    match cli.command {
+        Command::Recommend {
+            product,
+            evidence,
+            github,
+            model,
+            keychain_account,
+            ..
+        } => recommend::run(
+            cli,
+            ctx,
+            product.as_deref(),
+            evidence.as_deref(),
+            github.as_deref(),
+            *model,
+            keychain_account.as_deref(),
+        ),
+        Command::Skill {
+            command: Some(SkillCmd::Market { profile, online }),
+            ..
+        } => run_market(cli, ctx, profile.as_deref(), *online),
+        Command::Manifest { command } => manifest::run(ctx, command, cli.dry_run, cli.yes),
+        Command::Dirs { roots: true, .. } => Ok(
             json!({"home":ctx.home,"config":ctx.config,"data":ctx.data,"state":ctx.state,"cache":ctx.cache,"catalog":ctx.catalog,"settings":ctx.settings}),
-        );
-    }
-    if let Some(value) = run_recovery(cli, ctx)? {
-        return Ok(value);
-    }
-    if let cli::Command::History { query } = &cli.command {
-        let mut history = store::history(ctx)?;
-        if let Some(query) = query {
-            if let Some(operation) = history.iter().position(|journal| journal.id == *query) {
-                return Ok(json!([history.swap_remove(operation)]));
+        ),
+        Command::Recover {
+            operation_id,
+            resolve_failed,
+        } => {
+            if let Some(id) = operation_id {
+                return operations::recover(ctx, id, cli.dry_run, *resolve_failed, cli.yes);
             }
-            history.retain(|journal| {
-                journal.plan.package.id == *query
-                    || journal.plan.package.name.eq_ignore_ascii_case(query)
-            });
+            let (pending, incomplete) = operations::pending_recovery(ctx)?;
+            Ok(json!({
+                "pending":pending,"incomplete":incomplete,
+                "hint":"运行 mo recover <操作号> 检查那次操作的结果。确认要只记录失败时使用 --mark-failed。",
+                "persistentWrites":false,
+            }))
         }
-        return Ok(json!(history));
+        Command::History { query } => history_query(ctx, query.as_deref()),
+        Command::Search { query } => run_search(ctx, query),
+        Command::App {
+            command: Some(AppCmd::Adopt {
+                bind_recipe: true, ..
+            }),
+            ..
+        } => {
+            if ctx.chezmoi.explicit() {
+                return Err(error::Error::new(
+                    "config_scope_unsupported",
+                    "chezmoi 目录参数不能用于 npm 配方",
+                ));
+            }
+            let target = policy::cli::adopt_target(cli.command).ok_or_else(|| {
+                error::Error::attention("adopt_target_required", "请指定要绑定 npm 配方的对象")
+            })?;
+            npm_adoption::run(ctx, target.key, cli.dry_run, cli.yes)
+        }
+        _ => run_domain(cli, ctx),
     }
-    if let cli::Command::Search { query } = &cli.command {
-        return run_search(ctx, query);
+}
+
+fn history_query(ctx: &context::Context, query: Option<&str>) -> error::Result<Value> {
+    let mut history = store::history(ctx)?;
+    if let Some(query) = query {
+        if let Some(operation) = history.iter().position(|journal| journal.id == query) {
+            return Ok(json!([history.swap_remove(operation)]));
+        }
+        history.retain(|journal| {
+            journal.plan.package.id == query
+                || journal.plan.package.name.eq_ignore_ascii_case(query)
+        });
+    }
+    Ok(json!(history))
+}
+
+fn run_domain(cli: &Execution<'_>, ctx: &context::Context) -> error::Result<Value> {
+    match cli.command {
+        cli::Command::App {
+            command: Some(cli::AppCmd::Upgrade { id: Some(_), .. }),
+            ..
+        } => {
+            if let Some(value) =
+                ai::unified_upgrade(ctx, cli.command, cli.dry_run, ctx.chezmoi.explicit())?
+            {
+                return Ok(value);
+            }
+        }
+        cli::Command::Agent {
+            command: Some(command),
+            ..
+        } => {
+            if let Some(value) = run_agent_entry(cli, ctx, command)? {
+                return Ok(value);
+            }
+        }
+        _ => {}
     }
     if let Some(value) = run_pipeline(cli, ctx)? {
         return Ok(value);
     }
     let catalog = inventory::load(ctx)?;
-    catalog_query(cli, ctx, &catalog, chezmoi_requested)
+    catalog_query(cli, ctx, &catalog, ctx.chezmoi.explicit())
 }
 
 fn validate_project_scope(command: &cli::Command) -> error::Result<()> {
@@ -658,83 +703,129 @@ fn validate_project_scope(command: &cli::Command) -> error::Result<()> {
     }
 }
 
-fn run_pipeline(cli: &cli::Cli, ctx: &context::Context) -> error::Result<Option<Value>> {
-    if let Some(value) = run_config_or_reconcile(cli, ctx)? {
-        return Ok(Some(value));
-    }
-    match &cli.command {
-        cli::Command::App {
-            project: _,
-            command: Some(cli::AppCmd::Start { id }),
-        } => {
-            return service::control(
-                ctx,
-                service_selector(id),
-                domain::Action::Start,
-                cli.dry_run,
-                cli.yes,
-            )
-            .map(Some);
+fn run_pipeline(cli: &Execution<'_>, ctx: &context::Context) -> error::Result<Option<Value>> {
+    use cli::{AgentCmd, AppCmd, Command, Config, Policy, SkillCmd};
+    match cli.command {
+        Command::Config {
+            command: None | Some(Config::Resources | Config::Detail(_)),
+            ..
         }
-        cli::Command::App {
-            project: _,
-            command: Some(cli::AppCmd::Stop { id }),
-        } => {
-            return service::control(
-                ctx,
-                service_selector(id),
-                domain::Action::Stop,
-                cli.dry_run,
-                cli.yes,
-            )
-            .map(Some);
+        | Command::App {
+            command: None | Some(AppCmd::Resources),
+            ..
         }
-        _ => (),
+        | Command::Agent {
+            command: None | Some(AgentCmd::Resources | AgentCmd::Detail(_)),
+            ..
+        }
+        | Command::Skill {
+            command: Some(SkillCmd::Resources),
+            ..
+        }
+        | Command::Skill {
+            project: Some(_),
+            command: None,
+            ..
+        } => resource_inventory::query(ctx, cli.command),
+        Command::Config { .. }
+        | Command::Agent {
+            command: Some(AgentCmd::Upgrade { tool: None, .. }),
+            ..
+        }
+        | Command::Skill {
+            command: Some(SkillCmd::Plugins { .. }),
+            ..
+        } => run_config_or_reconcile(cli, ctx),
+        Command::App {
+            command: Some(AppCmd::Start { id } | AppCmd::Stop { id }),
+            ..
+        } => {
+            let action = if matches!(
+                cli.command,
+                Command::App {
+                    command: Some(AppCmd::Start { .. }),
+                    ..
+                }
+            ) {
+                domain::Action::Start
+            } else {
+                domain::Action::Stop
+            };
+            service::control(ctx, service_selector(id), action, cli.dry_run, cli.yes).map(Some)
+        }
+        Command::App {
+            command: Some(AppCmd::Adopt { .. }),
+            ..
+        } => {
+            if let Some(target) = policy::cli::adopt_target(cli.command)
+                && let Some(value) = native_skills::app_scoped(
+                    ctx,
+                    target.key,
+                    target.exact,
+                    None,
+                    domain::Action::Adopt,
+                    cli.dry_run,
+                    cli.yes,
+                )?
+            {
+                return Ok(Some(value));
+            }
+            run_source_adoption(cli, ctx)
+        }
+        Command::Skill {
+            command:
+                None
+                | Some(
+                    SkillCmd::Doctor { .. }
+                    | SkillCmd::Policy {
+                        command: Policy::Check,
+                    },
+                ),
+            ..
+        } => capabilities::query(ctx, cli.command),
+        Command::Skill {
+            command: Some(command),
+            ..
+        } => run_skill_entry(cli, ctx, command),
+        Command::Agent { .. } => ai::run(ctx, cli.command, cli.dry_run),
+        _ => Ok(None),
     }
-    if let Some(target) = policy::cli::adopt_target(&cli.command)
-        && let Some(value) = native_skills::app_scoped(
-            ctx,
-            target.key,
-            target.exact,
-            None,
-            domain::Action::Adopt,
-            cli.dry_run,
-            cli.yes,
-        )?
-    {
-        return Ok(Some(value));
+}
+
+fn run_skill_entry(
+    cli: &Execution<'_>,
+    ctx: &context::Context,
+    command: &cli::SkillCmd,
+) -> error::Result<Option<Value>> {
+    use cli::SkillCmd;
+    match command {
+        SkillCmd::Detail(_) => {
+            if let Some(value) = native_skills::run(ctx, cli.command, cli.dry_run, cli.yes)? {
+                return Ok(Some(value));
+            }
+            resource_inventory::query(ctx, cli.command)
+        }
+        SkillCmd::Policy { .. } => capability_tx::write(ctx, cli.command, cli.dry_run, cli.yes),
+        _ => {
+            if let Some(value) = skills::portfolio::run(cli, ctx)? {
+                return Ok(Some(value));
+            }
+            if matches!(command, SkillCmd::Sync(_)) {
+                capability_tx::write(ctx, cli.command, cli.dry_run, cli.yes)
+            } else {
+                native_skills::run(ctx, cli.command, cli.dry_run, cli.yes)
+            }
+        }
     }
-    if let Some(value) = skills::portfolio::run(cli, ctx)? {
-        return Ok(Some(value));
-    }
-    if let Some(value) = native_skills::run(ctx, &cli.command, cli.dry_run, cli.yes)? {
-        return Ok(Some(value));
-    }
-    if let Some(value) = capability_tx::write(ctx, &cli.command, cli.dry_run, cli.yes)? {
-        return Ok(Some(value));
-    }
-    if let Some(value) = run_source_adoption(cli, ctx)? {
-        return Ok(Some(value));
-    }
-    if let Some(value) = resource_inventory::query(ctx, &cli.command)? {
-        return Ok(Some(value));
-    }
-    if let Some(value) = capabilities::query(ctx, &cli.command)? {
-        return Ok(Some(value));
-    }
-    if let Some(value) = ai::run(ctx, &cli.command, cli.dry_run)? {
-        return Ok(Some(value));
-    }
-    Ok(None)
 }
 
 fn catalog_query(
-    cli: &cli::Cli,
+    cli: &Execution<'_>,
     ctx: &context::Context,
     catalog: &domain::Catalog,
     chezmoi_requested: bool,
 ) -> error::Result<Value> {
-    match &cli.command {
+    match cli.command {
         cli::Command::App {
             project,
             command: Some(command),
@@ -765,66 +856,8 @@ fn catalog_query(
     }
 }
 
-fn run_scoped_entry(
-    cli: &cli::Cli,
-    ctx: &context::Context,
-    chezmoi_requested: bool,
-) -> error::Result<Option<Value>> {
-    if let Some(value) = ai::unified_upgrade(ctx, &cli.command, cli.dry_run, chezmoi_requested)? {
-        return Ok(Some(value));
-    }
-    match &cli.command {
-        cli::Command::Recommend {
-            product,
-            evidence,
-            github,
-            model,
-            keychain_account,
-            ..
-        } => recommend::run(
-            cli,
-            ctx,
-            product.as_deref(),
-            evidence.as_deref(),
-            github.as_deref(),
-            *model,
-            keychain_account.as_deref(),
-        )
-        .map(Some),
-        cli::Command::Agent {
-            command: Some(command),
-            ..
-        } => run_agent_entry(cli, ctx, command),
-        cli::Command::Skill {
-            command: Some(cli::SkillCmd::Market { profile, online }),
-            ..
-        } => run_market(cli, ctx, profile.as_deref(), *online).map(Some),
-        cli::Command::Manifest { command } => {
-            manifest::run(ctx, command, cli.dry_run, cli.yes).map(Some)
-        }
-        cli::Command::App {
-            command: Some(cli::AppCmd::Adopt {
-                bind_recipe: true, ..
-            }),
-            ..
-        } => {
-            if chezmoi_requested {
-                return Err(error::Error::new(
-                    "config_scope_unsupported",
-                    "chezmoi 目录参数不能用于 npm 配方",
-                ));
-            }
-            let target = policy::cli::adopt_target(&cli.command).ok_or_else(|| {
-                error::Error::attention("adopt_target_required", "请指定要绑定 npm 配方的对象")
-            })?;
-            npm_adoption::run(ctx, target.key, cli.dry_run, cli.yes).map(Some)
-        }
-        _ => Ok(None),
-    }
-}
-
 fn run_agent_entry(
-    cli: &cli::Cli,
+    cli: &Execution<'_>,
     ctx: &context::Context,
     command: &cli::AgentCmd,
 ) -> error::Result<Option<Value>> {
@@ -878,7 +911,7 @@ fn run_agent_entry(
 }
 
 fn run_market(
-    cli: &cli::Cli,
+    cli: &Execution<'_>,
     ctx: &context::Context,
     profile: Option<&str>,
     online: bool,
@@ -894,27 +927,6 @@ fn run_market(
     Ok(data)
 }
 
-fn run_recovery(cli: &cli::Cli, ctx: &context::Context) -> error::Result<Option<Value>> {
-    if let cli::Command::Recover {
-        operation_id,
-        resolve_failed,
-    } = &cli.command
-    {
-        if let Some(operation_id) = operation_id {
-            return operations::recover(ctx, operation_id, cli.dry_run, *resolve_failed, cli.yes)
-                .map(Some);
-        }
-        let (pending, incomplete) = operations::pending_recovery(ctx)?;
-        return Ok(Some(json!({
-            "pending":pending,
-            "incomplete":incomplete,
-            "hint":"运行 mo recover <操作号> 检查那次操作的结果。确认要只记录失败时使用 --mark-failed。",
-            "persistentWrites":false,
-        })));
-    }
-    Ok(None)
-}
-
 fn run_search(ctx: &context::Context, query: &str) -> error::Result<Value> {
     let scope = query.split_once(':').and_then(|(noun, _)| match noun {
         "app" => Some("applications"),
@@ -924,20 +936,8 @@ fn run_search(ctx: &context::Context, query: &str) -> error::Result<Value> {
         _ => None,
     });
     let data = resource_inventory::snapshot(ctx, scope, None)?;
-    let exact = data.resources.iter().find(|row| row.id == query);
-    let candidates: Vec<_> = if let Some(row) = exact {
-        vec![row]
-    } else {
-        data.resources
-            .iter()
-            .filter(|row| {
-                row.matches_name(query)
-                    || scope
-                        .and_then(|_| query.split_once(':'))
-                        .is_some_and(|(_, name)| row.matches_name(name))
-            })
-            .collect()
-    };
+    let fallback = scope.and_then(|_| query.split_once(':').map(|(_, name)| name));
+    let candidates = data.candidates(query, fallback);
     match candidates.as_slice() {
         [] => {
             if scope.is_none() || scope == Some("agents") {
@@ -995,45 +995,41 @@ type NativeAfter = fn(
 ) -> error::Result<()>;
 
 fn native_callbacks(journal: &domain::Journal) -> error::Result<(NativeGuard, NativeAfter)> {
-    if config::rules::chezmoi_native::is_native(&journal.plan) {
-        Ok((chezmoi_native::worker_guard, chezmoi_native::worker_after))
-    } else if codex_install::is_install(journal) {
-        Ok((codex_install::worker_guard, codex_install::worker_after))
-    } else if claude_install::is_install(journal) {
-        Ok((claude_install::worker_guard, claude_install::worker_after))
-    } else if native_plugin_tx::is_plugin(journal) {
-        Ok((
+    use operations::recovery::Owner;
+    match Owner::worker(journal) {
+        Some(Owner::ChezMoi) => Ok((chezmoi_native::worker_guard, chezmoi_native::worker_after)),
+        Some(Owner::CodexInstall) => Ok((codex_install::worker_guard, codex_install::worker_after)),
+        Some(Owner::ClaudeInstall) => {
+            Ok((claude_install::worker_guard, claude_install::worker_after))
+        }
+        Some(Owner::NativePlugin) => Ok((
             native_plugin_tx::worker_guard,
             native_plugin_tx::worker_after,
-        ))
-    } else if agent::plugin_lifecycle::owns(journal) {
-        Ok((
+        )),
+        Some(Owner::PluginLifecycle) => Ok((
             agent::plugin_lifecycle::worker_guard,
             agent::plugin_lifecycle::worker_after,
-        ))
-    } else if journal.plan.brew.is_some() {
-        Ok((brew::worker_guard, brew::worker_after))
-    } else if native_skills::is_native(journal) {
-        Ok((native_skills::worker_guard, native_skills::worker_after))
-    } else {
-        Err(error::Error::new(
+        )),
+        Some(Owner::Brew) => Ok((brew::worker_guard, brew::worker_after)),
+        Some(Owner::SharedSkill) => Ok((native_skills::worker_guard, native_skills::worker_after)),
+        _ => Err(error::Error::new(
             "native_adapter_mismatch",
             "原生操作未绑定适配器",
-        ))
+        )),
     }
 }
 
-fn run_source_adoption(cli: &cli::Cli, ctx: &context::Context) -> error::Result<Option<Value>> {
-    let Some(target) = policy::cli::adopt_target(&cli.command) else {
+fn run_source_adoption(
+    cli: &Execution<'_>,
+    ctx: &context::Context,
+) -> error::Result<Option<Value>> {
+    let Some(target) = policy::cli::adopt_target(cli.command) else {
         return Ok(None);
     };
     let Some(preview) = source_tx::adopt(ctx, target, true, cli.yes)? else {
         return Ok(None);
     };
-    if cli.chezmoi_source.is_some()
-        || cli.chezmoi_destination.is_some()
-        || cli.chezmoi_config.is_some()
-    {
+    if ctx.chezmoi.explicit() {
         return Err(error::Error::new(
             "config_scope_unsupported",
             "chezmoi 目录参数不能用于非配置目标",
@@ -1047,17 +1043,20 @@ fn run_source_adoption(cli: &cli::Cli, ctx: &context::Context) -> error::Result<
         .ok_or_else(|| error::Error::new("source_selection_changed", "来源选择在采纳前改变"))
 }
 
-fn run_config_or_reconcile(cli: &cli::Cli, ctx: &context::Context) -> error::Result<Option<Value>> {
+fn run_config_or_reconcile(
+    cli: &Execution<'_>,
+    ctx: &context::Context,
+) -> error::Result<Option<Value>> {
     if let cli::Command::Config {
         command: Some(command),
         ..
-    } = &cli.command
+    } = cli.command
         && !matches!(command, cli::Config::Resources | cli::Config::Detail(_))
         && let Some(value) = chezmoi_native::run(ctx, command, cli.dry_run, cli.yes)?
     {
         return Ok(Some(value));
     }
-    match &cli.command {
+    match cli.command {
         cli::Command::Skill {
             project: _,
             details: _,
@@ -1102,33 +1101,6 @@ fn service_selector(key: &str) -> &str {
     key.strip_prefix("service:").unwrap_or(key)
 }
 
-fn service_read(ctx: &context::Context, command: &cli::ServiceCmd) -> error::Result<Value> {
-    let name = match command {
-        cli::ServiceCmd::List => "postgresql",
-        cli::ServiceCmd::Check { name } => name.as_deref().unwrap_or("postgresql"),
-    };
-    if name != "postgresql" {
-        return Err(error::Error::new("undeclared_service", name));
-    }
-    let spec = domain::CommandSpec {
-        program: crate::operations::command::executable("brew")?,
-        args: vec![
-            "services".into(),
-            "info".into(),
-            "postgresql@16".into(),
-            "--json".into(),
-        ],
-    };
-    let out = crate::operations::command::query(&ctx.scope, &spec)?;
-    if out.code != Some(0) || out.uncertain {
-        return Err(error::Error::new("service_unobserved", "服务状态查询失败"));
-    }
-    let value = inventory::parse_service(&out.stdout, "postgresql@16")?;
-    Ok(
-        json!({"service":value,"status":if value.running {"running"} else {"stopped"},"requires_running":matches!(command,cli::ServiceCmd::Check {..})}),
-    )
-}
-
 fn require_config_target(
     chezmoi_requested: bool,
     packages: &[&domain::Package],
@@ -1146,194 +1118,6 @@ fn require_config_target(
     Ok(())
 }
 
-fn object_action(
-    cli: &cli::Cli,
-    ctx: &context::Context,
-    key: &str,
-    action: domain::Action,
-    version: Option<&str>,
-) -> error::Result<Value> {
-    for id in [Some(key), scoped_retry("app", key)].into_iter().flatten() {
-        let request = brew::ObjectRequest {
-            action,
-            id: id.to_owned(),
-            version: version.map(str::to_owned),
-            doctor: false,
-        };
-        if let Some(value) = brew::route_object(ctx, &request, cli.dry_run, cli.yes, None)? {
-            return Ok(value);
-        }
-        if action != domain::Action::Install
-            && let Some(value) =
-                native_skills::app_scoped(ctx, id, false, version, action, cli.dry_run, cli.yes)?
-        {
-            return Ok(value);
-        }
-    }
-    let package = resolve_scoped(ctx, "app", key)?;
-    operations::execute(
-        ctx,
-        operations::plan(ctx, &package, action, version, cli.dry_run)?,
-        cli.dry_run,
-        cli.yes,
-    )
-}
-
-fn upgrade_all(
-    cli: &cli::Cli,
-    ctx: &context::Context,
-    catalog: &domain::Catalog,
-) -> error::Result<Value> {
-    use domain::{Kind, Provider};
-    let (explicit, candidates): (Vec<_>, Vec<_>) = catalog
-        .packages
-        .iter()
-        .filter(|package| {
-            matches!(package.kind, Kind::App | Kind::Cli | Kind::Runtime)
-                && (matches!(package.provider, Provider::BrewFormula { .. })
-                    || policy::operation::commands::available_query(&ctx.home, package).is_ok())
-        })
-        .partition(|package| package.exact_version_required);
-    let (native, indexed): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .partition(|package| matches!(package.provider, Provider::BrewFormula { .. }));
-    let explicit = explicit
-        .into_iter()
-        .map(|package| json!({"id":package.id,"status":"explicit_version_required"}));
-    if cli.dry_run {
-        let mut results = upgrade_rows(ctx, &indexed)?;
-        results.extend(explicit);
-        results.extend(
-            native
-                .iter()
-                .map(|package| json!({"id":package.id,"status":"native_query_required"})),
-        );
-        return Ok(
-            json!({"mode":"dry-run","results":results,"refresh":"not-run","persistentWrites":false}),
-        );
-    }
-    let mut results = refresh_upgrade_sources(cli, ctx, &indexed, &native)?;
-    let mut stopped = false;
-    let mut unattempted = Vec::new();
-    for row in &mut results {
-        if row["status"] != "different" || row["installed"]["version"].is_null() {
-            continue;
-        }
-        let (Some(id), Some(version)) = (row["id"].as_str(), row["available"].as_str()) else {
-            continue;
-        };
-        if stopped {
-            unattempted.push(id.to_owned());
-            continue;
-        }
-        let outcome = if let Some(package) = indexed.iter().find(|package| package.id == id) {
-            upgrade_indexed(cli, ctx, package, version)
-        } else {
-            object_action(cli, ctx, id, domain::Action::Upgrade, None)
-        };
-        match outcome {
-            Ok(value) => {
-                let incomplete = attention(&cli.command, &value);
-                *row = json!({"id":id,"status":if incomplete {"unknown"} else {"upgraded"},"operation":value});
-                stopped = incomplete;
-            }
-            Err(error) => {
-                stopped = true;
-                *row = json!({"id":id,"status":"unknown","error":error});
-            }
-        }
-    }
-    results.extend(explicit);
-    if unattempted.is_empty() {
-        Ok(json!({"results":results}))
-    } else {
-        Ok(json!({"results":results,"unattempted":unattempted}))
-    }
-}
-
-fn upgrade_indexed(
-    cli: &cli::Cli,
-    ctx: &context::Context,
-    package: &domain::Package,
-    version: &str,
-) -> error::Result<Value> {
-    let explicit = (!matches!(package.provider, domain::Provider::Brew { .. })).then_some(version);
-    let plan = operations::plan(ctx, package, domain::Action::Upgrade, explicit, false)?;
-    if plan.target.as_deref() != Some(version) {
-        return Err(error::Error::attention(
-            "plan_stale",
-            "查询到的版本已改变，请重新检查",
-        ));
-    }
-    operations::execute(ctx, plan, false, cli.yes)
-}
-
-fn upgrade_rows(
-    ctx: &context::Context,
-    packages: &[&domain::Package],
-) -> error::Result<Vec<Value>> {
-    let mut rows: Vec<Value> = serde_json::from_value(updates::outdated(ctx, packages)?)?;
-    for row in &mut rows {
-        if row["installed"]["status"] == "missing" {
-            row["status"] = json!("not_installed");
-        } else if row["installed"]["version"].is_null() {
-            row["status"] = json!("unknown");
-        }
-    }
-    Ok(rows)
-}
-
-fn refresh_upgrade_sources(
-    cli: &cli::Cli,
-    ctx: &context::Context,
-    indexed: &[&domain::Package],
-    native: &[&domain::Package],
-) -> error::Result<Vec<Value>> {
-    let mut rows = if indexed.is_empty() {
-        vec![]
-    } else {
-        let refreshed = updates::update(ctx, indexed, false)?;
-        let mut rows = upgrade_rows(ctx, indexed)?;
-        for (row, refresh) in rows
-            .iter_mut()
-            .zip(refreshed["results"].as_array().into_iter().flatten())
-        {
-            if refresh["status"] != "updated" {
-                row["status"] = json!("unknown");
-                row["error"] = refresh["error"].clone();
-            }
-        }
-        rows
-    };
-    for package in native {
-        let request = brew::ObjectRequest {
-            action: domain::Action::Update,
-            id: package.id.clone(),
-            version: None,
-            doctor: false,
-        };
-        let row = match brew::route_object(ctx, &request, false, cli.yes, None) {
-            Ok(Some(value)) => {
-                let available = &value["results"][0]["version"];
-                let installed = &value["observed"];
-                let status = if installed["status"] == "brew-missing" {
-                    "not_installed"
-                } else if installed["version"] == *available {
-                    "current"
-                } else {
-                    "different"
-                };
-                json!({"id":package.id,"status":status,"available":available,"installed":installed})
-            }
-            Ok(None) => json!({"id":package.id,"status":"unknown"}),
-            Err(error) if error.code == "cancelled" => return Err(error),
-            Err(error) => json!({"id":package.id,"status":"unknown","error":error}),
-        };
-        rows.push(row);
-    }
-    Ok(rows)
-}
-
 fn scoped_packages<'a>(
     catalog: &'a domain::Catalog,
     key: Option<&str>,
@@ -1345,7 +1129,7 @@ fn scoped_packages<'a>(
 }
 
 fn run_application(
-    cli: &cli::Cli,
+    cli: &Execution<'_>,
     ctx: &context::Context,
     catalog: &domain::Catalog,
     project: Option<&std::path::Path>,
@@ -1353,15 +1137,25 @@ fn run_application(
     chezmoi_requested: bool,
 ) -> error::Result<Value> {
     match command {
-        cli::AppCmd::Install { id, version } => {
-            object_action(cli, ctx, id, domain::Action::Install, version.as_deref())
-        }
+        cli::AppCmd::Install { id, version } => software::maintenance::object_action(
+            cli,
+            ctx,
+            id,
+            domain::Action::Install,
+            version.as_deref(),
+        ),
         cli::AppCmd::Upgrade { id, version, .. } => match id {
-            Some(id) => object_action(cli, ctx, id, domain::Action::Upgrade, version.as_deref()),
-            None => upgrade_all(cli, ctx, catalog),
+            Some(id) => software::maintenance::object_action(
+                cli,
+                ctx,
+                id,
+                domain::Action::Upgrade,
+                version.as_deref(),
+            ),
+            None => software::maintenance::upgrade_all(cli, ctx, catalog),
         },
         cli::AppCmd::Uninstall { id } => {
-            object_action(cli, ctx, id, domain::Action::Uninstall, None)
+            software::maintenance::object_action(cli, ctx, id, domain::Action::Uninstall, None)
         }
         cli::AppCmd::Adopt { .. } => run_adoption(cli, ctx),
         cli::AppCmd::Refresh { id } => {
@@ -1401,7 +1195,7 @@ fn run_application(
             application_doctor(cli, ctx, catalog, id.as_deref(), chezmoi_requested)
         }
         cli::AppCmd::Discover { manager } => discover_all(ctx, manager.as_deref()),
-        cli::AppCmd::Service { command } => service_read(ctx, command),
+        cli::AppCmd::Service { command } => service::read(ctx, command),
         _ => Err(error::Error::new(
             "unsupported_command",
             "该命令没有已验证的执行接口",
@@ -1457,7 +1251,7 @@ fn package_detail(ctx: &context::Context, package: &domain::Package) -> Value {
 }
 
 fn application_doctor(
-    cli: &cli::Cli,
+    cli: &Execution<'_>,
     ctx: &context::Context,
     catalog: &domain::Catalog,
     id: Option<&str>,
@@ -1745,7 +1539,9 @@ fn dispatch(cli: &cli::Cli) -> ExitCode {
         }
         Ok(CommandOutput::Data(data)) => {
             let code = if attention(&cli.command, &data) { 3 } else { 0 };
-            if recommend::interactive(cli) || browser::interactive_marketplaces(cli) {
+            if recommend::interactive(&cli.execution())
+                || browser::interactive_marketplaces(&cli.execution())
+            {
                 if data["mode"] == "cancelled" {
                     eprintln!("已取消。");
                 }
@@ -1798,7 +1594,7 @@ fn dispatch(cli: &cli::Cli) -> ExitCode {
 
 fn choose_adoption(
     ctx: &context::Context,
-    cli: &cli::Cli,
+    cli: &Execution<'_>,
     chezmoi_requested: bool,
 ) -> error::Result<Option<domain::Package>> {
     let interactive = !chezmoi_requested
@@ -1806,7 +1602,7 @@ fn choose_adoption(
         && !cli.dry_run
         && !cli.yes
         && browser::interactive_terminal();
-    let name = if let Some(target) = policy::cli::adopt_target(&cli.command) {
+    let name = if let Some(target) = policy::cli::adopt_target(cli.command) {
         let selected = target::resolve_adoption(ctx, target, cli.dry_run).or_else(|error| {
             if error.code != "not_found" {
                 return Err(error);
@@ -1856,10 +1652,8 @@ fn choose_adoption(
     target::resolve_adoption_resource(ctx, &id).map(Some)
 }
 
-fn run_adoption(cli: &cli::Cli, ctx: &context::Context) -> error::Result<Value> {
-    let chezmoi_requested = cli.chezmoi_source.is_some()
-        || cli.chezmoi_destination.is_some()
-        || cli.chezmoi_config.is_some();
+fn run_adoption(cli: &Execution<'_>, ctx: &context::Context) -> error::Result<Value> {
+    let chezmoi_requested = ctx.chezmoi.explicit();
     let Some(package) = choose_adoption(ctx, cli, chezmoi_requested)? else {
         return Ok(json!({"status":"cancelled","persistentWrites":false}));
     };

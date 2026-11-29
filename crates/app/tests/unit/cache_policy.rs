@@ -2,6 +2,22 @@
 use super::*;
 use crate::{domain::*, test_support::*};
 
+fn outdated_row(
+    package: &crate::domain::Package,
+    scope: &crate::domain::Scope,
+    installed: &crate::domain::Observation,
+    entry: Option<&crate::domain::Available>,
+    queried_at: Option<u64>,
+) -> Result<serde_json::Value> {
+    let version = crate::policy::operation::state::cache_version(package, scope, entry)?;
+    Ok(outdated_report(
+        &package.id,
+        installed,
+        version.as_deref(),
+        queried_at,
+    ))
+}
+
 #[test]
 fn ownership_is_not_granted_by_reuse_or_current_reference() {
     let mut b = book();

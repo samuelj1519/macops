@@ -183,12 +183,16 @@ fn validate_cache(ctx: &Context, cache: &Cache) -> Result<()> {
     Ok(())
 }
 
-pub fn cached_list(ctx: &Context) -> Result<Value> {
+fn read_cache(ctx: &Context) -> Result<Option<Cache>> {
     let cache: Option<Cache> = io::read(ctx, "chezmoi-metadata.json")?;
     if let Some(cache) = &cache {
         validate_cache(ctx, cache)?;
     }
-    Ok(cache_result(cache.as_ref()))
+    Ok(cache)
+}
+
+pub fn cached_list(ctx: &Context) -> Result<Value> {
+    Ok(cache_result(read_cache(ctx)?.as_ref()))
 }
 
 fn restore_entry(ctx: &Context, command: &Config) -> Result<bool> {
@@ -238,16 +242,15 @@ pub fn run(ctx: &Context, command: &Config, dry: bool, yes: bool) -> Result<Opti
         return cached_list(ctx).map(Some);
     }
     if let Config::Where { query } = command {
-        let mut value = cached_list(ctx)?;
-        let lines = value["candidates"]["shown"]
-            .as_array()
-            .map_or_default(|rows| {
-                rows.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|p| p.contains(query))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+        let cache = read_cache(ctx)?;
+        let mut value = cache_result(cache.as_ref());
+        let lines = cache
+            .iter()
+            .flat_map(|cache| cache.entries.values())
+            .map(|entry| entry.absolute.display().to_string())
+            .filter(|path| path.contains(query))
+            .collect::<Vec<_>>()
+            .join("\n");
         value["matches"] = crate::policy::metadata::limited_lines(&lines);
         return Ok(Some(value));
     }

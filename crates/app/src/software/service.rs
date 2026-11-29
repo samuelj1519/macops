@@ -1,5 +1,6 @@
 use crate::{
     catalog::inventory,
+    cli::ServiceCmd,
     context::Context,
     domain::{Action, Observation, Plan, fingerprint},
     error::{Error, Result},
@@ -15,11 +16,8 @@ pub fn control(
     dry_run: bool,
     yes: bool,
 ) -> Result<Value> {
-    if name != "postgresql" {
-        return Err(Error::new("undeclared_service", name));
-    }
+    let package = declared(name)?;
     let scoped = identity::service_context(ctx)?;
-    let package = crate::software::rules::service::package();
     let catalog = inventory::load(&scoped)?;
     if fingerprint(catalog.select(&package.id)?)? != fingerprint(&package)? {
         return Err(Error::attention(
@@ -64,4 +62,34 @@ pub fn control(
         delegated: false,
     };
     operations::execute(&scoped, plan, dry_run, yes)
+}
+
+fn declared(name: &str) -> Result<crate::domain::Package> {
+    let package = crate::software::rules::service::package();
+    if name != package.name {
+        return Err(Error::new("undeclared_service", name));
+    }
+    Ok(package)
+}
+
+pub(crate) fn read(ctx: &Context, command: &ServiceCmd) -> Result<Value> {
+    let name = match command {
+        ServiceCmd::List => "postgresql",
+        ServiceCmd::Check { name } => name.as_deref().unwrap_or("postgresql"),
+    };
+    let package = declared(name)?;
+    let crate::domain::Provider::Service { formula } = &package.provider else {
+        return Err(Error::new("undeclared_service", name));
+    };
+    let spec = providers::resolve(crate::policy::operation::commands::query(
+        &ctx.home, &package,
+    )?)?;
+    let out = crate::operations::command::query(&ctx.scope, &spec)?;
+    if out.code != Some(0) || out.uncertain {
+        return Err(Error::new("service_unobserved", "服务状态查询失败"));
+    }
+    let value = crate::policy::operation::parsers::parse_service(&out.stdout, formula)?;
+    Ok(
+        json!({"service":value,"status":if value.running {"running"} else {"stopped"},"requires_running":matches!(command,ServiceCmd::Check {..})}),
+    )
 }

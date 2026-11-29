@@ -265,6 +265,7 @@ if a[0]=='ruby':
    rows.append({'path':str(k),'name':'foo','tap':'homebrew/core','full_name':'foo','spec':'stable','version':k.name,'receipt':stamp(k/'INSTALL_RECEIPT.json')})
  version=rows[-1]['version'] if rows else None
  info={'name':'foo','tap':'homebrew/core','full_name':'foo','active_spec':'stable','pkg_version':('1.2.3_1' if mode=='revision' else '2.0.0'),'pinned':False,'outdated':version!='2.0.0','resolution':{'alias_changed':False,'migration_needed':False},'latest_full_name':'foo','installed_paths':[r['path'] for r in rows]}
+ if mode=='batch-target-drift' and len((h/'events').read_text().splitlines())>1:info['pkg_version']='3.0.0'
  if mode=='wrong-formula' or (mode=='wrong-formula-after' and (h/'mutated').exists()):info.update({'name':'other','tap':'vendor/tap','full_name':'vendor/tap/other','latest_full_name':'vendor/tap/other'})
  print(json.dumps({'schema_version':1,'query_id':a[5],'homebrew_version':'7.0.15','selected_version':version,'prefix':str(p),'cellar':str(c),'actual_user_config_home':str(h/'.homebrew'),'policies':{'no_auto_update':True,'no_install_cleanup':True,'no_autoremove':True,'runtime':{'no_bootsnap':True,'installed_dependents_check':True}},'rack':{'path':str(rack),'cellar_before':ns,'cellar_after':ns,'rack_before':rs,'rack_after':rs,'entries':entries,'kegs':rows,'native_selected':[r['path'] for r in rows]},'formula':info}))
  if mode=='before-drift' and len((h/'events').read_text().splitlines())==1:
@@ -403,6 +404,20 @@ fn bulk_upgrade_refreshes_the_bound_formula_and_runs_one_writer() -> TestResult 
         .collect::<Result<_, _>>()?;
     assert_eq!(events.iter().filter(|a| a[0] == "upgrade").count(), 1);
     assert!(events.iter().take_while(|a| a[0] != "upgrade").count() >= 2);
+    Ok(())
+}
+
+#[test]
+fn bulk_brew_upgrade_refuses_a_changed_target_before_mutating() -> TestResult {
+    let f = Fixture::new()?;
+    let (id, actual) = lifecycle_fixture(&f)?;
+    fs::write(f.home.join("mode"), "batch-target-drift")?;
+    let result = lifecycle_run(&f, &actual, &["app", "upgrade", "--yes"])?;
+    assert_eq!(result["data"]["results"][0]["id"], id, "{result}");
+    assert_eq!(result["data"]["results"][0]["error"]["code"], "plan_stale");
+    assert!(f.home.join("native-cellar/foo/1.0.0").exists());
+    assert!(!f.home.join("mutated").exists());
+    assert!(fs::read_to_string(f.home.join("events"))?.lines().count() >= 2);
     Ok(())
 }
 

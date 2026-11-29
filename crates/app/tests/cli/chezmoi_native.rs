@@ -1262,3 +1262,37 @@ fn config_details_apply_only_the_confirmed_native_target() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn config_where_searches_the_complete_cache_before_limiting_output() -> TestResult {
+    let f = Native::new()?;
+    let managed: serde_json::Map<String, Value> = (1..=81)
+        .map(|n| {
+            let name = format!("cfg{n:03}");
+            let value = json!({
+                "absolute": f.destination.join(&name),
+                "sourceAbsolute": f.source.join("home").join(&name),
+                "sourceRelative": name
+            });
+            (name, value)
+        })
+        .collect();
+    fs::write(
+        f.fixture.home.join("native-output-managed"),
+        serde_json::to_vec(&managed)?,
+    )?;
+    fs::write(f.fixture.home.join("native-output-status"), "")?;
+    f.enroll()?;
+    let (out, listed) = f.run(&["config", "list", "--refresh"])?;
+    assert_code(&out, 0);
+    assert_eq!(listed["data"]["candidates"]["count"], 81);
+    assert_eq!(listed["data"]["candidates"]["truncated"], true);
+    let before = f.calls()?;
+    for (name, expected) in [("cfg080", 1), ("cfg081", 1), ("cfg082", 0)] {
+        let (out, found) = f.run(&["config", "where", name])?;
+        assert_code(&out, 0);
+        assert_eq!(found["data"]["matches"]["count"], expected, "{name}");
+    }
+    assert_eq!(before, f.calls()?);
+    Ok(())
+}

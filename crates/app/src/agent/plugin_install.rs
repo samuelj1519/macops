@@ -485,6 +485,7 @@ pub(crate) fn install_at_profile_in_batch(
     choice: &Offer,
     target: InstallTarget,
 ) -> Result<Value> {
+    let commit = choice.plugin_info()?.3;
     let offer = match choice {
         Offer::Codex(offer, _) => crate::domain::fingerprint(offer)?,
         Offer::Claude(offer, _) => crate::domain::fingerprint(offer)?,
@@ -494,10 +495,15 @@ pub(crate) fn install_at_profile_in_batch(
         store.check_pending()?;
         if let Some(mut result) = super::plugin_target::previous(ctx, &store, &target, &offer)? {
             result["status"] = json!("current");
+            result["currentRevision"] = json!(commit);
             return Ok(result);
         }
     }
-    install_at_profile(ctx, choice, InitialActivation::Enabled, target)
+    let mut result = install_at_profile(ctx, choice, InitialActivation::Enabled, target)?;
+    if result["journal"]["phase"] == "succeeded" && result["profile"].is_string() {
+        result["currentRevision"] = json!(commit);
+    }
+    Ok(result)
 }
 
 fn incompatible_profile_offer() -> Error {

@@ -34,7 +34,7 @@ pub(crate) fn public_repository(ctx: &Context, repository: &str) -> Result<Value
 }
 
 pub(crate) fn run(
-    cli: &crate::cli::Cli,
+    cli: &crate::Execution<'_>,
     ctx: &Context,
     product: Option<&str>,
     evidence: Option<&std::path::Path>,
@@ -261,7 +261,7 @@ fn install_channel(provider: &Provider) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn interactive(cli: &crate::cli::Cli) -> bool {
+pub(crate) fn interactive(cli: &crate::Execution<'_>) -> bool {
     !cli.json
         && !cli.dry_run
         && !cli.yes

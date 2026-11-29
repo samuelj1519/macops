@@ -1,4 +1,5 @@
 pub(crate) mod brew;
+pub(crate) mod maintenance;
 pub(crate) mod mise_owner;
 pub(crate) mod npm_adoption;
 pub(crate) mod npm_local;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::source::git_files::{parse_batch, parse_listing};
 use crate::test_support::TestResult;
 use serde_json::json;
 

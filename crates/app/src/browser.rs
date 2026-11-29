@@ -328,7 +328,7 @@ pub(crate) fn interactive_terminal() -> bool {
         && std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
 }
 
-pub(crate) fn interactive_marketplaces(cli: &Cli) -> bool {
+pub(crate) fn interactive_marketplaces(cli: &crate::Execution<'_>) -> bool {
     matches!(
         cli.command,
         Command::Skill {

@@ -989,7 +989,7 @@ impl Browser {
                 confirm,
                 report,
             } => {
-                self.run_inventory_action(ctx, session, *command, title, confirm, report);
+                self.run_inventory_action(ctx, session, &command, title, confirm, report);
                 return;
             }
             NativeAction::Brew { action, package } => {
@@ -1046,7 +1046,7 @@ impl Browser {
         &mut self,
         ctx: &Context,
         session: &mut Session,
-        command: crate::cli::Command,
+        command: &crate::cli::Command,
         title: &str,
         confirm: Option<String>,
         report: bool,
@@ -1483,7 +1483,7 @@ fn prompt_agent_upgrade(ctx: &Context, tool: &str) -> Result<String> {
     )?;
     crate::run_inventory_command(
         ctx,
-        Command::Agent {
+        &Command::Agent {
             project: None,
             command: Some(AgentCmd::Install {
                 tool: tool.into(),

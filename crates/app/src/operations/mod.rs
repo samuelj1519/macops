@@ -7,7 +7,7 @@ pub(crate) mod native_runner;
 pub(crate) mod providers;
 pub(crate) mod store;
 
-mod recovery;
+pub(crate) mod recovery;
 pub(crate) use recovery::{
     Recovered, RecoveryPreview, RecoveryState, lock_after_recovery, matches_intent,
     pending_recovery, recover, recover_before_new_plan, recover_before_write,

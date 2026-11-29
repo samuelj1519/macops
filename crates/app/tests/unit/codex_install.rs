@@ -515,7 +515,7 @@ fn public_agent_resume_routes_to_codex_and_cannot_bypass_binary_verification() -
     else {
         return Err("fixture did not parse".into());
     };
-    let error = crate::run_agent_entry(&cli, &ctx, command)
+    let error = crate::run_agent_entry(&cli.execution(), &ctx, command)
         .err()
         .ok_or("fake native binary is not authorized")?;
     assert_eq!(error.code, "codex_install_binary_unverified");

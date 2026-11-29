@@ -14,6 +14,10 @@ use std::{
 
 pub use crate::config::rules::config_tx::ConfigRootInputs as Inputs;
 impl Inputs {
+    pub(crate) fn explicit(&self) -> bool {
+        self.source.is_some() || self.destination.is_some() || self.config.is_some()
+    }
+
     pub fn capture(cli: &Cli, isolated: bool) -> Self {
         Self {
             source: cli.chezmoi_source.clone(),

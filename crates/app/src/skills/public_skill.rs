@@ -223,6 +223,99 @@ fn read_member(
     Ok(())
 }
 
+/// Read versions from a fixed tree. A bundle version applies only when a
+/// matching distribution manifest explicitly includes the member directory.
+pub(super) fn member_versions(
+    repository: &str,
+    revision: &str,
+    members: &[&Source],
+) -> Result<Vec<Option<String>>> {
+    let repository = Repository::parse(repository)?;
+    let commit = ObjectId::parse(revision)?;
+    with_git(&repository, |git| {
+        let root = git.fetch_commit(&repository, &commit)?;
+        member_versions_in_tree(git, &root, members)
+    })
+}
+
+fn member_versions_in_tree(
+    git: &Git,
+    root: &ObjectId,
+    members: &[&Source],
+) -> Result<Vec<Option<String>>> {
+    let skill_paths = members
+        .iter()
+        .map(|source| {
+            if source.skill_directory == "." {
+                "SKILL.md".into()
+            } else {
+                format!("{}/SKILL.md", source.skill_directory)
+            }
+        })
+        .collect::<Vec<_>>();
+    let paths = ["plugin.json", ".cursor-plugin/plugin.json"]
+        .into_iter()
+        .chain(skill_paths.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    crate::source::git_files::with_verified_paths(git, root, &paths, |files| {
+        let file = |wanted: &str| {
+            files
+                .iter()
+                .find(|(path, _, _)| *path == wanted)
+                .map(|(_, _, raw)| *raw)
+        };
+        let distribution = file("plugin.json").and_then(|raw| crate::policy::json::parse(raw).ok());
+        let cursor =
+            file(".cursor-plugin/plugin.json").and_then(|raw| crate::policy::json::parse(raw).ok());
+        let bundle = distribution
+            .as_ref()
+            .zip(cursor.as_ref())
+            .and_then(|(package, manifest)| {
+                let name = package["name"].as_str()?;
+                let version = package["version"].as_str()?;
+                if name.is_empty()
+                    || manifest["name"] != name
+                    || manifest["version"] != version
+                    || !crate::policy::operation::manifest::valid_version(version)
+                {
+                    return None;
+                }
+                let path = manifest["skills"]
+                    .as_str()?
+                    .strip_prefix("./")?
+                    .trim_end_matches('/');
+                let relative = crate::policy::source_git::RelativePath::parse(path).ok()?;
+                (!relative.parts().is_empty()).then_some((Path::new(path), version))
+            });
+
+        members
+            .iter()
+            .zip(&skill_paths)
+            .map(|(source, path)| {
+                let Some(raw) = file(path) else {
+                    return Ok(None);
+                };
+                if crate::capability::rules::invocation::skill_name(raw)
+                    .ok()
+                    .as_deref()
+                    != Some(&source.member_name)
+                {
+                    return Ok(None);
+                }
+                Ok(
+                    crate::capability::rules::invocation::skill_version(raw).or_else(|| {
+                        bundle
+                            .filter(|(path, _)| {
+                                Path::new(&source.skill_directory).starts_with(path)
+                            })
+                            .map(|(_, version)| version.to_owned())
+                    }),
+                )
+            })
+            .collect()
+    })
+}
+
 pub(super) fn source_of(row: &Value) -> Option<Repository> {
     (row["sourceType"] == "github")
         .then(|| {

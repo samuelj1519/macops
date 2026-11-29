@@ -267,3 +267,67 @@ fn shared_skill_identity_requires_agreement_between_record_and_local_frontmatter
     assert!(!f.ctx.state.exists());
     Ok(())
 }
+
+#[test]
+fn release_version_requires_a_matching_manifest_and_member() -> TestResult {
+    let request = Request::parse("owner/repo")?;
+    let f = Repo::new(&request)?;
+    let member = f.skill_tree("demo", false)?;
+    let explicit = f.blob("---\nname: independent\nmetadata:\n  version: '9.1.0'\n---\nBody\n")?;
+    let explicit = f.tree(&format!("100644 blob {}\tSKILL.md\n", explicit.as_str()))?;
+    let dir = f.tree(&format!(
+        "040000 tree {}\tdemo\n040000 tree {}\tindependent\n",
+        member.as_str(),
+        explicit.as_str()
+    ))?;
+    let root_manifest = f.blob(r#"{"name":"bundle","version":"2.1.0"}"#)?;
+    let source = |path: &str, name: &str| Source {
+        repository: "owner/repo".into(),
+        commit: "a".repeat(40),
+        skill_directory: path.into(),
+        member_name: name.into(),
+        tracking_ref: None,
+    };
+    let shared = source("skills/demo", "demo");
+    let independent = source("skills/independent", "independent");
+    let outside = source("other/demo", "demo");
+    let wrong = source("skills/demo", "other-name");
+    let absent = source("skills/missing", "missing");
+    for (manifest, packaged) in [
+        (
+            r#"{"name":"bundle","version":"2.1.0","skills":"./skills/"}"#,
+            Some("2.1.0"),
+        ),
+        (
+            r#"{"name":"unrelated","version":"2.1.0","skills":"./skills/"}"#,
+            None,
+        ),
+        (
+            r#"{"name":"bundle","version":"9.1.0","skills":"./skills/"}"#,
+            None,
+        ),
+    ] {
+        let manifest = f.blob(manifest)?;
+        let cursor = f.tree(&format!("100644 blob {}\tplugin.json\n", manifest.as_str()))?;
+        let root = f.tree(&format!(
+            "100644 blob {}\tplugin.json\n040000 tree {}\t.cursor-plugin\n040000 tree {}\tskills\n040000 tree {}\tother\n",
+            root_manifest.as_str(), cursor.as_str(), dir.as_str(), dir.as_str()
+        ))?;
+        let observed = member_versions_in_tree(
+            &f.git,
+            &root,
+            &[&shared, &independent, &outside, &wrong, &absent],
+        )?;
+        assert_eq!(
+            observed,
+            [
+                packaged.map(str::to_owned),
+                Some("9.1.0".into()),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+    Ok(())
+}
