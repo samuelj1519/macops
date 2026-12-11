@@ -3,6 +3,7 @@
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod market;
+mod report;
 
 use crate::cli::{self, MarketCommand, PluginCommand, PluginHost, PluginWrite};
 use crate::i18n::{t, tf};

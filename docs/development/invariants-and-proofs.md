@@ -6,7 +6,7 @@ This page documents the status of formal models, lessons from model-to-code drif
 
 - Property tests: [prop.rs](../../crates/app/tests/unit/prop.rs), [picker.rs](../../crates/app/tests/unit/picker.rs), [presentation.rs](../../crates/app/tests/unit/presentation.rs). Powered by a SplitMix64 `Rng` and generic `ddmin` minimal-counterexample shrinker; replayable via decimal or `0x`-hex `MO_PROP_SEED`, printing both seed and shrunk input on failure.
 - Exhaustive state checks: [invariants.rs](../../crates/app/tests/unit/invariants.rs). Every `cargo test` explores finite state spaces for safety, deadlock freedom, and termination across 3 models with 13 negative controls.
-- Localization guards: [i18n.rs](../../crates/app/tests/unit/i18n.rs). Verifies identical keys and placeholders across `crates/app/locales/{en,zh-CN}.toml`, language resolution precedence, and static key coverage across source files.
+- Localization guards: [i18n.rs](../../crates/app/tests/unit/i18n.rs). Verifies identical keys and placeholders across `crates/app/locales/{en,zh-CN}.toml`, language resolution precedence, static key coverage across source files, and reverse reachability (zero dead locale keys).
 - TLA+ specifications: [Model Verification Record](models/README.md) — frozen, kept for reference only.
 
 ## Model Freeze and Drift Lessons
@@ -25,7 +25,7 @@ TLA+ models are frozen: do not add new models or expand existing specs and confi
 Pure-logic proofs that remain valid and continuously checked by property tests:
 
 - `presentation::wrapped_len`: for non-empty text and `cols >= 1`, each step advances by at least one valid UTF-8 character boundary, guaranteeing termination, zero dropped bytes, and width bounds.
-- `output::sanitize`, `chezmoi::lexical`, `cap::vercel_name`: outputs land inside a fixed canonical alphabet/form and are therefore idempotent.
+- `output::sanitize`, `chezmoi::lexical`, `skill::vercel::vercel_name`: outputs land inside a fixed canonical alphabet/form and are therefore idempotent.
 - `dispatch::path_chain`: verifies every suffix component is `Component::Normal` before checking each existing prefix and leaf `nlink == 1`, preventing `..` from traversing past missing intermediate directories.
 
 ## Defect and Property-Test Mapping
@@ -43,11 +43,11 @@ All historical defects and audit counterexamples below are fixed in v0.1.0 and c
 | B5.1 | Listed `--scope` values are reusable verbatim | `hosted_pack.rs`: `hosted_pack_aliases_exact_scope_and_skill_host_rejection` | Fixed |
 | B6.1–B6.6 | Passthrough args reject flag injection and control chars; source matching stays in bounds; `vercel_name` is idempotent | `prop.rs`: `prop_flag_injection_and_source_matching_invariants`, `prop_vercel_name_safe_bounded_and_idempotent` | Fixed |
 | B7.1–B7.2 | Plugin IDs reject `.`/`..` with complete positive coverage; `codex_plugin` uses real TOML parsing and ignores `.cursor-plugin` | `prop.rs`: `prop_dispatch_scalar_and_claude_valid_id_reject_flags_and_traversal`, `prop_codex_plugin_toml_and_corresponds` | Fixed |
-| A25–A29 | Claude plugin parsing, drift comparison, and config-scope isolation | `prop.rs`: `prop_claude_plugin_and_drift_invariants`; `plugins_markets.rs`, `agent_claude.rs` | Fixed |
+| A25–A29 | Claude plugin parsing and official `~/.claude` scope isolation | `prop.rs`: `prop_claude_plugin_parser_profile_matching_and_drift_invariants`; `plugins_markets.rs`, `agent_claude.rs` | Fixed |
 | B8.1–B8.4 | npm `@scope/` skips dotfiles and regular files; pnpm scoped YAML; `brew.env` key trimming and `safe_key` | `prop.rs`: `prop_native_app_specs_settings_scoped_dotfiles_and_brew_env`; `native_app/tests.rs` | Fixed |
 | A6–A11 | Built-in agent catalog rejects traversal and collisions; `resolve` and project boundaries | `prop.rs`: `prop_builtin_agent_catalog_rejects_traversal_and_collisions`; `mise_node.rs` | Fixed |
 | B9.1–B9.3 | Wrapping progresses without losing bytes or exceeding width; pack column alignment does not repeat root dirs | `prop.rs` + `presentation.rs`: `prop_presentation_wrapping_*`, `prop_aligned_members_*` | Fixed |
-| B11.1–B11.3 | Help defaults to English with full Simplified Chinese localization, aligns by display width, and matches top-level shortcuts/aliases | `unit/help.rs`: `every_command_including_builtin_help_is_localized_in_chinese_and_defaults_to_english`, `root_index_aligns_entries_by_display_width_and_respects_color_flag`; `unit/i18n.rs` | Fixed |
+| B11.1–B11.3 | Help defaults to English with full Simplified Chinese per-subcommand localization, flat seven-domain alignment, and zero unused locale keys | `unit/help.rs`: `every_command_including_builtin_help_is_localized_in_chinese_and_defaults_to_english`, `root_index_is_flat_seven_domains_aligned_by_display_width`; `unit/i18n.rs` | Fixed |
 | B12.1 | `path_chain` rejects `..` traversing past missing intermediate directories and symlinks | `prop.rs`: `prop_dispatch_path_chain_blocks_traversal_past_missing_ancestors_and_symlinks` | Fixed |
 | A30–A33 | Picker fuzzy filtering preserves marked items; `fuzzy_score` keeps prefix hits ⊆ fuzzy hits | `unit/picker.rs`: `prop_picker_filter_preserves_marked_indices_across_key_sequences`; `unit/util.rs` | Fixed |
 | A26 | Claude global `pin` enforces a clean `chezmoi diff` gate and hints `re-add` only when still managed and newly drifted | `mise_node.rs`: `a26_claude_global_pin_enforces_clean_chezmoi_diff_and_scoped_readd_hint` | Fixed |
@@ -57,5 +57,6 @@ All historical defects and audit counterexamples below are fixed in v0.1.0 and c
 | CE-C1–CE-C4 | Reject global `mise` config symlinked to system file; never reroute `--manager`; block all TOML 1.0 hooks; missing `enabledPlugins` treated as disabled | `mise_node.rs`: `ce_c1_*`, `ce_c3_*`; `native_apps.rs`: `ce_c2_*`; `plugins_markets.rs`: `ce_c4_*` | Fixed |
 | CE-D1–CE-D6 | `skill::destination == vercel_name`; default `~/.claude` marketplace isolation; `XDG_STATE_HOME` lock path; stale colliding lockfiles do not leak | `prop.rs` + `cap_skills.rs` + `hosted_pack.rs` + `plugins_markets.rs` | Fixed |
 | CE-E1 | Brew audits `HOMEBREW_XDG_CONFIG_HOME` redirects and strips inherited `HOMEBREW_PREFIX` from child processes without leaking env noise | `native_apps.rs`: `ce_e1_brew_env_xdg_redirect_*`, `ce_e1_homebrew_deliver_strips_inherited_prefix_*` | Fixed |
-| CE-F1–CE-F6 | `fit("\t中文", 3)` never panics; `tldr` and non-TTY outputs pass through `output::sanitize`; `SIGINT` waits for readback; canonical `shims` path blocked | `unit/presentation.rs`, `unit/operation.rs`, `cli.rs`, `dispatch/tests.rs` | Fixed |
-| UI-1–UI-3 | Main menu loop (Esc back, `q` quit); bracketed `[--preview]`; top-level `mo skill`/`pack`/`plugin`/`market` consistent with `tldr` | `cli.rs`: `top_level_shortcuts_route_identically_to_nested_aliases`, `help_version_and_tldr_*` | Fixed |
+| CE-F1–CE-F6 | `fit("\t中文", 3)` never panics; CLI error and non-TTY outputs pass through `output::sanitize`; `SIGINT` waits for readback; canonical `shims` path blocked | `unit/presentation.rs`, `unit/operation.rs`, `cli.rs`, `dispatch/tests.rs` | Fixed |
+| UI-1–UI-3 | Main menu loop (Esc back, `q` quit); bracketed `[--preview]`; flat seven-domain CLI with short aliases and retired legacy commands failing with exit 2 | `cli.rs`: `short_aliases_and_clean_subcommands_work_offline`, `retired_and_invalid_commands_exit_before_touching_native_tools` | Fixed |
+| HC-1 | `mo skill doctor --fix` queries `chezmoi managed --include=symlinks,files`, preserves managed symlinks, and fails closed on `chezmoi` query errors | `cap_skills.rs`: `doctor_skips_chezmoi_managed_symlinks_and_fails_closed_on_chezmoi_error` | Fixed |

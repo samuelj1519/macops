@@ -12,7 +12,7 @@
 - 只读查询直接读原生元数据文件，必要时才调用原生 CLI；不套 `sandbox-exec`，不做程序或目录哈希，生产代码不留 `MO_*` 测试钩子。写前只拒绝键不再唯一、路径越界和目标类型改变。解析用 `serde`、`serde_json`、`toml`，终端界面用 `crossterm`、`unicode-width`、`unicode-segmentation`，不用 `ratatui`。
 - CLI 不含 `recommend`，推荐由 [mo 专用 Skill](skills/mo/SKILL.md) 承担。宿主技能调用配置只读展示路径，编辑走 `mo config edit` 和单文件 `apply`。
 - 界面文案全部通过 `crates/app/src/i18n.rs` 与 `crates/app/locales/{en,zh-CN}.toml` 管理，默认英文（`en`），支持 `--lang` > `MO_LANG` > `~/.config/macops/config.toml`（仅存 UI 语言偏好，只读运行绝不自动创建；可用 `mo lang <en|zh>` 持久化）切换中文；生产 Rust 源码不得残留硬编码中文文案。文档保持英文主版与 `docs/zh-CN/`、`README.zh-CN.md` 同步镜像。
-- 遵守[防膨胀预算](docs/zh-CN/development/native-first-rebuild-plan.md#防膨胀预算)：生产代码 ≤ 10,500 行，单文件目标 ≤ 600 行；TLA+ 模型冻结，缺陷和红线由属性测试与契约测试保护。
+- 遵守[防膨胀预算](docs/zh-CN/development/native-first-rebuild-plan.md#防膨胀预算)：生产代码 ≤ 13,000 行（含运行时双语 i18n 与 7 领域模块），单文件 ≤ 600 行（由 `tools/check_health.py` 自动守护）；TLA+ 模型冻结，缺陷和红线由属性测试与契约测试保护。
 - 会扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode，以及终端工具 dsh、Kimi、MiMo。官方 Claude Code（`~/.claude`）不扫描 `.agents`。不要让 Claude 入口去扫该目录。mo 仅管理官方 `~/.claude`，不维护多自定义 Claude profile，不维护 Cursor 桌面，也不读取 `~/.cursor`。
 - 本轮处理本机和显式来源。原生查询的访问范围、技能动作的粒度和模型入口按目标版本核对。远程来源搜索留待后续。
 

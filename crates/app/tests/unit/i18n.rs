@@ -160,3 +160,77 @@ fn production_sources_contain_no_hardcoded_cjk_literals() {
         offenders.join("\n")
     );
 }
+
+#[test]
+fn every_locale_key_is_referenced_in_production_source_or_cli_tree() {
+    use crate::cli::Cli;
+    use clap::CommandFactory as _;
+
+    fn collect_cli(
+        cmd: &clap::Command,
+        parents: &[String],
+        root: bool,
+        out: &mut BTreeSet<String>,
+    ) {
+        let mut path = parents.to_vec();
+        if root {
+            out.insert("cli.cmd.mo".into());
+        } else {
+            path.push(cmd.get_name().to_owned());
+            out.insert(format!("cli.cmd.{}", path.join(".")));
+        }
+        for arg in cmd.get_arguments() {
+            out.insert(format!("cli.arg.{}", arg.get_id().as_str()));
+            if let Some(vns) = arg.get_value_names() {
+                for vn in vns {
+                    out.insert(format!("cli.val.{vn}"));
+                }
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            collect_cli(sub, &path, false, out);
+        }
+    }
+
+    let (en_raw, _) = i18n::raw_catalogs();
+    let en = i18n::parse_catalog(en_raw);
+    let mut cli_keys = BTreeSet::new();
+    collect_cli(&Cli::command(), &[], true, &mut cli_keys);
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![src_root];
+    let mut all_src = String::new();
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            all_src.push_str(&fs::read_to_string(&p).unwrap());
+            all_src.push('\n');
+        }
+    }
+
+    let mut unused = Vec::new();
+    for key in en.keys() {
+        if key.starts_with("clap.") || cli_keys.contains(key) {
+            continue;
+        }
+        let quoted = format!("\"{key}\"");
+        if !all_src.contains(&quoted) {
+            unused.push(key.clone());
+        }
+    }
+    assert!(
+        unused.is_empty(),
+        "unused locale keys in en.toml (remove from both en.toml and zh-CN.toml): {unused:#?}"
+    );
+}

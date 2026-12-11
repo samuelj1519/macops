@@ -8,7 +8,15 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::{fs, process::ExitCode};
 
-fn scan_dangling(ctx: Ctx<'_>) -> Res<Vec<(PathBuf, PathBuf, PathBuf, bool)>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Managed {
+    Local,
+    Chezmoi,
+    Unverified,
+}
+type Entry = (PathBuf, PathBuf, PathBuf, Managed);
+
+fn scan_dangling(ctx: Ctx<'_>) -> Res<(Vec<Entry>, Option<String>)> {
     let home = dispatch::home()?;
     let mut roots = vec![
         (home.path.clone(), home.path.join(".claude/skills")),
@@ -20,12 +28,12 @@ fn scan_dangling(ctx: Ctx<'_>) -> Res<Vec<(PathBuf, PathBuf, PathBuf, bool)>> {
         roots.push((wt.root.path.clone(), wt.root.path.join(".claude/skills")));
         roots.push((wt.root.path.clone(), wt.root.path.join(".agents/skills")));
     }
-    let managed: BTreeSet<PathBuf> = chezmoi::scope_members()
-        .ok()
-        .and_then(|[fs_res, _]| fs_res.ok())
-        .into_iter()
-        .flatten()
-        .collect();
+    let (managed, cz_err): (Option<BTreeSet<PathBuf>>, Option<String>) =
+        match chezmoi::managed_symlinks() {
+            Ok(Some(ps)) => (Some(ps.into_iter().collect()), None),
+            Ok(None) => (Some(BTreeSet::new()), None),
+            Err(e) => (None, Some(e)),
+        };
     let mut found = Vec::new();
     for (anchor, dir) in roots {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -35,18 +43,22 @@ fn scan_dangling(ctx: Ctx<'_>) -> Res<Vec<(PathBuf, PathBuf, PathBuf, bool)>> {
             let p = entry.path();
             if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) && p.metadata().is_err() {
                 let target = p.read_link().unwrap_or_default();
-                let is_mgd = managed.contains(&p);
-                found.push((anchor.clone(), p, target, is_mgd));
+                let state = match &managed {
+                    None => Managed::Unverified,
+                    Some(set) if set.contains(&chezmoi::lexical(&p)) => Managed::Chezmoi,
+                    Some(_) => Managed::Local,
+                };
+                found.push((anchor.clone(), p, target, state));
             }
         }
     }
     found.sort_by(|a, b| a.1.cmp(&b.1));
-    Ok(found)
+    Ok((found, cz_err))
 }
 pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
-    let items = scan_dangling(ctx)?;
+    let (items, cz_err) = scan_dangling(ctx)?;
     if fix {
-        return Ok(run_fix(&items, preview));
+        return Ok(run_fix(&items, cz_err.as_deref(), preview));
     }
     Ok((|| {
         let hdr = [
@@ -57,27 +69,29 @@ pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
         let cells: Vec<_> = items
             .iter()
             .map(|(_, p, t, m)| {
-                vec![
-                    disp(p),
-                    disp(t),
-                    i18n::t(if *m {
-                        "cap_skills.doctor.managed_yes"
-                    } else {
-                        "cap_skills.doctor.managed_no"
-                    })
-                    .into(),
-                ]
+                let lbl = match m {
+                    Managed::Chezmoi => "cap_skills.doctor.managed_yes",
+                    Managed::Local => "cap_skills.doctor.managed_no",
+                    Managed::Unverified => "cap_skills.doctor.managed_unverified",
+                };
+                vec![disp(p), disp(t), i18n::t(lbl).into()]
             })
             .collect();
         if cli::output_format().emit(&hdr, &cells)? {
             return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(err) = &cz_err {
+            operation::warning(&i18n::tf(
+                "cap_skills.doctor.err_chezmoi_unverified",
+                &[("err", err)],
+            ))?;
         }
         if items.is_empty() {
             dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
             return Ok(ExitCode::SUCCESS);
         }
         for (_, p, t, m) in &items {
-            let key = if *m {
+            let key = if *m == Managed::Chezmoi {
                 "cap_skills.doctor.line_managed"
             } else {
                 "cap_skills.doctor.line"
@@ -88,14 +102,21 @@ pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
         Ok(ExitCode::SUCCESS)
     })())
 }
-fn run_fix(items: &[(PathBuf, PathBuf, PathBuf, bool)], preview: bool) -> Io {
+fn run_fix(items: &[Entry], cz_err: Option<&str>, preview: bool) -> Io {
     if items.is_empty() {
         dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Some(err) = cz_err {
+        operation::error(&i18n::tf(
+            "cap_skills.doctor.err_chezmoi_unverified",
+            &[("err", err)],
+        ))?;
+        return Ok(ExitCode::FAILURE);
+    }
     let mut removable = Vec::new();
     for (anchor, p, t, m) in items {
-        if *m {
+        if *m == Managed::Chezmoi {
             operation::warning(&i18n::tf(
                 "cap_skills.doctor.skip_managed",
                 &[("path", &disp(p))],

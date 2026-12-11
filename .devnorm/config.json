@@ -1,0 +1,69 @@
+{
+  "commitCmd": ["cargo", "fmt", "--all", "--check"],
+  "fixCmd": ["cargo", "fmt", "--all"],
+  "quickCmd": [
+    "cargo",
+    "clippy",
+    "--workspace",
+    "--all-targets",
+    "--all-features",
+    "--locked",
+    "--offline",
+    "--",
+    "-D",
+    "warnings"
+  ],
+  "fullCmd": ["just", "ci"],
+  "healthCmds": [
+    {
+      "name": "architecture-boundaries-and-budget",
+      "cmd": ["python3", "-B", "tools/check_health.py"]
+    },
+    {
+      "name": "public-source-hygiene",
+      "cmd": ["python3", "-B", "tools/check_public_source.py"]
+    },
+    {
+      "name": "docs-and-tooling-tests",
+      "cmd": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tools/tests",
+        "-p",
+        "test_*.py"
+      ]
+    },
+    {
+      "name": "rust-clippy-strict",
+      "cmd": [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--locked",
+        "--offline",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    },
+    {
+      "name": "rust-test-suite",
+      "cmd": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--locked",
+        "--offline",
+        "--quiet"
+      ]
+    }
+  ]
+}

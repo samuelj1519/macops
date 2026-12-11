@@ -318,15 +318,25 @@ pub(crate) fn user_home() -> Res<PathBuf> {
     ok_or(p.is_absolute(), t("chezmoi.err.home_not_abs"))?;
     Ok(lexical(&p))
 }
-pub(crate) fn scope_members() -> Res<[Res<Vec<PathBuf>>; 2]> {
-    let s = Session::open()?;
-    let keep = |ps: Vec<PathBuf>| {
-        ps.into_iter()
-            .map(|p| lexical(&p))
-            .filter(|p| p != &s.1 && p.starts_with(&s.1))
-            .collect()
-    };
-    Ok(["files", "dirs"].map(|inc| managed_paths(&s.1, inc, None).map(keep)))
+pub(crate) fn managed_symlinks() -> Result<Option<Vec<PathBuf>>, String> {
+    if crate::dispatch::executable("chezmoi", &[]).is_err() {
+        return Ok(None);
+    }
+    let s = Session::open().map_err(|e| error_reason(&e))?;
+    let root = util::canon_or(s.1.clone());
+    let mut out = Vec::new();
+    for inc in ["symlinks", "files"] {
+        for raw in managed_paths(&s.1, inc, None).map_err(|e| error_reason(&e))? {
+            let p = lexical(&raw);
+            if p != s.1 && p.starts_with(&s.1) {
+                if let Ok(rel) = p.strip_prefix(&s.1) {
+                    out.push(root.join(rel));
+                }
+                out.push(p);
+            }
+        }
+    }
+    Ok(Some(out))
 }
 pub(crate) fn path_ok(p: &Path) -> bool {
     p.to_str().is_some_and(|n| !n.contains(['\r', '\n']))

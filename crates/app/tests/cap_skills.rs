@@ -1669,3 +1669,84 @@ fn regressions_issues_3_4_5_6a_doctor_native_errors_silent_empty_agy_mode() -> i
     );
     Ok(())
 }
+
+#[test]
+fn doctor_skips_chezmoi_managed_symlinks_and_fails_closed_on_chezmoi_error() -> io::Result<()> {
+    // Regression for DevNorm health blocker hf-df1e924b-8b5:
+    // 1. `mo skill doctor` must query `chezmoi managed --include=symlinks` and preserve managed symlinks.
+    // 2. When `chezmoi` is installed and fails, `mo skill doctor --fix` must fail closed without deleting anything.
+    let fixture = Fixture::new()?;
+    let cz_src = fixture.0.join("chezmoi-source");
+    fs::create_dir_all(&cz_src)?;
+    let claude_skills = fixture.home().join(".claude/skills");
+    fs::create_dir_all(&claude_skills)?;
+    let managed = claude_skills.join("managed-link");
+    let unmanaged = claude_skills.join("local-stale");
+    symlink(fixture.home().join(".agents/skills/missing-a"), &managed)?;
+    symlink(fixture.home().join(".agents/skills/missing-b"), &unmanaged)?;
+
+    fixture.script(
+        "chezmoi",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  case "$a" in
+    source-path) printf '%s\n' "{src}"; exit 0 ;;
+    target-path) printf '%s\n' "$HOME"; exit 0 ;;
+    --include=symlinks) printf '%s\0' "{mgd}"; exit 0 ;;
+    --include=files) exit 0 ;;
+  esac
+done
+exit 0
+"#,
+            src = cz_src.display(),
+            mgd = managed.display(),
+        ),
+    )?;
+
+    let json_out = fixture.mo(&["skill", "doctor", "--json"])?;
+    assert!(json_out.status.success(), "{}", text(&json_out));
+    let body = String::from_utf8_lossy(&json_out.stdout);
+    assert!(
+        body.contains("\"Managed\":\"chezmoi\"") && body.contains("\"Managed\":\"local\""),
+        "doctor --json must distinguish chezmoi-managed vs local symlinks:\n{body}"
+    );
+
+    let fix_out = fixture.mo(&["skill", "doctor", "--fix"])?;
+    assert!(fix_out.status.success(), "{}", text(&fix_out));
+    assert!(
+        managed.symlink_metadata().is_ok(),
+        "chezmoi-managed symlink must be preserved:\n{}",
+        text(&fix_out)
+    );
+    assert!(
+        unmanaged.symlink_metadata().is_err(),
+        "unmanaged dangling symlink must be removed:\n{}",
+        text(&fix_out)
+    );
+
+    // Now break chezmoi (e.g. template/lock error) and seed another dangling symlink -> fail closed!
+    let unverified = claude_skills.join("unverified-stale");
+    symlink(fixture.home().join(".agents/skills/missing-c"), &unverified)?;
+    fixture.script("chezmoi", "#!/bin/sh\necho 'boom' >&2\nexit 1\n")?;
+
+    let unv_json = fixture.mo(&["skill", "doctor", "--json"])?;
+    assert!(unv_json.status.success(), "{}", text(&unv_json));
+    assert!(
+        String::from_utf8_lossy(&unv_json.stdout).contains("\"Managed\":\"unverified\""),
+        "{}",
+        text(&unv_json)
+    );
+    let fail_closed = fixture.mo(&["skill", "doctor", "--fix"])?;
+    assert!(
+        !fail_closed.status.success(),
+        "doctor --fix must fail closed when chezmoi fails:\n{}",
+        text(&fail_closed)
+    );
+    assert!(
+        unverified.symlink_metadata().is_ok() && managed.symlink_metadata().is_ok(),
+        "fail-closed doctor --fix must not delete any symlink"
+    );
+    Ok(())
+}

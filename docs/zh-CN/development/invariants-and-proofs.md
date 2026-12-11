@@ -6,7 +6,7 @@
 
 - 属性测试：[prop.rs](../../../crates/app/tests/unit/prop.rs)、[picker.rs](../../../crates/app/tests/unit/picker.rs)、[presentation.rs](../../../crates/app/tests/unit/presentation.rs)。使用 SplitMix64 `Rng` 与通用 `ddmin` 最小反例收缩器，支持十进制与 `0x` 十六进制 `MO_PROP_SEED` 回放，失败时打印种子与收缩结果。
 - 穷举状态检验：[invariants.rs](../../../crates/app/tests/unit/invariants.rs)。每次 `cargo test` 遍历有限状态空间，检验安全性质、无死锁与终止性，3 个模型共验证 13 项负对照。
-- 国际化守卫：[i18n.rs](../../../crates/app/tests/unit/i18n.rs)。校验 `crates/app/locales/{en,zh-CN}.toml` 键集合与占位符严格一致、语言优先级解析无误且源码静态键无缺失。
+- 国际化守卫：[i18n.rs](../../../crates/app/tests/unit/i18n.rs)。校验 `crates/app/locales/{en,zh-CN}.toml` 键集合与占位符严格一致、语言优先级解析无误、源码静态键无缺失且反向无死词条。
 - TLA+ 规范：[模型验证记录](../../development/models/README.md)，已冻结，仅供复核参考。
 
 ## 模型冻结与漂移教训
@@ -25,7 +25,7 @@ TLA+ 模型已冻结：不新增模型，不扩充现有模型和配置。行为
 仍然成立且持续受属性测试保护的纯逻辑证明：
 
 - `presentation::wrapped_len`：对非空文本和 `cols >= 1`，每步至少推进一个合法 UTF-8 字符边界，因此必然终止、不丢字节且不越宽。
-- `output::sanitize`、`chezmoi::lexical`、`cap::vercel_name`：输出落在不再被改写的字符集或规范形式内，因此幂等。
+- `output::sanitize`、`chezmoi::lexical`、`skill::vercel::vercel_name`：输出落在不再被改写的字符集或规范形式内，因此幂等。
 - `dispatch::path_chain`：先校验后缀全部组件为 `Component::Normal`，再逐级核对已存在前缀与叶节点 `nlink == 1`，因此 `..` 无法越过不存在的中间目录。
 
 ## 缺陷与属性测试映射
@@ -43,11 +43,11 @@ TLA+ 模型已冻结：不新增模型，不扩充现有模型和配置。行为
 | B5.1 | 列表显示的 `--scope` 可原样复用 | `hosted_pack.rs`：`hosted_pack_aliases_exact_scope_and_skill_host_rejection` | 已修 |
 | B6.1–B6.6 | 透传参数拒绝选项注入与控制字符；来源匹配不越界；`vercel_name` 幂等 | `prop.rs`：`prop_flag_injection_and_source_matching_invariants`、`prop_vercel_name_safe_bounded_and_idempotent` | 已修 |
 | B7.1–B7.2 | 插件 ID 拒绝 `.`/`..` 且正例完备；`codex_plugin` 真实 TOML 解析且不含 `.cursor-plugin` | `prop.rs`：`prop_dispatch_scalar_and_claude_valid_id_reject_flags_and_traversal`、`prop_codex_plugin_toml_and_corresponds` | 已修 |
-| A25–A29 | Claude 插件解析、漂移对比与配置范围隔离 | `prop.rs`：`prop_claude_plugin_and_drift_invariants`；`plugins_markets.rs`、`agent_claude.rs` | 已修 |
+| A25–A29 | Claude 插件解析与官方 `~/.claude` 范围隔离 | `prop.rs`：`prop_claude_plugin_parser_profile_matching_and_drift_invariants`；`plugins_markets.rs`、`agent_claude.rs` | 已修 |
 | B8.1–B8.4 | npm `@scope/` 跳过点文件与普通文件、pnpm scoped YAML、`brew.env` 键裁剪与 `safe_key` | `prop.rs`：`prop_native_app_specs_settings_scoped_dotfiles_and_brew_env`；`native_app/tests.rs` | 已修 |
 | A6–A11 | 内置 Agent 目录拒绝越界与碰撞；`resolve` 与项目边界 | `prop.rs`：`prop_builtin_agent_catalog_rejects_traversal_and_collisions`；`mise_node.rs` | 已修 |
 | B9.1–B9.3 | 折行推进、无字节丢失、列宽不越界、能力包列对齐不重复根目录 | `prop.rs` + `presentation.rs`：`prop_presentation_wrapping_*`、`prop_aligned_members_*` | 已修 |
-| B11.1–B11.3 | 帮助默认英文且完整支持简体中文、按显示宽度对齐、顶层快捷入口与别名一致 | `unit/help.rs`：`every_command_including_builtin_help_is_localized_in_chinese_and_defaults_to_english`、`root_index_aligns_entries_by_display_width_and_respects_color_flag`；`unit/i18n.rs` | 已修 |
+| B11.1–B11.3 | 帮助默认英文且子命令完整本地化为简体中文、七领域扁平对齐、零未使用死词条 | `unit/help.rs`：`every_command_including_builtin_help_is_localized_in_chinese_and_defaults_to_english`、`root_index_is_flat_seven_domains_aligned_by_display_width`；`unit/i18n.rs` | 已修 |
 | B12.1 | `path_chain` 拒绝越过缺失中间目录的 `..` 与符号链接 | `prop.rs`：`prop_dispatch_path_chain_blocks_traversal_past_missing_ancestors_and_symlinks` | 已修 |
 | A30–A33 | 选择器模糊筛选保留已标记项；`fuzzy_score` 保持前缀命中 ⊆ 模糊命中 | `unit/picker.rs`：`prop_picker_filter_preserves_marked_indices_across_key_sequences`；`unit/util.rs` | 已修 |
 | A26 | Claude 全局 `pin` 须通过干净 `chezmoi diff` 门禁，并仅在仍受管且新漂移时提示 `re-add` | `mise_node.rs`：`a26_claude_global_pin_enforces_clean_chezmoi_diff_and_scoped_readd_hint` | 已修 |
@@ -57,5 +57,6 @@ TLA+ 模型已冻结：不新增模型，不扩充现有模型和配置。行为
 | CE-C1–CE-C4 | 拒绝链接至系统文件的全局 `mise` 配置；`--manager` 不被改投；TOML 1.0 全钩子拦截；缺失 `enabledPlugins` 判为未启用 | `mise_node.rs`：`ce_c1_*`、`ce_c3_*`；`native_apps.rs`：`ce_c2_*`；`plugins_markets.rs`：`ce_c4_*` | 已修 |
 | CE-D1–CE-D6 | `skill::destination == vercel_name`；默认 `~/.claude` 市场跨配置隔离；`XDG_STATE_HOME` 锁路径；过期碰撞锁不泄漏 | `prop.rs` + `cap_skills.rs` + `hosted_pack.rs` + `plugins_markets.rs` | 已修 |
 | CE-E1 | Brew 审计 `HOMEBREW_XDG_CONFIG_HOME` 重定向并从子进程剥离父进程 `HOMEBREW_PREFIX`、不泄漏环境噪声 | `native_apps.rs`：`ce_e1_brew_env_xdg_redirect_*`、`ce_e1_homebrew_deliver_strips_inherited_prefix_*` | 已修 |
-| CE-F1–CE-F6 | `fit("\t中文", 3)` 不 panic；`tldr` 与无终端输出经 `output::sanitize`；`SIGINT` 等待读回；`shims` 规范路径拦截 | `unit/presentation.rs`、`unit/operation.rs`、`cli.rs`、`dispatch/tests.rs` | 已修 |
-| UI-1–UI-3 | 主菜单循环（Esc 返回、`q` 退出）；`[--preview]` 加括号；`mo skill`/`pack`/`plugin`/`market` 顶层入口与 `tldr` 一致 | `cli.rs`：`top_level_shortcuts_route_identically_to_nested_aliases`、`help_version_and_tldr_*` | 已修 |
+| CE-F1–CE-F6 | `fit("\t中文", 3)` 不 panic；CLI 错误与无终端输出经 `output::sanitize`；`SIGINT` 等待读回；`shims` 规范路径拦截 | `unit/presentation.rs`、`unit/operation.rs`、`cli.rs`、`dispatch/tests.rs` | 已修 |
+| UI-1–UI-3 | 主菜单循环（Esc 返回、`q` 退出）；`[--preview]` 加括号；七领域扁平 CLI、短别名与退役命令以退出码 2 拒绝 | `cli.rs`：`short_aliases_and_clean_subcommands_work_offline`、`retired_and_invalid_commands_exit_before_touching_native_tools` | 已修 |
+| HC-1 | `mo skill doctor --fix` 查询 `chezmoi managed --include=symlinks,files` 保护受管软链，并在 `chezmoi` 查询失败时 fail-closed | `cap_skills.rs`：`doctor_skips_chezmoi_managed_symlinks_and_fails_closed_on_chezmoi_error` | 已修 |
