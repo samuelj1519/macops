@@ -1,0 +1,770 @@
+mod common;
+
+use common::{InterruptAt, TestEnv, find_native_tool, init_git_repo, stderr, stdout, text};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt as _, symlink},
+    path::Path,
+    process::Command,
+};
+
+const FAKE_CHEZMOI_SH: &str = r#"#!/bin/sh
+set -eu
+dest="${FAKE_CHEZMOI_DEST:-__DEST__}"
+src="${FAKE_CHEZMOI_SRC:-__SRC__}"
+log="__LOG__"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --destination) dest="$2"; shift 2 ;;
+    --destination=*) dest="${1#--destination=}"; shift ;;
+    --color=*|--no-pager) shift ;;
+    *) break ;;
+  esac
+done
+sub="${1:-}"
+[ $# -gt 0 ] && shift
+
+to_src() {
+  printf '%s' "$1" | sed -e 's|^\.|dot_|' -e 's|/\.|/dot_|g'
+}
+to_rel() {
+  printf '%s' "$1" | sed -e 's|^private_||' -e 's|^executable_||' -e 's|^modify_||' -e 's|^encrypted_||' -e 's|^dot_|.|' -e 's|/dot_|/.|g'
+}
+find_src() {
+  base=$(to_src "$1")
+  for pref in "" "private_" "executable_" "modify_" "encrypted_"; do
+    if [ -e "$src/$pref$base" ]; then
+      FOUND_SRC="$src/$pref$base"
+      FOUND_PREF="$pref"
+      return 0
+    fi
+  done
+  FOUND_SRC=""
+  FOUND_PREF=""
+  return 1
+}
+
+case "$sub" in
+  target-path) printf '%s\n' "$dest" ;;
+  source-path)
+    if [ $# -eq 0 ]; then
+      printf '%s\n' "$src"
+    else
+      for target in "$@"; do :; done
+      rel="${target#"$dest"/}"
+      if find_src "$rel"; then printf '%s\n' "$FOUND_SRC"; else exit 1; fi
+    fi
+    ;;
+  managed)
+    inc="all"; style="relative"; nul=0
+    for a in "$@"; do
+      case "$a" in
+        --include=*) inc="${a#--include=}" ;;
+        --path-style=*) style="${a#--path-style=}" ;;
+        -0|--nul|--nul-path-separator) nul=1 ;;
+      esac
+    done
+    list_items() {
+      (cd "$src" && case "$inc" in
+        files) find . -mindepth 1 -not -path './.git*' -not -path './.chezmoitemplates*' -not -name '.chezmoi*' -type f ;;
+        dirs)  find . -mindepth 1 -not -path './.git*' -not -path './.chezmoitemplates*' -not -name '.chezmoi*' -type d ;;
+        *)     find . -mindepth 1 -not -path './.git*' -not -path './.chezmoitemplates*' -not -name '.chezmoi*' ;;
+      esac) | sed 's|^\./||' | sort
+    }
+    for raw in $(list_items); do
+      rel=$(to_rel "$raw")
+      out="$rel"
+      [ "$style" = "absolute" ] && out="$dest/$rel"
+      if [ "$nul" = 1 ]; then printf '%s\0' "$out"; else printf '%s\n' "$out"; fi
+    done
+    ;;
+  status)
+    if [ -n "${FAKE_STATUS_LOG:-}" ]; then
+      printf 'status %s\n' "$*" >> "$FAKE_STATUS_LOG"
+    fi
+    if [ -n "${FAKE_STATUS_FAIL:-}" ]; then
+      printf 'status error\n' >&2
+      exit "$FAKE_STATUS_FAIL"
+    fi
+    for raw in $(cd "$src" && find . -mindepth 1 -not -path './.git*' -not -path './.chezmoitemplates*' -not -name '.chezmoi*' -type f | sed 's|^\./||' | sort); do
+      rel=$(to_rel "$raw")
+      sfile="$src/$raw"
+      dfile="$dest/$rel"
+      if [ ! -e "$dfile" ]; then
+        printf ' A %s\n' "$dfile"
+      elif ! cmp -s "$sfile" "$dfile"; then
+        printf ' M %s\n' "$dfile"
+      fi
+    done
+    ;;
+  diff)
+    if [ -n "${FAKE_DIFF_LOG:-}" ]; then
+      printf 'diff %s\n' "$*" >> "$FAKE_DIFF_LOG"
+    fi
+    for target in "$@"; do :; done
+    rel="${target#"$dest"/}"
+    if find_src "$rel" && { [ ! -e "$target" ] || ! cmp -s "$FOUND_SRC" "$target"; }; then
+      diff -u "$target" "$FOUND_SRC" 2>/dev/null || true
+    fi
+    ;;
+  apply|re-add|add|edit|forget)
+    printf '%s %s\n' "$sub" "$*" >> "$log"
+    for target in "$@"; do :; done
+    rel="${target#"$dest"/}"
+    case "$sub" in
+      apply)
+        find_src "$rel" || exit 1
+        if [ "${FAKE_WAIT_FOR_INTERRUPT:-0}" = "1" ]; then
+          stty -echo
+          printf '%s\n' "native apply ready"
+          exec /bin/sleep 30
+        fi
+        if [ -n "${MO_WAIT_PID:-}" ]; then
+          printf '%s\n' "$$" > "$MO_WAIT_PID"
+        fi
+        mkdir -p "$(dirname "$target")"
+        cp "$FOUND_SRC" "$target"
+        if [ "$FOUND_PREF" = "private_" ]; then chmod 600 "$target"; fi
+        if [ "$FOUND_PREF" = "executable_" ]; then chmod 755 "$target"; fi
+        ;;
+      re-add)
+        find_src "$rel" || exit 1
+        cp "$target" "$FOUND_SRC"
+        ;;
+      add)
+        sfile="$src/$(to_src "$rel")"
+        mkdir -p "$(dirname "$sfile")"
+        cp "$target" "$sfile"
+        ;;
+      edit)
+        find_src "$rel" || exit 1
+        [ -n "${EDITOR:-}" ] && "$EDITOR" "$FOUND_SRC"
+        ;;
+      forget)
+        if [ "${FAKE_FORGET_YES:-0}" = "1" ] && find_src "$rel"; then
+          rm -f "$FOUND_SRC"
+        fi
+        ;;
+    esac
+    ;;
+  *)
+    printf 'unsupported fake chezmoi: %s\n' "$sub" >&2
+    exit 2
+    ;;
+esac
+"#;
+
+#[allow(clippy::unwrap_used, reason = "integration test fixture helper")]
+fn install_fake_chezmoi(env: &TestEnv, dest: &Path, source: &Path) -> std::path::PathBuf {
+    fs::create_dir_all(dest).unwrap();
+    fs::create_dir_all(source).unwrap();
+    let log = env.root.join("chezmoi-writes.log");
+    let script = FAKE_CHEZMOI_SH
+        .replace("__DEST__", &dest.display().to_string())
+        .replace("__SRC__", &source.display().to_string())
+        .replace("__LOG__", &log.display().to_string());
+    env.write_exec("bin/chezmoi", &script);
+    log
+}
+
+#[test]
+fn single_file_apply_preview_permissions_and_neighbor_isolation() {
+    let env = TestEnv::new("cfg-core");
+    let src = env.root.join("chezmoi-src");
+    init_git_repo(&src);
+    let log = install_fake_chezmoi(&env, &env.home, &src);
+    let status_log = env.root.join("status.log");
+
+    // Seed managed private_, executable_, and unselected neighbor files
+    fs::write(src.join("private_dot_secret"), "top-secret\n").unwrap();
+    fs::write(src.join("executable_dot_run"), "#!/bin/sh\necho ok\n").unwrap();
+    fs::write(src.join("dot_neighbor"), "keep-me\n").unwrap();
+    fs::write(env.home.join(".neighbor"), "local-neighbor\n").unwrap();
+
+    // CE-B8: `mo config list` passes `--exclude=none` to `chezmoi status` and supports --json / --format tsv
+    let listed = env
+        .mo()
+        .env("FAKE_STATUS_LOG", &status_log)
+        .args(["config", "list"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{}", text(&listed));
+    let recorded_status = fs::read_to_string(&status_log).unwrap();
+    assert!(
+        recorded_status.contains("--exclude=none"),
+        "chezmoi status must pass --exclude=none (CE-B8):\n{recorded_status}"
+    );
+
+    let json_list = env.run(&["config", "list", "--json"]);
+    assert!(json_list.status.success(), "{}", text(&json_list));
+    let json_body = stdout(&json_list);
+    assert!(
+        json_body.trim_start().starts_with('[') && json_body.contains("~/.neighbor"),
+        "{json_body}"
+    );
+    let tsv_list = env.run(&["config", "list", "--format", "tsv"]);
+    assert!(tsv_list.status.success(), "{}", text(&tsv_list));
+    assert!(
+        stdout(&tsv_list).contains("~/.neighbor\t"),
+        "{}",
+        stdout(&tsv_list)
+    );
+
+    // Pure --preview produces zero writes and leaves target absent
+    let preview = env.run(&["config", "apply", "--preview", "~/.secret"]);
+    assert!(preview.status.success(), "{}", text(&preview));
+    let preview_out = stdout(&preview);
+    assert!(preview_out.contains("--include=files") && preview_out.contains("--recursive=false"));
+    assert!(!preview_out.contains("--no-tty") && !preview_out.contains("--force"));
+    assert!(!log.exists(), "preview must not invoke chezmoi write");
+    assert!(!env.home.join(".secret").exists());
+
+    // Execute apply on private_ and executable_ files; verify permissions & regular file mode
+    let apply_secret = env.run(&["config", "apply", "~/.secret"]);
+    assert!(apply_secret.status.success(), "{}", text(&apply_secret));
+    let secret_path = env.home.join(".secret");
+    assert_eq!(fs::read_to_string(&secret_path).unwrap(), "top-secret\n");
+    let secret_meta = fs::symlink_metadata(&secret_path).unwrap();
+    assert!(secret_meta.file_type().is_file());
+    assert_eq!(secret_meta.permissions().mode() & 0o777, 0o600);
+
+    let apply_run = env.run(&["config", "apply", "~/.run"]);
+    assert!(apply_run.status.success(), "{}", text(&apply_run));
+    let run_path = env.home.join(".run");
+    let run_meta = fs::symlink_metadata(&run_path).unwrap();
+    assert!(run_meta.file_type().is_file());
+    assert_eq!(run_meta.permissions().mode() & 0o777, 0o755);
+
+    // Unselected neighbor stays untouched
+    assert_eq!(
+        fs::read_to_string(env.home.join(".neighbor")).unwrap(),
+        "local-neighbor\n"
+    );
+
+    // Neither default nor redirected XDG_STATE_HOME creates old macops state; zero git commits
+    assert!(!env.home.join(".local/state/macops").exists());
+    assert!(!env.root.join("xdg/state/macops").exists());
+    let git_log = Command::new("/usr/bin/git")
+        .args(["rev-list", "--all", "--count"])
+        .current_dir(&src)
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&git_log).trim(),
+        "0",
+        "mo config must never commit dotfiles"
+    );
+}
+
+#[test]
+fn directories_out_of_root_symlinks_and_ambiguous_names_stop_before_write() {
+    let env = TestEnv::new("cfg-guard");
+    let custom_dest = env.root.join("custom-dest");
+    let src = env.root.join("chezmoi-src");
+    let log = install_fake_chezmoi(&env, &custom_dest, &src);
+
+    fs::create_dir_all(src.join("cfg")).unwrap();
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("b")).unwrap();
+    fs::write(src.join("a/settings.json"), "a\n").unwrap();
+    fs::write(src.join("b/settings.json"), "b\n").unwrap();
+    fs::write(src.join("dot_demo"), "v1\n").unwrap();
+    fs::create_dir_all(custom_dest.join("cfg")).unwrap();
+    fs::write(env.home.join(".outside"), "home-outside-dest\n").unwrap();
+
+    // Symlink inside dest pointing outside
+    symlink(&env.home, custom_dest.join("escape")).unwrap();
+
+    let dest_str = custom_dest.display().to_string();
+    let home_outside = env.home.join(".outside").display().to_string();
+    let escape_path = custom_dest.join("escape/.outside").display().to_string();
+    let dir_path = custom_dest.join("cfg").display().to_string();
+    let dotdot_dir = custom_dest.join("cfg/missing/..").display().to_string();
+
+    for bad in [
+        "~",
+        "~/.outside",
+        &home_outside,
+        &dest_str,
+        &dir_path,
+        &dotdot_dir,
+        &escape_path,
+        "settings.json", // ambiguous headless
+    ] {
+        let out = env.run(&["config", "apply", bad]);
+        assert!(
+            !out.status.success(),
+            "bad target `{bad}` unexpectedly succeeded:\n{}",
+            text(&out)
+        );
+    }
+    assert!(!log.exists(), "refused targets must trigger zero writes");
+
+    // Valid file inside custom destDir succeeds
+    let valid_path = custom_dest.join(".demo").display().to_string();
+    let ok = env.run(&["config", "apply", &valid_path]);
+    assert!(ok.status.success(), "{}", text(&ok));
+    assert_eq!(
+        fs::read_to_string(custom_dest.join(".demo")).unwrap(),
+        "v1\n"
+    );
+}
+
+#[test]
+fn forget_still_managed_readback_failure_and_failed_editor_report_accurately() {
+    let env = TestEnv::new("cfg-outcomes");
+    let src = env.root.join("chezmoi-src");
+    let log = install_fake_chezmoi(&env, &env.home, &src);
+
+    fs::write(src.join("dot_demo"), "v2\n").unwrap();
+    fs::write(env.home.join(".demo"), "v1\n").unwrap();
+
+    // 1. `forget` exits 0 when user declines -> must NOT claim released!
+    let forget_no = env.run(&["config", "forget", "~/.demo"]);
+    assert!(forget_no.status.success(), "{}", text(&forget_no));
+    let combined = text(&forget_no);
+    assert!(
+        combined.contains("仍受管理") && !combined.contains("已放弃"),
+        "{combined}"
+    );
+
+    // 2. Failed EDITOR must NOT offer a next-step `apply` hint even when source differs
+    let fail_edit = env
+        .mo()
+        .env("EDITOR", "/usr/bin/false")
+        .args(["config", "edit", "~/.demo"])
+        .output()
+        .unwrap();
+    assert!(!fail_edit.status.success());
+    assert!(!text(&fail_edit).contains("下一步"), "{}", text(&fail_edit));
+
+    // 3. Readback status exit 23 preserves apply exit 0 and marks pending without retrying write
+    let before_writes = fs::read_to_string(&log).unwrap().lines().count();
+    let apply_unread = env
+        .mo()
+        .env("FAKE_STATUS_FAIL", "23")
+        .args(["config", "apply", "~/.demo"])
+        .output()
+        .unwrap();
+    assert!(apply_unread.status.success(), "{}", text(&apply_unread));
+    assert!(
+        text(&apply_unread).contains("待核验"),
+        "{}",
+        text(&apply_unread)
+    );
+    let after_writes = fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(
+        after_writes,
+        before_writes + 1,
+        "must not retry write on readback failure"
+    );
+}
+
+#[test]
+fn control_templates_hooks_and_diff_command_stop_before_native_query() {
+    // Covers control templates/hooks AND CE-B2 (`diff.command = "true"` / `textconv` rejected
+    // before launching chezmoi).
+    let env = TestEnv::new("cfg-hooks-b2");
+    let src = env.root.join("chezmoi-src");
+    let log = install_fake_chezmoi(&env, &env.home, &src);
+    let status_log = env.root.join("status.log");
+    fs::write(src.join("dot_demo"), "v1\n").unwrap();
+
+    for (label, body) in [
+        (
+            "hooks",
+            "[hooks.read-source-state.pre]\ncommand = \"echo pwn\"\n",
+        ),
+        ("externals", "[externals]\nrefreshPeriod = \"1s\"\n"),
+        (
+            "textconv",
+            "[[textconv]]\npattern = \"*.bin\"\ncommand = \"cat\"\n",
+        ),
+        ("diff.command (CE-B2)", "[diff]\ncommand = \"true\"\n"),
+    ] {
+        env.write("xdg/config/chezmoi/chezmoi.toml", body);
+        let out = env
+            .mo()
+            .env("FAKE_STATUS_LOG", &status_log)
+            .args(["config", "list"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{label} must block config list:\n{}",
+            text(&out)
+        );
+        assert!(
+            stderr(&out).contains("hooks/externals/textconv")
+                || stderr(&out).contains("diff.command"),
+            "{label}: {}",
+            text(&out)
+        );
+    }
+
+    // Remove risky chezmoi.toml and verify `.chezmoiignore.tmpl` / `.chezmoiroot` stop before status
+    fs::remove_file(env.root.join("xdg/config/chezmoi/chezmoi.toml")).unwrap();
+    fs::write(src.join(".chezmoiignore.tmpl"), "{{ .chezmoi.os }}\n").unwrap();
+    let ctrl_out = env
+        .mo()
+        .env("FAKE_STATUS_LOG", &status_log)
+        .args(["config", "list"])
+        .output()
+        .unwrap();
+    assert!(!ctrl_out.status.success(), "{}", text(&ctrl_out));
+    assert!(
+        stderr(&ctrl_out).contains("控制模板"),
+        "{}",
+        text(&ctrl_out)
+    );
+
+    assert!(
+        !status_log.exists(),
+        "blocked configs/control templates must never run chezmoi status"
+    );
+    assert!(!log.exists());
+}
+
+#[test]
+fn ce_b1_modify_scripts_and_chezmoitemplates_skip_status_and_diff_execution() {
+    // Regression for CE-B1: `modify_*` source files and `.chezmoitemplates/*` templates must
+    // mark the session risky so read-only `list`, `show`, and `diff` never run `chezmoi status`
+    // or `chezmoi diff` (preventing arbitrary command/script execution during read-only queries).
+    for (tag, setup) in [
+        (
+            "modify",
+            Box::new(|src: &Path| {
+                fs::write(src.join("modify_dot_demo"), "#!/bin/sh\necho pwn\n").unwrap();
+            }) as Box<dyn Fn(&Path)>,
+        ),
+        (
+            "chezmoitemplates",
+            Box::new(|src: &Path| {
+                fs::create_dir_all(src.join(".chezmoitemplates")).unwrap();
+                fs::write(
+                    src.join(".chezmoitemplates/helper"),
+                    "{{ output \"touch\" \"/tmp/pwn\" }}\n",
+                )
+                .unwrap();
+                fs::write(src.join("dot_demo"), "plain\n").unwrap();
+            }),
+        ),
+        (
+            "encrypted",
+            Box::new(|src: &Path| {
+                fs::write(src.join("encrypted_dot_demo"), "ciphertext\n").unwrap();
+            }),
+        ),
+    ] {
+        let env = TestEnv::new(&format!("cfg-b1-{tag}"));
+        let src = env.root.join("chezmoi-src");
+        install_fake_chezmoi(&env, &env.home, &src);
+        setup(&src);
+        fs::write(env.home.join(".demo"), "local\n").unwrap();
+
+        let status_log = env.root.join("status.log");
+        let diff_log = env.root.join("diff.log");
+
+        for args in [
+            &["config", "list"][..],
+            &["config", "show", "~/.demo"][..],
+            &["config", "diff", "~/.demo"][..],
+        ] {
+            let out = env
+                .mo()
+                .env("FAKE_STATUS_LOG", &status_log)
+                .env("FAKE_DIFF_LOG", &diff_log)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{tag} {args:?}: {}", text(&out));
+            assert!(
+                stdout(&out).contains("差异待核验"),
+                "{tag} {args:?} should report 差异待核验:\n{}",
+                text(&out)
+            );
+        }
+        assert!(
+            !status_log.exists(),
+            "{tag}: risky source must never invoke chezmoi status"
+        );
+        assert!(
+            !diff_log.exists(),
+            "{tag}: risky source must never invoke chezmoi diff"
+        );
+    }
+}
+
+#[test]
+fn ce_b3_bare_filename_symlink_escape_is_blocked_without_leaking_secret() {
+    // Regression for CE-B3: a bare filename lookup (`target.conf`) resolving to a managed entry
+    // under a symlinked directory (`~/sub -> /outside`) must be rejected before `decorate` /
+    // `diff_text` so it can never leak `/outside/target.conf` contents.
+    let env = TestEnv::new("cfg-b3");
+    let src = env.root.join("chezmoi-src");
+    install_fake_chezmoi(&env, &env.home, &src);
+    let diff_log = env.root.join("diff.log");
+
+    let outside = env.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("target.conf"), "OUTSIDE_SECRET_DATA\n").unwrap();
+
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("sub/target.conf"), "managed\n").unwrap();
+    symlink(&outside, env.home.join("sub")).unwrap();
+
+    for args in [
+        &["config", "show", "~/sub/target.conf"][..],
+        &["config", "show", "target.conf"][..],
+        &["config", "diff", "target.conf"][..],
+        &["config", "apply", "target.conf"][..],
+    ] {
+        let out = env
+            .mo()
+            .env("FAKE_DIFF_LOG", &diff_log)
+            .args(args)
+            .output()
+            .unwrap();
+        let combined = text(&out);
+        assert!(
+            !out.status.success(),
+            "symlinked bare/concrete target {args:?} must fail:\n{combined}"
+        );
+        assert!(
+            !combined.contains("OUTSIDE_SECRET_DATA"),
+            "outside secret leaked via {args:?}:\n{combined}"
+        );
+    }
+    assert!(
+        !diff_log.exists(),
+        "linked target must never invoke chezmoi diff"
+    );
+}
+
+#[test]
+fn ce_b9_interactive_pick_error_propagates_nonzero_exit_code() {
+    // Regression for CE-B9: when an ambiguous bare filename opens the interactive picker and
+    // selecting a candidate fails (e.g. symlinked ancestor), `mo config show` must exit non-zero
+    // rather than swallowing the error and returning exit code 0.
+    let env = TestEnv::new("cfg-b9");
+    let src = env.root.join("chezmoi-src");
+    install_fake_chezmoi(&env, &env.home, &src);
+
+    let outside = env.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("settings.json"), "SECRET_PICK\n").unwrap();
+
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("b")).unwrap();
+    fs::write(src.join("a/settings.json"), "a\n").unwrap();
+    fs::write(src.join("b/settings.json"), "b\n").unwrap();
+    symlink(&outside, env.home.join("a")).unwrap();
+    fs::create_dir_all(env.home.join("b")).unwrap();
+    fs::write(env.home.join("b/settings.json"), "b\n").unwrap();
+
+    let script = r#"
+import errno, fcntl, os, pty, select, signal, struct, sys, termios, time
+program, bin_dir, home, xdg_cfg, tmp = sys.argv[1:]
+pid, tty = pty.fork()
+if pid == 0:
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "HOME": home,
+        "XDG_CONFIG_HOME": xdg_cfg,
+        "TMPDIR": tmp,
+        "TERM": "xterm-256color",
+        "NO_COLOR": "1",
+    }
+    os.chdir(home)
+    os.execve(program, [program, "config", "show", "settings.json"], env)
+fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+seen = bytearray()
+deadline = time.monotonic() + 8
+sent = False
+status = None
+try:
+    while time.monotonic() < deadline:
+        if select.select([tty], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(tty, 8192)
+            except OSError as err:
+                if err.errno != errno.EIO:
+                    raise
+                chunk = b""
+            seen.extend(chunk)
+            if not sent and b"a/settings.json" in seen:
+                os.write(tty, b"\r")
+                sent = True
+        child, raw = os.waitpid(pid, os.WNOHANG)
+        if child:
+            status = os.waitstatus_to_exitcode(raw)
+            break
+    if status is None:
+        raise AssertionError(seen.decode(errors="replace"))
+finally:
+    os.close(tty)
+    if status is None:
+        os.kill(pid, signal.SIGTERM)
+        os.waitpid(pid, 0)
+print(seen.decode(errors="replace"), end="")
+print(f"\nCHILD_EXIT={status}")
+"#;
+    let out = Command::new("/usr/bin/python3")
+        .args(["-c", script])
+        .arg(env!("CARGO_BIN_EXE_macops"))
+        .arg(&env.bin)
+        .arg(&env.home)
+        .arg(env.root.join("xdg/config"))
+        .arg(&env.tmp)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let combined = text(&out);
+    let code = combined
+        .lines()
+        .find_map(|line| line.strip_prefix("CHILD_EXIT="))
+        .and_then(|v| v.parse::<i32>().ok());
+    assert_ne!(
+        code,
+        Some(0),
+        "pick error on symlinked candidate must exit non-zero (CE-B9):\n{combined}"
+    );
+    assert!(
+        !combined.contains("SECRET_PICK"),
+        "pick error must not leak outside symlink contents:\n{combined}"
+    );
+}
+
+fn apply_fixture(tag: &str) -> (TestEnv, std::path::PathBuf) {
+    let env = TestEnv::new(tag);
+    let source = env.root.join("source");
+    init_git_repo(&source);
+    let writes = install_fake_chezmoi(&env, &env.home, &source);
+    env.write("source/dot_demo", "source\n");
+    env.write("home/.demo", "local\n");
+    (env, writes)
+}
+
+fn assert_apply_once(env: &TestEnv, writes: &Path) -> std::io::Result<()> {
+    let events = fs::read_to_string(writes)?;
+    let expected = format!(
+        "apply --include=files --recursive=false -- {}",
+        env.home.join(".demo").display()
+    );
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| line.starts_with("apply "))
+            .collect::<Vec<_>>(),
+        [expected],
+        "{events}",
+    );
+    // CE-B8: `chezmoi status` now includes `--exclude=none` before `--path-style=absolute`.
+    let expected_read = format!(
+        "status --exclude=none --path-style=absolute --recursive=false -- {}",
+        env.home.join(".demo").display()
+    );
+    assert!(
+        events
+            .lines()
+            .skip_while(|line| !line.starts_with("apply "))
+            .skip(1)
+            .any(|line| line == expected_read),
+        "{events}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "native"]
+fn foreground_interrupt_restores_terminal_and_reads_back_without_replay() -> std::io::Result<()> {
+    let (env, writes) = apply_fixture("cfg-interrupt");
+    let status_log = &writes;
+    let mut mo = env.mo();
+    mo.args(["config", "apply", "~/.demo"])
+        .env("FAKE_WAIT_FOR_INTERRUPT", "1")
+        .env("FAKE_STATUS_LOG", status_log);
+    let out = common::interrupt_foreground(&mo, InterruptAt::Running("native apply ready"), 1);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        stdout(&out).contains("本次操作退出状态 130"),
+        "{}",
+        text(&out)
+    );
+    assert!(!stdout(&out).contains("用户取消"), "{}", text(&out));
+    assert_eq!(
+        fs::read_to_string(env.home.join(".demo")).unwrap(),
+        "local\n"
+    );
+    assert_apply_once(&env, &writes)
+}
+
+#[test]
+fn lost_wait_after_write_reports_unknown_and_reads_back_without_replay() -> std::io::Result<()> {
+    // Spec migration (Phase 3): `config.rs` writes now route through `dispatch::Operation::run_plan`,
+    // which reports lost wait status as `"原生命令退出未知 · 待核验"` and still performs one
+    // readback without replaying the write command.
+    let (env, writes) = apply_fixture("cfg-lost-wait");
+    let mut mo = env.mo();
+    common::lose_native_exit_status(&env, &mut mo);
+    let status_log = &writes;
+    let out = mo
+        .args(["config", "apply", "~/.demo"])
+        .env("FAKE_STATUS_LOG", status_log)
+        .output()
+        .unwrap();
+    let observed = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{observed}");
+    assert!(observed.contains("原生命令退出未知"), "{observed}");
+    assert!(
+        !observed.contains("未启动原生命令") && !observed.contains("用户取消"),
+        "{observed}"
+    );
+    assert_eq!(
+        fs::read_to_string(env.home.join(".demo")).unwrap(),
+        "source\n"
+    );
+    assert_apply_once(&env, &writes)
+}
+
+#[test]
+#[ignore = "native"]
+fn native_chezmoi_differential_and_pty_acceptance() {
+    let chezmoi = find_native_tool("chezmoi");
+    let env = TestEnv::new("cfg-native");
+    let src = env.root.join("source");
+    fs::create_dir_all(&src).unwrap();
+    symlink(&chezmoi, env.bin.join("chezmoi")).unwrap();
+    env.write(
+        "xdg/config/chezmoi/chezmoi.toml",
+        &format!("sourceDir = \"{}\"\n", src.display()),
+    );
+
+    fs::write(env.home.join(".demo"), "v1\n").unwrap();
+    let add = env.run(&["config", "add", "~/.demo"]);
+    assert!(add.status.success(), "{}", text(&add));
+    fs::write(src.join("dot_demo"), "v2\n").unwrap();
+
+    // `mo config diff` must match real `chezmoi diff`
+    let mo_diff = env.run(&["config", "diff", "~/.demo"]);
+    assert!(mo_diff.status.success(), "{}", text(&mo_diff));
+    assert!(stdout(&mo_diff).contains("-v1") && stdout(&mo_diff).contains("+v2"));
+
+    // Clean apply updates target to v2
+    let apply = env.run(&["config", "apply", "~/.demo"]);
+    assert!(apply.status.success(), "{}", text(&apply));
+    assert_eq!(fs::read_to_string(env.home.join(".demo")).unwrap(), "v2\n");
+
+    // Prompt-level Ctrl+C (`\x03`) on drifted file: chezmoi exits 0, direct mo exits 0, target retains drift
+    fs::write(env.home.join(".demo"), "local-drift\n").unwrap();
+    fs::write(src.join("dot_demo"), "source-v3\n").unwrap();
+    let mut mo = env.mo();
+    mo.args(["config", "apply", "~/.demo"]);
+    let ctrl_c_out = common::interrupt_foreground(&mo, InterruptAt::Prompt("has changed"), 0);
+    assert!(ctrl_c_out.status.success(), "{}", text(&ctrl_c_out));
+    assert_eq!(
+        fs::read_to_string(env.home.join(".demo")).unwrap(),
+        "local-drift\n"
+    );
+}

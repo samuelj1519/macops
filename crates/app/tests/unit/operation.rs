@@ -1,0 +1,64 @@
+#![cfg(test)]
+use super::*;
+
+const HOSTILE: &str = "路径\u{1b}[31m红\u{1b}]0;title\u{7}\u{202e}反转";
+
+// Migrated from `message`/`result`: Wave 3B compacted operation primitives into `msg`/`unknown`/`emit`.
+// Protected behavior: CE-F3 non-interactive sanitization of controls/BiDi, and CE-F6 same-stream
+// delivery for `unknown` heading + body.
+#[test]
+fn plain_messages_and_unknown_results_are_sanitized_and_stay_on_one_stream() -> io::Result<()> {
+    let mut out = Vec::new();
+    msg(&mut out, HOSTILE, Some(Tone::Warning))?;
+    // CE-F6: heading and body of `unknown` share the caller's stream.
+    unknown(&mut out, HOSTILE)?;
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}') && !text.contains('\u{202e}'),
+        "CE-F3 unsanitized output: {text:?}"
+    );
+    assert_eq!(text.matches("路径").count(), 2, "{text}");
+    Ok(())
+}
+
+#[test]
+fn rich_emit_uses_one_rail_and_wraps_without_dropping_text() -> io::Result<()> {
+    let mut out = Vec::new();
+    let value = format!("{HOSTILE} {}", "/very/long/path".repeat(12));
+    emit(&mut out, &value, None, Tone::Muted)?;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.lines().all(|line| line.starts_with("▍ ")), "{text}");
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}') && !text.contains('\u{202e}'),
+        "{text:?}"
+    );
+    let joined: String = text.lines().map(|line| &line["▍ ".len()..]).collect();
+    assert_eq!(joined, sanitize(&value, true));
+    Ok(())
+}
+
+#[test]
+fn machine_formats_are_stable_and_sanitize_tsv_cells() -> io::Result<()> {
+    let rows = vec![vec![
+        "a\tb".to_owned(),
+        "c\nd".to_owned(),
+        "e\x1b[31m\u{202e}".to_owned(),
+    ]];
+    let mut out = Vec::new();
+    OutputFormat::Tsv.rows(&mut out, &["列1", "列2", "列3"], &rows)?;
+    let tsv = String::from_utf8_lossy(&out);
+    assert!(
+        !tsv.contains('\x1b') && !tsv.contains('\u{202e}'),
+        "{tsv:?}"
+    );
+    assert_eq!(tsv, "列1\t列2\t列3\na b\tc d\te\\u{1b}[31m\\u{202e}\n");
+
+    let clean = vec![vec!["node".to_owned(), "mise".to_owned()]];
+    let mut out = Vec::new();
+    OutputFormat::Json.rows(&mut out, &["name", "manager"], &clean)?;
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "[{\"manager\":\"mise\",\"name\":\"node\"}]\n"
+    );
+    Ok(())
+}

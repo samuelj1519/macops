@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "agents": [
+    {
+      "name": "Claude Code",
+      "id": "aqua:anthropics/claude-code",
+      "executable": "claude",
+      "mise_directory": "aqua-anthropics-claude-code"
+    },
+    {
+      "name": "Codex",
+      "id": "aqua:openai/codex",
+      "executable": "codex",
+      "mise_directory": "aqua-openai-codex"
+    },
+    {
+      "name": "Grok",
+      "id": "http:grok",
+      "executable": "grok",
+      "mise_directory": "http-grok"
+    },
+    {
+      "name": "agy (Antigravity CLI)",
+      "id": "github:google-antigravity/antigravity-cli",
+      "executable": "agy",
+      "mise_directory": "github-google-antigravity-antigravity-cli"
+    },
+    {
+      "name": "Kimi",
+      "id": "http:kimi",
+      "executable": "kimi",
+      "mise_directory": "http-kimi"
+    },
+    {
+      "name": "MiMo",
+      "id": "http:mimo",
+      "executable": "mimo",
+      "mise_directory": "http-mimo"
+    },
+    {
+      "name": "dsh",
+      "id": "npm:@deepseek-ai/dsh",
+      "executable": "dsh",
+      "mise_directory": "npm-deepseek-ai-dsh"
+    },
+    {
+      "name": "omp (Oh My Pi)",
+      "id": "github:can1357/oh-my-pi",
+      "executable": "omp",
+      "mise_directory": "github-can1357-oh-my-pi"
+    },
+    {
+      "name": "ZCode",
+      "id": "zcode",
+      "executable": "zcode"
+    }
+  ],
+  "skill_hosts": {
+    "shared": [
+      { "agent": "aqua:openai/codex" },
+      { "agent": "http:grok" },
+      { "agent": "npm:@deepseek-ai/dsh" },
+      { "agent": "http:kimi" },
+      { "agent": "http:mimo" },
+      { "agent": "github:google-antigravity/antigravity-cli" },
+      { "agent": "zcode" }
+    ],
+    "separate": "aqua:anthropics/claude-code"
+  }
+}

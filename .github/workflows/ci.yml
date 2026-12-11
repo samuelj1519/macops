@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    if: github.event_name != 'schedule'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify Apple Silicon runner
+        run: test "$(uname -m)" = arm64
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - uses: taiki-e/install-action@v2.90.3
+        with:
+          tool: just@1
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo fetch --locked
+      - name: Run CI checks
+        run: just ci
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          RUSTUP_AUTO_INSTALL: '0'
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - uses: taiki-e/install-action@v2.90.3
+        with:
+          tool: cargo-deny@0.20.2
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Prepare dependencies and advisory database
+        run: |
+          cargo fetch --locked
+          cargo deny fetch db
+      - name: Verify workspace lint inheritance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, sys, tomllib
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked", "--offline"]
+              )
+          )
+          missing = []
+          for pkg in metadata["packages"]:
+              path = pkg["manifest_path"]
+              with open(path, "rb") as f:
+                  manifest = tomllib.load(f)
+              if manifest.get("lints", {}).get("workspace") is not True:
+                  missing.append(path)
+          if missing:
+              print("Missing workspace lint inheritance in:", *missing, sep="\n  ", file=sys.stderr)
+              sys.exit(1)
+          PY
+      - name: Dependency advisories, bans, licenses, and sources
+        run: cargo deny --all-features --offline --locked check

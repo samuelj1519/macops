@@ -1,0 +1,225 @@
+//! 共用小工具：引号、命令显示、来源键、受限读取、严格 JSON、退出码、模糊匹配与家目录。
+
+use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
+use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, ExitStatus};
+use std::{env, fmt, fs::OpenOptions, io, io::Read as _};
+
+type Res<T> = Result<T, String>;
+
+pub(crate) fn ok_or(ok: bool, msg: &str) -> Res<()> {
+    if ok { Ok(()) } else { Err(msg.into()) }
+}
+pub(crate) fn disp(p: &Path) -> String {
+    p.display().to_string()
+}
+pub(crate) fn canon_or(p: PathBuf) -> PathBuf {
+    p.canonicalize().unwrap_or(p)
+}
+pub(crate) fn env_path(k: &str) -> Option<PathBuf> {
+    env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+pub(crate) fn present(p: &Path) -> Res<bool> {
+    match p.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+pub(crate) fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+pub(crate) fn jarr<'a>(v: &'a Value, k: &str) -> Option<&'a [Value]> {
+    v.get(k).and_then(Value::as_array).map(Vec::as_slice)
+}
+pub(crate) fn jbool(v: &Value, k: &str) -> Option<bool> {
+    v.get(k).and_then(Value::as_bool)
+}
+pub(crate) fn quote(arg: &str) -> String {
+    const SPECIAL: &str = "'\"\\;|&<>`$*?()[]{}!#~";
+    let need = |c: char| c.is_whitespace() || c.is_control() || SPECIAL.contains(c);
+    if arg.is_empty() {
+        "''".into()
+    } else if arg.chars().any(need) {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    } else {
+        arg.into()
+    }
+}
+pub(crate) fn command_line(program: &Path, args: &[String]) -> String {
+    let mut head = program.to_string_lossy().into_owned();
+    if let (Some(name), Ok(target)) = (program.file_name(), program.canonicalize()) {
+        let paths = env::var_os("PATH").unwrap_or_default();
+        let abs = env::split_paths(&paths).filter(|d| d.is_absolute());
+        let hit = abs.flat_map(|d| d.join(name).canonicalize()).next();
+        if hit.as_deref() == Some(target.as_path()) {
+            head = name.to_string_lossy().into_owned();
+        }
+    }
+    let mut parts = vec![quote(&head)];
+    parts.extend(args.iter().map(|a| quote(a)));
+    parts.join(" ")
+}
+pub(crate) fn source_key(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let b = raw.strip_prefix("https://github.com/");
+    let b = b
+        .or_else(|| raw.strip_prefix("git@github.com:"))
+        .unwrap_or(raw);
+    if raw.is_empty() || raw.chars().any(char::is_control) || b.split('/').any(|s| s == "..") {
+        return None;
+    }
+    let t = b.trim_end_matches('/');
+    if Path::new(t).is_absolute() {
+        return Some(t.into());
+    }
+    let k = t.strip_suffix(".git").unwrap_or(t);
+    (!k.is_empty()).then(|| k.to_ascii_lowercase())
+}
+fn read_regular(path: &Path, limit: usize, exact: bool) -> Res<String> {
+    let (dp, err) = (path.display(), |e| format!("{} · {e}", path.display()));
+    let mut opt = OpenOptions::new();
+    let flg = O_NONBLOCK | O_NOFOLLOW;
+    let file = opt.read(true).custom_flags(flg).open(path).map_err(err)?;
+    ok_or(
+        file.metadata().map_err(err)?.is_file(),
+        &format!("须为普通文件 · {dp}"),
+    )?;
+    let cap = u64::try_from(limit)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::from(exact));
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).map_err(err)?;
+    ok_or(
+        !exact || bytes.len() <= limit,
+        &format!("文件超过 {limit} 字节 · {dp}"),
+    )?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(u) if !exact && u.utf8_error().error_len().is_none() => {
+            let n = u.utf8_error().valid_up_to();
+            Ok(String::from_utf8_lossy(&u.into_bytes()[..n]).into_owned())
+        }
+        Err(_) => Err(format!("文件不是 UTF-8 · {dp}")),
+    }
+}
+pub(crate) fn read_regular_limited(path: &Path, limit: usize) -> Res<String> {
+    read_regular(path, limit, true)
+}
+pub(crate) fn read_head_bytes(path: &Path, limit: usize) -> Res<String> {
+    read_regular(path, limit, false)
+}
+pub(crate) fn read_json(path: &Path, limit: usize) -> Res<Value> {
+    parse_json_strict(&read_regular_limited(path, limit)?)
+}
+pub(crate) const DEFAULT_MAX_DEPTH: usize = 128;
+pub(crate) fn parse_json_strict(raw: &str) -> Res<Value> {
+    parse_json_depth(raw, DEFAULT_MAX_DEPTH)
+}
+pub(crate) fn parse_json_depth(raw: &str, max_depth: usize) -> Res<Value> {
+    let err = |e| format!("JSON 待核验 · {e}");
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let val = Strict(max_depth).deserialize(&mut de).map_err(err)?;
+    de.end().map_err(err)?;
+    Ok(val)
+}
+#[derive(Clone, Copy)]
+struct Strict(usize);
+impl Strict {
+    fn sub<E: de::Error>(self) -> Result<Self, E> {
+        self.0
+            .checked_sub(1)
+            .map(Self)
+            .ok_or_else(|| E::custom("嵌套过深"))
+    }
+}
+impl<'de> DeserializeSeed<'de> for Strict {
+    type Value = Value;
+    fn deserialize<D: de::Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+macro_rules! json_leaf {
+    ($($name:ident($($arg:ident: $ty:ty)?) => $body:expr;)*) => {
+        $(fn $name<E>(self $(, $arg: $ty)?) -> Result<Value, E> { Ok($body) })*
+    };
+}
+impl<'de> Visitor<'de> for Strict {
+    type Value = Value;
+    fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("JSON value")
+    }
+    fn visit_f64<E: de::Error>(self, val: f64) -> Result<Value, E> {
+        Number::from_f64(val)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("数值越界"))
+    }
+    json_leaf!(visit_unit() => Value::Null; visit_bool(v: bool) => Value::Bool(v); visit_i64(v: i64) => Value::from(v); visit_u64(v: u64) => Value::from(v); visit_str(v: &str) => Value::String(v.into()););
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let (next, mut items) = (self.sub()?, Vec::new());
+        while let Some(item) = seq.next_element_seed(next)? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let (next, mut obj) = (self.sub()?, Map::new());
+        while let Some(k) = map.next_key::<String>()? {
+            if obj.contains_key(&k) {
+                return Err(de::Error::custom(format!("重复键 {k}")));
+            }
+            obj.insert(k, map.next_value_seed(next)?);
+        }
+        Ok(Value::Object(obj))
+    }
+}
+pub(crate) fn interrupted(status: ExitStatus) -> bool {
+    status.code() == Some(130) || status.signal() == Some(2)
+}
+pub(crate) fn exit_code(status: ExitStatus) -> ExitCode {
+    let code = status.code().or_else(|| status.signal().map(|n| 128 + n));
+    let byte = code.and_then(|v| u8::try_from(v).ok());
+    byte.map_or(ExitCode::FAILURE, ExitCode::from)
+}
+pub(crate) fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    let qry: Vec<char> = query.to_lowercase().chars().collect();
+    let txt: Vec<char> = candidate.to_lowercase().chars().take(1024).collect();
+    if qry.is_empty() || qry.len() > txt.len() {
+        return qry.is_empty().then_some(0);
+    }
+    let cjk = |ch| matches!(ch, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3134f}');
+    let mut prev = vec![None; txt.len()];
+    for (row, &want) in qry.iter().enumerate() {
+        let (mut cur, mut best) = (vec![None; txt.len()], None::<i32>);
+        for (col, &seen) in txt.iter().enumerate() {
+            let prior = col.checked_sub(1).and_then(|i| prev[i]);
+            if seen == want {
+                let bon = match col.checked_sub(1).map(|i| txt[i]) {
+                    None => 48,
+                    Some('/' | '-' | '_' | '.' | '@' | ':' | ' ' | '\t') => 30,
+                    Some(p) if cjk(p) != cjk(seen) => 20,
+                    Some(_) => 0,
+                };
+                let (add, lead) = (16 + bon, i32::try_from(col.min(16)).unwrap_or(16));
+                let run = prior.map(|v| v + 24).max(best).map(|v| v + add);
+                cur[col] = if row == 0 { Some(add - lead) } else { run };
+            }
+            best = (row > 0).then(|| best.max(prior).map(|v| v - 1)).flatten();
+        }
+        prev = cur;
+    }
+    prev.into_iter().flatten().max()
+}
+pub(crate) fn home_dir() -> Res<PathBuf> {
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME 待核验")?);
+    ok_or(home.is_absolute(), "HOME 必须为绝对路径")?;
+    home.canonicalize()
+        .map_err(|e| format!("HOME 待核验 · {e}"))
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/util.rs"]
+mod tests;

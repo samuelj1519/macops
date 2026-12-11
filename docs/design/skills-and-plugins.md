@@ -1,0 +1,88 @@
+# 技能与插件
+
+技能默认装到用户级 `~/.agents/skills` 或项目的 `.agents/skills`，只装一份。显式选择宿主的整包操作只落到该宿主的一个原生技能根。插件按宿主各装。mo 调用原生工具并读回所选范围；同名时详情显示各份来源和位置，不合并、不删除。
+
+| 原生来源 | 能力边界 |
+| --- | --- |
+| `gh skill`、Vercel Skills CLI | 各自解释来源和成员；写入以选定的共享根或宿主私有根为范围；来源不明的磁盘条目只显示可证实的状态 |
+| Claude Code | 以配置目录、完整插件 ID 和 `user`、`project`、`local` 层定位；项目层绑定有效工作树 |
+| Codex | 在已配置的本地市场内按完整插件 ID 执行 `add`、`remove`；候选和已安装分别读回 |
+
+未确认粒度或范围时，详情只展示可证实的状态并说明原因。
+
+## 技能
+
+技能安装走 `npx skills` 或 `gh skill`。会扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode，以及终端工具 dsh、Kimi、MiMo，它们都读这一份。mo 不维护 Cursor 桌面，不读取 `~/.cursor`。
+
+Claude Code（包括 `claude-kimi`、`claude-mi` 等配置范围）不扫描 `.agents`。各套 `CLAUDE_CONFIG_DIR` 下的 `skills/` 用链接或官方 `skillOverrides` 管理自动、仅手动（`user-invocable-only`）和关闭（`off`）。不要把 `skill-profiles.json` 当作控制面，也不要改 `.agents` 里的 `SKILL.md` 来开关调用方式：安装器更新或覆盖目录时，写在该文件里的字段通常会丢失。
+
+`mo pack install OWNER/REPO` 把成员选择交给 Vercel CLI，`--scope user` 固定用户级范围。仓库外默认使用用户共享根。定点项目安装须指定 `--scope project` 和成员，默认走 GitHub CLI。Vercel 卸载按原生记录锁定成员，仍被其他宿主使用的共享副本可能保留，以读回为准。
+
+`mo skill upgrade` 用 `gh skill update` 更新 GitHub CLI 安装的技能；`mo pack upgrade` 更新同一来源的已装成员。对 Vercel 安装，普通入口显示来源、范围和宿主影响，终端中可选择交给 Vercel，脚本可显式使用 `mo pack native update`。
+
+### Vercel 原生模式
+
+`mo pack native` 使用 Vercel Skills CLI 1.10.1。原生操作可能变更多个宿主的目录，实际处理的成员和宿主以原生输出为准。
+
+| 命令 | 行为 |
+| --- | --- |
+| `mo pack native add` | 先输入必填来源，其余由 Vercel 选择；可用 `--global`、`--agent`、`--skill` 预选 |
+| `mo pack native update --source mattpocock/skills` | 只升级该来源已装的技能；省略 `--global` 或 `--project` 时由 Vercel 询问范围 |
+| `mo pack native remove --global` | 由 Vercel 选择要卸载的用户级技能；省略 `--global` 时从调用目录查找项目级技能 |
+
+脚本执行须显式传 `--yes`。安装和卸载要指定 `--global`、宿主与成员或卸载目标；升级要指定 `--source` 和一个范围。用 `--preview` 查看传入原生命令的参数。Vercel Skills CLI 1.10.1 的 Cursor 目标仍使用 `.agents/skills`，从共享入口安装。
+
+### 宿主技能配置路径
+
+技能详情只读列出各宿主的技能配置文件路径和当次读到的原值，不推断运行期有效结果，也不生成启停计划：
+
+| 宿主 | 读取内容 |
+| --- | --- |
+| Codex | `config.toml` 中的技能配置 |
+| Grok、agy、Kimi、MiMo、ZCode | 各自的用户配置文件和技能 frontmatter 中的调用字段 |
+| Claude Code | 各套配置的 `settings.json` 中的 `skillOverrides` |
+
+原值不等于有效结果；无法排除全局规则、权限、同名覆盖或插件影响时标为「待核验」。各宿主的具体路径以[内置技能宿主声明](../../crates/app/catalog/agents.json)为准，并尊重 `CODEX_HOME` 等原生环境变量。
+
+需要更改调用方式时，详情给出该配置文件的路径和可复制的命令：受 chezmoi 管理时用 `mo config edit <路径>` 修改源文件，再用单文件 `mo config apply <路径>` 套用；未受管的文件用宿主自己的设置入口。mo 不直接写这些配置。
+
+### 宿主能力包
+
+`mo pack` 可先选「指定宿主」，直达命令用 `--host`，Claude 配置用 `--profile`。预览显示实际技能目录，原生界面继续处理安装、审计和确认。
+
+| 宿主 | 用户级技能目录 |
+| --- | --- |
+| `claude` | 所选 Claude 配置的 `skills/` |
+| `agy` | `~/.gemini/config/skills`，供 Antigravity CLI 与桌面版使用 |
+| `continue` | `~/.continue/skills` |
+| `windsurf` | `~/.codeium/windsurf/skills` |
+
+例如 `mo pack install mattpocock/skills --profile claude-kimi --preview`。`install` 用 Vercel CLI 从来源复制整包。`upgrade` 从同一来源刷新整包，覆盖现有成员并添加新成员，保留上游已移除的本地成员。Vercel 按宿主保存安装记录，位于该配置目录的 `.local/state/skills/.skill-lock.json`；记录中没有来源的技能，可用一次显式安装加入管理。
+
+`uninstall` 选择记录中属于该包的确切成员。存在同名共享技能时停止，因为原生清理也可能触及共享副本。原生工具可能在移除私有文件后仍保留来源记录；列表同时核对实际文件和目录的创建时间，同名目录在记录更新后重建时，先显式安装整包确认来源，再刷新或卸载。
+
+## 插件
+
+插件对象按「管理器 + 原生标识 + 范围」区分。`claude plugin` 还要带上配置目录和 `user`、`project`、`local` 层。project 和 local 只在当前目录是真正仓库时提供；在家目录请求 project 层直接报错。市场路径只登记在该套自己的 `plugins/marketplaces/`，不指向另一套 Claude 的目录。
+
+`mo plugin` 列出、安装、卸载、启用或停用所选 Agent 的插件；`mo market` 登记（`add`）、刷新（`refresh`）或移除（`remove`）该 Agent 的市场。Claude 用 `--manager claude-plugin` 和配置目录，Codex 用 `--manager codex-plugin`。登记同名市场可能替换已登记来源；移除市场可能连带卸载其插件，预览显示可读回的已安装插件。Codex 的刷新适用于已登记的 Git 市场。
+
+装完只在下一步确实适用时提示，例如「Codex 还需安装对应插件」，不自动连做。不把语言服务或 MCP 做成跨配置的统一开关；同一工作区不要同时启用多套 Claude 中的同类语言服务或同一本地 MCP，这是使用规则，不由 mo 协调。
+
+## 只读对照
+
+技能和插件详情固定提供只读对照，用符号矩阵呈现（见[技能与插件对照](interaction.md#技能与插件对照)）。对照至少包括：技能出现在哪些目录、是否同名、各套 Claude 是否漂移、市场路径是否指错。
+
+按同一成员或同一完整插件 ID、同一作用层逐套列出「已安装」「已启用」「`skillOverrides` 原值与出处」「市场的实际本地路径」。`skillOverrides` 原值区分未配置、`on`、`name-only`、`user-invocable-only` 和 `off`，只展示原值，不计算有效结果。某套不可读时保留该列和诊断。项目层的启用声明可能与同仓库的另一套配置共享，单有声明不能证明本套已下载插件。从 Claude 详情查询时只读该套的设置、插件和技能位置，不沿链接枚举共享技能目录。[Claude 技能调用设置](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings)
+
+Codex 对同名技能不合并，选择列表里可同时出现；Grok 按目录优先级去重。只读状态标明来源，不把「一定读某一目录」写成产品保证。
+
+## 方案边界
+
+- 不做「一次装到多家」的跨工具事务，也不做跨工具自动同步。
+- 不把技能包写入 `~/.cursor/skills` 或 `~/.codex/skills`，不为 Cloud Agent 复制或链接本地安装。
+- 不改 `.agents` 里的 `SKILL.md` 来开关调用方式，不以 `skill-profiles.json` 为控制面。
+- 不直接改写原生配置，不复制插件载荷。
+- 各宿主开放的动词、成员粒度和配置字段以当版原生命令为准。
+
+[产品方案](native-first-rebuild.md) · [界面与交互](interaction.md) · [Claude Code 实例](claude-code-instances.md) · [原生命令参考](../development/native-tools.md#技能与插件)

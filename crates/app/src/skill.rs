@@ -1,0 +1,466 @@
+//! 原生技能来源、共享落点和读回。
+
+use crate::cap::{self, read_head};
+pub(crate) use crate::cap::{Member, names, same_source, skill_name, source_id};
+use crate::dispatch::{self, Identity, Operation, Worktree};
+use crate::native_app::execution::{Launch, Workspace, environment};
+use crate::terminal::operation;
+use crate::terminal::picker::{self, ActionItem};
+use crate::terminal::presentation::tty;
+use crate::util::{self, disp, jstr, ok_or};
+use crate::{app, catalog, cli, cli::ObjectArgs, codex_plugin, object::ObjectKey, output};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::{collections::BTreeSet, env, fs, process::ExitCode};
+
+#[path = "cap_skills.rs"]
+pub(crate) mod cap_skills;
+#[path = "skill_invocation.rs"]
+pub(crate) mod invocation;
+
+pub(crate) const GH: &str = "gh-skill";
+pub(crate) const VERCEL: &str = "skills";
+type Ctx<'a> = (Option<&'a str>, Option<&'a str>);
+type Res<T = ()> = Result<T, String>;
+type Io = io::Result<ExitCode>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Scope(Identity, PathBuf, Identity, Option<Worktree>);
+impl Scope {
+    fn resolve(val: &str, ctx: Ctx<'_>) -> Res<Self> {
+        let valid = matches!(val, "user" | "global" | "project") || Path::new(val).is_absolute();
+        ok_or(valid, "--scope 无效。")?;
+        let home = dispatch::home()?;
+        let user = home.path.join(".agents/skills");
+        if matches!(val, "user" | "global") || Path::new(val) == user {
+            return Ok(Self(home.clone(), user, home, None));
+        }
+        let wt = dispatch::worktree(&dispatch::cwd(ctx.0, ctx.1)?.path, &home.path)?;
+        let root = wt.root.path.join(".agents/skills");
+        ok_or(
+            val == "project" || Path::new(val) == root,
+            "范围须为 user、project 或共享根。",
+        )?;
+        let base = wt.root.clone();
+        Ok(Self(base.clone(), root, base, Some(wt)))
+    }
+}
+// 0: name, 1: manager, 2: source, 3: version, 4: path, 5: root
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Skill(String, &'static str, String, String, PathBuf, PathBuf);
+impl Skill {
+    pub(crate) fn new(
+        name: String,
+        mgr: &'static str,
+        src: String,
+        (p, r): (PathBuf, PathBuf),
+    ) -> Self {
+        Self(name, mgr, src, String::new(), p, r)
+    }
+    fn matches(&self, sel: &ObjectArgs, scopes: &[Scope]) -> bool {
+        let sc = |v: &str| {
+            v == self.5.to_string_lossy()
+                || scopes.iter().any(|s| {
+                    let ok = [matches!(v, "user" | "global"), v == "project"]
+                        [usize::from(s.3.is_some())];
+                    self.5 == s.1 && ok
+                })
+        };
+        sel.id.as_deref().is_none_or(|id| self.0 == id)
+            && sel.manager.as_deref().is_none_or(|m| self.1 == m)
+            && sel.scope.as_deref().is_none_or(sc)
+    }
+    fn cells(&self, home: &Path) -> Vec<String> {
+        let ch = [self.1, ".agents"][usize::from(self.1 == "disk")];
+        let ver = [&self.3, "—"][usize::from(self.3.is_empty())];
+        let src = [&self.2, "—"][usize::from(self.2 == "待核验")];
+        let rel = self.5.strip_prefix(home).ok();
+        let root = rel.map_or_else(|| disp(&self.5), |t| format!("~/{}", t.display()));
+        vec![self.0.clone(), ch.into(), ver.into(), src.into(), root]
+    }
+    fn line(&self) -> String {
+        let ver = [&self.3, "待核验"][usize::from(self.3.is_empty())];
+        let (qn, qr) = (util::quote(&self.0), util::quote(&disp(&self.5)));
+        let (n, m, s, p) = (&self.0, self.1, &self.2, self.4.display());
+        format!("{n} · {m} · 来源 {s} · 版本 {ver} · {p} · --manager {m} --id {qn} --scope {qr}")
+    }
+}
+fn launch(mgr: &str, sc: &Scope, prog: Option<&Identity>) -> Res<Launch> {
+    const KEYS: &str = "PATH TMPDIR GH_TOKEN GITHUB_TOKEN GH_CONFIG_DIR GH_HOST";
+    let bin = match mgr {
+        GH => "gh",
+        VERCEL => "skills",
+        _ => return Err("请选择 gh-skill 或 skills".into()),
+    };
+    let program = match prog {
+        Some(p) => p.path.clone(),
+        None => dispatch::executable(bin, &["shims"])?.path,
+    };
+    let mut env = environment(&sc.2.path)?;
+    for k in KEYS.split(' ').take([2, 6][usize::from(mgr == GH)]) {
+        if let Some(v) = env::var_os(k) {
+            env.insert(k.into(), v);
+        }
+    }
+    Ok(Launch::with_env(program, env))
+}
+fn query(ln: &Launch, sc: &Scope, args: &[String], gh: bool) -> Res<String> {
+    let (mut cmd, ws) = (ln.clone(), Workspace::open()?);
+    if gh {
+        cmd.env.insert(
+            "XDG_STATE_HOME".into(),
+            ws.scratch_dir("gh-state")?.into_os_string(),
+        );
+    }
+    let vars = [
+        "DISABLE_TELEMETRY NO_COLOR",
+        "GH_PROMPT_DISABLED GH_NO_UPDATE_NOTIFIER GH_NO_EXTENSION_UPDATE_NOTIFIER",
+    ][usize::from(gh)];
+    for k in vars.split(' ') {
+        cmd.env.insert(k.into(), "1".into());
+    }
+    dispatch::query(&cmd, &sc.2.path, args)
+}
+fn gh_inventory(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
+    let dir = sc.1.to_string_lossy();
+    let flds = "skillName,sourceURL,scope,version,pinned,path";
+    let args = ["skill", "list", "--dir", &dir, "--json", flds].map(str::to_owned);
+    let val = util::parse_json_strict(&query(ln, sc, &args, true)?).map_err(|_| "清单待核验")?;
+    let mut out = Vec::new();
+    for r in val.as_array().ok_or("清单不是数组")? {
+        let (Some(n), Some(s)) = (jstr(r, "skillName"), jstr(r, "sourceURL")) else {
+            continue;
+        };
+        let mut p = PathBuf::from(jstr(r, "path").unwrap_or_default());
+        if p.file_name().is_some_and(|f| f == "SKILL.md") {
+            p.pop();
+        }
+        if p.parent() == Some(&sc.1) && p.join("SKILL.md").is_file() {
+            let ver = jstr(r, "version").unwrap_or_default().into();
+            out.push(Skill(n.into(), GH, s.into(), ver, p, sc.1.clone()));
+        }
+    }
+    Ok(out)
+}
+fn disk(root: &Path, mgr: &'static str) -> Vec<Skill> {
+    let mut rows = Vec::new();
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        let (p, mf) = (e.path(), e.path().join("SKILL.md"));
+        if mf.is_file() {
+            let hd = read_head(&mf).ok().and_then(|s| skill_name(&s));
+            let n = hd.unwrap_or_else(|| e.file_name().to_string_lossy().into_owned());
+            rows.push(Skill::new(n, mgr, "待核验".into(), (p, root.into())));
+        }
+    }
+    rows.sort_by(|a, b| a.4.cmp(&b.4));
+    rows
+}
+fn inventory(scs: &[Scope], home: &Path, sel: Option<&str>) -> (Vec<Skill>, Vec<(String, String)>) {
+    let (mut rows, native, missing, mut notices) = std::thread::scope(|s| {
+        let gh = s.spawn(|| match dispatch::executable("gh", &["shims"]) {
+            Err(e) => (Vec::new(), Some((GH, e)), Vec::new()),
+            Ok(p) => {
+                let (mut ok, mut err) = (Vec::new(), Vec::new());
+                for sc in scs {
+                    match launch(GH, sc, Some(&p)).and_then(|l| gh_inventory(&l, sc)) {
+                        Ok(v) => ok.extend(v),
+                        Err(e) => err.push((GH, e)),
+                    }
+                }
+                (ok, None, err)
+            }
+        });
+        let (mut native, mut missing, mut notices) = (Vec::new(), Vec::new(), Vec::new());
+        for sc in scs {
+            match cap_skills::observed(sc, VERCEL) {
+                Ok(v) => native.extend(v),
+                Err(e) => notices.push((VERCEL, e)),
+            }
+        }
+        let fs_rows: Vec<_> = scs.iter().flat_map(|sc| disk(&sc.1, "disk")).collect();
+        let mut rows = disk(&invocation::codex_skills_dir(home), "codex");
+        if let Ok((ok, m, e)) = gh.join() {
+            native.extend(ok);
+            missing.extend(m);
+            notices.extend(e);
+        }
+        rows.extend(
+            fs_rows
+                .into_iter()
+                .filter(|f| !native.iter().any(|k| k.4 == f.4)),
+        );
+        (rows, native, missing, notices)
+    });
+    rows.extend(native);
+    for (m, r) in missing {
+        if sel == Some(m) || (sel.is_none() && rows.is_empty()) {
+            notices.push((m, r));
+        }
+    }
+    notices.sort();
+    notices.dedup();
+    rows.sort_by(|a, b| (&a.2, &a.0, &a.4).cmp(&(&b.2, &b.0, &b.4)));
+    (
+        rows,
+        notices.into_iter().map(|(m, r)| (m.into(), r)).collect(),
+    )
+}
+pub(super) fn open_skill(row: &Skill, home: &Path, ctx: Ctx<'_>) -> io::Result<picker::Flow> {
+    let notes = [
+        format!("渠道 {} · 来源 {}", row.1, row.2),
+        format!("位置 {}", row.4.display()),
+    ];
+    let wr = matches!(row.1, GH | VERCEL) && row.2 != "待核验";
+    let mut acts = Vec::new();
+    if wr {
+        let act = if row.1 == GH {
+            ActionItem::new("更新").key('u')
+        } else {
+            ActionItem::new("移除").key('d').danger()
+        };
+        acts.push(act);
+    }
+    let cmp = acts.len();
+    acts.extend([
+        ActionItem::new("宿主配置（只读）").key('c'),
+        ActionItem::new("返回"),
+    ]);
+    while let Some(i) = picker::dock(&notes, &acts, &row.0)? {
+        if i == cmp {
+            let mut ls = invocation::guidance(None, &[row], home).unwrap_or_else(|e| vec![e]);
+            ls.extend(crate::claude_drift::ordinary(&row.0, ctx.0, ctx.1));
+            picker::message("来源与宿主配置（只读）", &ls)?;
+        } else if i == 0 && wr {
+            let s = ObjectArgs::of(row.1, &row.0, &disp(&row.5));
+            let r = cap_skills::change(&s, (false, row.1 == VERCEL, false), ctx);
+            let code = r.unwrap_or_else(|e| app::stop(&e))?;
+            operation::return_if_needed(code == ExitCode::SUCCESS)?;
+            return Ok(picker::Flow::Reload);
+        } else {
+            break;
+        }
+    }
+    Ok(picker::Flow::Stay)
+}
+fn view_inventory(sel: &ObjectArgs, scs: &[Scope], home: &Path, show: bool, ctx: Ctx<'_>) -> Io {
+    let cols = ["技能", "发现渠道", "版本", "来源", "范围"];
+    if tty() && !show {
+        let load = || {
+            let all = inventory(scs, home, sel.manager.as_deref()).0;
+            Ok(all.into_iter().filter(|r| r.matches(sel, scs)).collect())
+        };
+        let cell = |r: &Skill| r.cells(home);
+        let open = |r: &Skill| open_skill(r, home, ctx);
+        picker::browse_table("技能 · 来源与范围", &cols, false, load, cell, open)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (all, notices) = inventory(scs, home, sel.manager.as_deref());
+    let rows: Vec<_> = all.iter().filter(|r| r.matches(sel, scs)).collect();
+    for (m, r) in &notices {
+        writeln!(
+            io::stderr(),
+            "{}",
+            output::sanitize(&format!("{m} · {r}"), false)
+        )?;
+    }
+    if show && let [row] = rows.as_slice() {
+        let cat = catalog::builtin().map_err(io::Error::other)?;
+        let mut out = vec![row.line(), cat.skill_discovery.clone()];
+        let same = all.iter().filter(|e| e.0 == row.0 && *e != *row);
+        out.extend(same.map(|o| format!("同名 · {}", o.line())));
+        out.extend(invocation::lines(row, home));
+        out.extend(crate::claude_drift::ordinary(&row.0, ctx.0, ctx.1));
+        out.iter().try_for_each(|l| dispatch::print(l))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !show {
+        let cells: Vec<_> = rows.iter().map(|r| r.cells(home)).collect();
+        if cli::output_format().emit(&cols, &cells)? {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    rows.iter().try_for_each(|r| dispatch::print(&r.line()))?;
+    if rows.is_empty() {
+        dispatch::print("没有匹配的本地技能。")?;
+    }
+    if show {
+        app::stop("技能对象缺失或不唯一。")
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+fn catalog(ln: &Launch, sc: &Scope, mgr: &str, src: &str) -> Res<Vec<Member>> {
+    let dir = sc.1.to_string_lossy().into_owned();
+    let mut args: Vec<String> = if mgr == GH {
+        ["skill", "install", src, "--dir", &dir]
+            .map(str::to_owned)
+            .into()
+    } else {
+        ["add", src, "--list"].map(str::to_owned).into()
+    };
+    if mgr == GH && Path::new(src).is_absolute() {
+        args.push("--from-local".into());
+    }
+    names(&query(ln, sc, &args, mgr == GH)?, mgr)
+}
+fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
+    if !Path::new(src).is_absolute() {
+        dispatch::print("查询此显式来源可能联网。").map_err(|e| e.to_string())?;
+    }
+    let rows = catalog(&launch(mgr, sc, None)?, sc, mgr, src)?;
+    Ok((|| {
+        let cells: Vec<_> = rows
+            .iter()
+            .map(|(s, n)| vec![s.clone(), n.clone()])
+            .collect();
+        if cli::output_format().emit(&["成员", "技能名"], &cells)? {
+            return Ok(ExitCode::SUCCESS);
+        }
+        dispatch::print(&format!("能力包 · {src} · {mgr} · {}", sc.1.display()))?;
+        rows.iter()
+            .try_for_each(|(s, _)| dispatch::print(&format!("成员 · {s}")))?;
+        Ok(ExitCode::SUCCESS)
+    })())
+}
+pub(crate) fn dest(name: &str, mgr: &str) -> String {
+    if mgr == VERCEL {
+        cap::vercel_name(name)
+    } else {
+        name.to_ascii_lowercase()
+    }
+}
+fn mutation_paths(sc: &Scope, names: &[String], mgr: &str) -> Res {
+    dispatch::path_chain(&sc.0.path, &sc.1)?;
+    if sc.1.exists() {
+        Identity::directory(&sc.1)?;
+    }
+    for n in names {
+        let leaf = if mgr == VERCEL {
+            dest(n, mgr)
+        } else {
+            n.clone()
+        };
+        dispatch::path_chain(&sc.0.path, &sc.1.join(leaf).join("SKILL.md"))?;
+    }
+    if mgr == VERCEL {
+        let (a, lock) = cap_skills::vercel_lock_path(sc)?;
+        dispatch::path_chain(&a, &lock)?;
+    }
+    Ok(())
+}
+fn resolve_gh(
+    ln: &Launch,
+    sc: &Scope,
+    s: (&str, Option<&Path>),
+    reqs: &[String],
+    all: bool,
+) -> Res<Vec<Member>> {
+    let ((src, loc), cat) = (s, catalog(ln, sc, GH, s.0)?);
+    let mut sel = if all { cat.clone() } else { Vec::new() };
+    for req in reqs.iter().filter(|_| !all) {
+        let ex = req.matches('/').count() >= 2
+            || req.split('/').any(|p| p == "skills")
+            || req.ends_with("/SKILL.md");
+        let name = if ex {
+            let ok = req.split('/').all(dispatch::scalar);
+            ok_or(ok, "成员须是精确标识或路径")?;
+            if let Some(d) = loc {
+                let p = if req.ends_with("/SKILL.md") {
+                    d.join(req)
+                } else {
+                    d.join(req).join("SKILL.md")
+                };
+                dispatch::path_chain(d, &p)?;
+                let hd = read_head(&p).ok().and_then(|t| skill_name(&t));
+                hd.ok_or("无法核实成员文件")?
+            } else {
+                let args = ["skill", "preview", src, req].map(str::to_owned);
+                let pv = query(ln, sc, &args, true)?;
+                ok_or(pv.contains("── SKILL.md ──"), "原生预览不完整")?;
+                let first = pv.lines().find(|x| !x.trim().is_empty());
+                let hd = first.and_then(|x| x.strip_suffix('/'));
+                let leaf = hd.and_then(|s| s.rsplit('/').next());
+                leaf.filter(|n| dispatch::scalar(n))
+                    .ok_or("预览缺少落点")?
+                    .into()
+            }
+        } else {
+            let hits: Vec<_> = cat.iter().filter(|(s, n)| s == req || n == req).collect();
+            let [(_, nm)] = hits.as_slice() else {
+                return Err(format!("成员 {req} 缺失或不唯一。"));
+            };
+            nm.clone()
+        };
+        sel.push((req.clone(), name));
+    }
+    let mut ds = BTreeSet::new();
+    let ok_s = |(_, n): &Member| dispatch::scalar(n) && ds.insert(dest(n, GH));
+    ok_or(
+        !sel.is_empty() && sel.iter().all(ok_s),
+        "请定点选择成员或 --all-members。",
+    )?;
+    let single = all || sel.len() == 1;
+    ok_or(single, "gh skill 单次只能安装一个成员或整包。")?;
+    let loc_ok = loc.is_none() || all || cat.iter().filter(|(_, n)| *n == sel[0].1).count() == 1;
+    ok_or(loc_ok, "本地来源无法唯一指定")?;
+    let ns: Vec<_> = sel.iter().map(|(_, n)| n.clone()).collect();
+    mutation_paths(sc, &ns, GH)?;
+    Ok(sel)
+}
+fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Option<Skill>>> {
+    let (rows, mut out) = (gh_inventory(ln, sc)?, Vec::with_capacity(ms.len()));
+    for (_, mn) in ms {
+        let d = dest(mn, GH);
+        let mut it = rows.iter().filter(|r| {
+            let same = r.0 == *mn || r.4.file_name().is_some_and(|n| n == d.as_str());
+            same && same_source(&r.2, src)
+        });
+        let found = it.next().cloned();
+        ok_or(it.next().is_none(), &format!("{mn} 来源读回不唯一"))?;
+        out.push(found);
+    }
+    Ok(out)
+}
+fn install_gh(src: &str, sc: &Scope, reqs: &[String], (all, pv): (bool, bool)) -> Res<Io> {
+    let sp = Path::new(src);
+    let local = sp
+        .is_absolute()
+        .then(|| Identity::directory(sp))
+        .transpose()?;
+    let ln = launch(GH, sc, None)?;
+    let lp = local.as_ref().map(|d| d.path.as_path());
+    let ms = resolve_gh(&ln, sc, (src, lp), reqs, all)?;
+    let one = [&ms[0].0, &ms[0].1][usize::from(local.is_some())];
+    let pick = [one.as_str(), "--all"][usize::from(all)];
+    let mut args = ["skill", "install", src, pick].map(str::to_owned).to_vec();
+    args.extend(local.is_some().then(|| "--from-local".into()));
+    args.extend(["--dir".into(), disp(&sc.1)]);
+    let before = if sc.1.exists() {
+        observed_gh(&ln, sc, src, &ms).ok()
+    } else {
+        Some(vec![None; ms.len()])
+    };
+    let key = ObjectKey::new(GH, src, &sc.1.to_string_lossy());
+    let sels: Vec<_> = ms.iter().map(|(s, _)| s.as_str()).collect();
+    let tag = ["成员", "整包"][usize::from(all)];
+    let imp = format!("{tag} · {}", sels.join(", "));
+    let hd = ("安装技能", &key, imp.as_str());
+    let op = Operation::new(hd, (&ln, &sc.2.path, &args), (sc.3.is_some(), &[]));
+    let verify = || {
+        let same = resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms;
+        ok_or(same, "预览成员或落点已变化")
+    };
+    let read = || {
+        let cur = observed_gh(&ln, sc, src, &ms)?;
+        let n = cur.iter().filter(|s| s.is_some()).count();
+        let chg = before.as_ref().is_some_and(|p| *p != cur);
+        Ok((chg, format!("已确认 {n}/{}", ms.len())))
+    };
+    Ok(op.run(pv, verify, read, |ok| {
+        if ok && let Some(s) = &local {
+            codex_plugin::hint(&s.path, &sels)
+        } else {
+            Ok(())
+        }
+    }))
+}

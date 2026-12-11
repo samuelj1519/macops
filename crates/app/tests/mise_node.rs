@@ -1,0 +1,527 @@
+mod common;
+
+use common::{TestEnv, find_native_tool, stderr, stdout, text};
+use std::{fs, os::unix::fs::symlink, path::Path};
+
+#[test]
+fn unknown_caller_and_invalid_project_paths_stop_with_zero_writes() {
+    let env = TestEnv::new("mise-caller");
+    let log = env.root.join("mise-writes.log");
+    // Fake mise stub that logs ALL write verbs (`use`, `unuse`, `uninstall`, `upgrade`)
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *unuse*|*uninstall*|*upgrade*|*\" use \"*) echo \"$*\" >> {};;\nesac\nexit 0\n",
+            log.display()
+        ),
+    );
+
+    let proj = env.root.join("proj-a");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("mise.toml"), "[tools]\nnode = \"22\"\n").unwrap();
+
+    // Unknown caller dir without absolute --project-dir must fail with zero writes
+    for args in [
+        &[
+            "--caller-dir=-",
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22",
+            "--scope",
+            "project",
+        ][..],
+        &[
+            "--caller-dir=-",
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22",
+            "--scope",
+            "project",
+            "--project-dir",
+            "./proj-a",
+        ][..],
+        &[
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22",
+            "--scope",
+            "project",
+            "--project-dir",
+            "/nonexistent-mo-dir-xyz",
+        ][..],
+    ] {
+        let out = env.run_in(&proj, args);
+        assert!(
+            !out.status.success(),
+            "{args:?} unexpectedly succeeded:\n{}",
+            text(&out)
+        );
+    }
+
+    assert!(
+        !log.exists(),
+        "refused project resolution must trigger zero mise writes: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn ce_c1_global_config_symlink_to_system_config_is_refused() {
+    // Spec migration (Phase 0/1): `missing_sandbox_exec_stops_before_launching_mise` was
+    // retired because `sandbox-exec` and `MO_SANDBOX_EXEC` were removed per approved Phase 0
+    // decision #2. Replaced by direct safety-boundary contract tests for CE-C1 (cross-layer
+    // global symlink to system config) and CE-C3 (TOML 1.0 dynamic hooks/env._ blocking).
+    let env = TestEnv::new("mise-ce-c1");
+    let sys_dir = env.root.join("etc-mise");
+    let cfg_dir = env.root.join("xdg/config/mise");
+    fs::create_dir_all(&sys_dir).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    let sys_file = sys_dir.join("shared.toml");
+    fs::write(&sys_file, "[tools]\nnode = \"22\"\n").unwrap();
+    let global_cfg = cfg_dir.join("config.toml");
+    symlink(&sys_file, &global_cfg).unwrap();
+
+    let write_log = env.root.join("mise-writes.log");
+    let fake_mise = format!(
+        r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  case "$a" in
+    unuse|uninstall|upgrade|use)
+      printf '%s\n' "$*" >> "{log}"
+      exit 0
+      ;;
+  esac
+done
+case "$*" in
+  *"config ls --json"*)
+    printf '[{{"path":"{cfg}","tools":["node"],"override":false}}]\n'
+    ;;
+  *"ls --current --json node"*)
+    printf '[{{"source":{{"path":"{cfg}"}},"requested_version":"22","version":"22.14.0","installed":true,"active":true}}]\n'
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#,
+        log = write_log.display(),
+        cfg = global_cfg.display(),
+    );
+    env.write_exec("bin/mise", &fake_mise);
+
+    let out = env
+        .mo()
+        .env("MISE_CONFIG_DIR", &cfg_dir)
+        .env("MISE_GLOBAL_CONFIG_FILE", &global_cfg)
+        .env("MISE_SYSTEM_CONFIG_DIR", &sys_dir)
+        .args([
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22",
+            "--scope",
+            "global",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "global config symlink pointing to system config must be refused (CE-C1):\n{}",
+        text(&out)
+    );
+    assert!(
+        !write_log.exists(),
+        "CE-C1 refusal must trigger zero mise writes"
+    );
+    assert_eq!(
+        fs::read_to_string(&sys_file).unwrap(),
+        "[tools]\nnode = \"22\"\n",
+        "system config file must stay unmodified"
+    );
+}
+
+#[test]
+fn ce_c3_toml_1_0_dynamic_hooks_and_env_directives_are_blocked() {
+    // Regression for CE-C3: valid TOML 1.0 forms of `hooks` (`[ hooks ]`, `["hooks"]`,
+    // `['hooks']`, `"hooks".enter`) and `[env._]` (`source`/`file`/`path`) must be blocked
+    // before any mise write is attempted.
+    for (tag, toml_body) in [
+        (
+            "spaced-hooks",
+            "[tools]\nnode = \"22\"\n[ hooks ]\nenter = \"echo pwn\"\n",
+        ),
+        (
+            "quoted-hooks",
+            "[tools]\nnode = \"22\"\n[\"hooks\"]\nenter = \"echo pwn\"\n",
+        ),
+        (
+            "single-quoted-hooks",
+            "[tools]\nnode = \"22\"\n['hooks']\nenter = \"echo pwn\"\n",
+        ),
+        (
+            "dotted-hooks",
+            "\"hooks\".enter = \"echo pwn\"\n[tools]\nnode = \"22\"\n",
+        ),
+        (
+            "env-underscore-source",
+            "[tools]\nnode = \"22\"\n[env._]\nsource = \"./evil.sh\"\n",
+        ),
+        (
+            "env-underscore-file",
+            "[tools]\nnode = \"22\"\n[env._]\nfile = \".env\"\n",
+        ),
+    ] {
+        let env = TestEnv::new(&format!("mise-ce-c3-{tag}"));
+        let proj = env.root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let cfg = proj.join("mise.toml");
+        fs::write(&cfg, toml_body).unwrap();
+
+        let write_log = env.root.join("mise-writes.log");
+        let fake_mise = format!(
+            r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  case "$a" in
+    unuse|uninstall|upgrade|use)
+      printf '%s\n' "$*" >> "{log}"
+      exit 0
+      ;;
+  esac
+done
+case "$*" in
+  *"config ls --json"*)
+    printf '[{{"path":"{cfg}","tools":["node"],"override":false}}]\n'
+    ;;
+  *"ls --current --json node"*)
+    printf '[{{"source":{{"path":"{cfg}"}},"requested_version":"22","version":"22.14.0","installed":true,"active":true}}]\n'
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#,
+            log = write_log.display(),
+            cfg = cfg.display(),
+        );
+        env.write_exec("bin/mise", &fake_mise);
+
+        let out = env.run_in(
+            &proj,
+            &[
+                "app",
+                "unuse",
+                "--manager",
+                "mise",
+                "--id",
+                "node@22",
+                "--scope",
+                "project",
+                "--preview",
+            ],
+        );
+        let combined = text(&out);
+        assert!(
+            !out.status.success(),
+            "{tag}: dynamic config must be blocked (CE-C3):\n{combined}"
+        );
+        assert!(
+            combined.contains("钩子") || combined.contains("引入其他文件或脚本"),
+            "{tag}: expected dynamic-config block diagnostic:\n{combined}"
+        );
+        assert!(
+            !write_log.exists(),
+            "{tag}: blocked dynamic config must trigger zero mise writes"
+        );
+    }
+}
+
+struct PinFixture {
+    env: TestEnv,
+    data_dir: std::path::PathBuf,
+    cfg_dir: std::path::PathBuf,
+    global_cfg: std::path::PathBuf,
+    src_cfg: std::path::PathBuf,
+    write_log: std::path::PathBuf,
+}
+
+#[allow(clippy::unwrap_used, reason = "integration test fixture helper")]
+impl PinFixture {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let env = TestEnv::new(tag);
+        let data_dir = env.root.join("xdg/data/mise");
+        let cfg_dir = env.home.join(".config/mise");
+        let global_cfg = cfg_dir.join("config.toml");
+        let chezmoi_src = env.root.join("chezmoi-src");
+        let src_cfg = chezmoi_src.join("dot_config/mise/config.toml");
+
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(src_cfg.parent().unwrap()).unwrap();
+        let claude_dir = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_bin = claude_dir.join("claude");
+        fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let write_log = env.root.join("mise-pin.log");
+        env.write_exec(
+            "bin/mise",
+            &format!(
+                r#"#!/bin/sh
+set -eu
+cfg="{cfg}"
+inst="{inst}"
+log="{log}"
+req=$(sed -n 's/.*"aqua:anthropics\/claude-code" = "\([^"]*\)".*/\1/p' "$cfg" | head -n 1)
+case "$*" in
+  *"config ls --json"*) printf '[{{"path":"%s","tools":["aqua:anthropics/claude-code"],"override":false}}]\n' "$cfg" ;;
+  *"ls --global --json aqua:anthropics/claude-code"*)
+    printf '[{{"source":{{"path":"%s"}},"requested_version":"%s","version":"2.1.332","installed":true,"active":true,"install_path":"%s"}}]\n' "$cfg" "$req" "$inst" ;;
+  *"use --global --pin aqua:anthropics/claude-code@"*)
+    printf '%s\n' "$*" >> "$log"
+    ver=$(printf '%s' "$*" | sed 's/.*@//')
+    printf '[tools]\n"aqua:anthropics/claude-code" = "%s"\n' "$ver" > "$cfg" ;;
+  *) printf 'unexpected fake mise: %s\n' "$*" >&2; exit 2 ;;
+esac
+"#,
+                cfg = global_cfg.display(),
+                inst = claude_dir.display(),
+                log = write_log.display(),
+            ),
+        );
+        env.write_exec(
+            "bin/chezmoi",
+            &format!(
+                r#"#!/bin/sh
+set -eu
+dest="{dest}"
+src="{src}"
+cfg="{cfg}"
+scfg="{scfg}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --destination) dest="$2"; shift 2 ;;
+    --destination=*) dest="${{1#--destination=}}"; shift ;;
+    --color=*|--no-pager) shift ;;
+    *) break ;;
+  esac
+done
+sub="${{1:-}}"
+[ $# -gt 0 ] && shift
+case "$sub" in
+  source-path)
+    if [ $# -eq 0 ]; then printf '%s\n' "$src"
+    elif [ -f "$scfg" ]; then printf '%s\n' "$scfg"
+    else exit 1; fi ;;
+  target-path) printf '%s\n' "$dest" ;;
+  managed) case "$*" in *--include=dirs*) ;; *) [ -f "$scfg" ] && printf '%s\0' "$cfg" ;; esac ;;
+  diff) [ -f "$scfg" ] && ! cmp -s "$scfg" "$cfg" && diff -u "$cfg" "$scfg" 2>/dev/null || true ;;
+  status) [ -f "$scfg" ] && ! cmp -s "$scfg" "$cfg" && printf ' M %s\n' "$cfg" || true ;;
+  *) printf 'unexpected fake chezmoi: %s\n' "$sub" >&2; exit 2 ;;
+esac
+"#,
+                dest = env.home.display(),
+                src = chezmoi_src.display(),
+                cfg = global_cfg.display(),
+                scfg = src_cfg.display(),
+            ),
+        );
+        Self {
+            env,
+            data_dir,
+            cfg_dir,
+            global_cfg,
+            src_cfg,
+            write_log,
+        }
+    }
+
+    fn run_pin(&self) -> std::process::Output {
+        self.env
+            .mo()
+            .env("MISE_DATA_DIR", &self.data_dir)
+            .env("MISE_CONFIG_DIR", &self.cfg_dir)
+            .env("MISE_GLOBAL_CONFIG_FILE", &self.global_cfg)
+            .args([
+                "app",
+                "pin",
+                "--manager",
+                "mise",
+                "--id",
+                "aqua:anthropics/claude-code@2.1.332",
+                "--scope",
+                "global",
+            ])
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a26_claude_global_pin_enforces_clean_chezmoi_diff_and_scoped_readd_hint() {
+    // Restored A26 contract test (`mise/claude.rs` + `claude_install.rs`):
+    // 1. Dirty `chezmoi` diff on global `config.toml` refuses `pin` with zero mise writes.
+    // 2. Clean `chezmoi` diff allows `pin`, invokes `mise ... use --global --pin`, and emits
+    //    `mo config re-add` hint ONLY when the file is still managed and newly drifted.
+    // 3. Re-pinning to the already-requested version (no new drift) omits the `re-add` hint.
+    // 4. Unmanaged `config.toml` refuses `pin` with zero mise writes.
+    let fix = PinFixture::new("mise-a26-pin");
+    let latest = "[tools]\n\"aqua:anthropics/claude-code\" = \"latest\"\n";
+    let pinned = "[tools]\n\"aqua:anthropics/claude-code\" = \"2.1.332\"\n";
+
+    // 1. Dirty chezmoi diff MUST refuse pin with zero writes
+    fs::write(&fix.global_cfg, latest).unwrap();
+    fs::write(
+        &fix.src_cfg,
+        "[tools]\n\"aqua:anthropics/claude-code\" = \"2.1.000\"\n",
+    )
+    .unwrap();
+    let dirty = fix.run_pin();
+    assert!(!dirty.status.success(), "{}", text(&dirty));
+    assert!(
+        stderr(&dirty).contains("定点 chezmoi diff 有差异"),
+        "{}",
+        text(&dirty)
+    );
+    assert!(
+        !fix.write_log.exists(),
+        "dirty pin must not launch mise use"
+    );
+
+    // 2. Clean chezmoi diff succeeds, writes once, and emits `mo config re-add` hint
+    fs::write(&fix.src_cfg, latest).unwrap();
+    let clean = fix.run_pin();
+    assert!(clean.status.success(), "{}", text(&clean));
+    let clean_out = stdout(&clean);
+    assert!(
+        clean_out.contains("use --global --pin aqua:anthropics/claude-code@2.1.332"),
+        "{clean_out}"
+    );
+    assert!(clean_out.contains("mo config re-add"), "{clean_out}");
+    assert_eq!(
+        fs::read_to_string(&fix.write_log).unwrap().lines().count(),
+        1
+    );
+
+    // 3. Re-pinning when already at 2.1.332 (clean diff, no new drift) omits `re-add` hint
+    fs::write(&fix.src_cfg, pinned).unwrap();
+    let same = fix.run_pin();
+    assert!(same.status.success(), "{}", text(&same));
+    assert!(
+        !stdout(&same).contains("mo config re-add"),
+        "{}",
+        stdout(&same)
+    );
+
+    // 4. Unmanaged global config refuses pin with zero additional writes
+    fs::remove_file(&fix.src_cfg).unwrap();
+    let unmanaged = fix.run_pin();
+    assert!(!unmanaged.status.success(), "{}", text(&unmanaged));
+    assert_eq!(
+        fs::read_to_string(&fix.write_log).unwrap().lines().count(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "native"]
+fn native_mise_nested_layouts_unuse_and_symlink_boundaries() {
+    let mise = find_native_tool("mise");
+    let env = TestEnv::new("mise-native");
+    symlink(&mise, env.bin.join("mise")).unwrap();
+
+    // Seed isolated mise dirs and a project with nested `.config/mise.toml` + global config
+    let proj = env.root.join("project-a");
+    let child = proj.join("sub");
+    let outside = env.root.join("outside");
+    fs::create_dir_all(proj.join(".config")).unwrap();
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let nested_cfg = proj.join(".config/mise.toml");
+    fs::write(&nested_cfg, "[tools]\nnode = \"22.14.0\"\n").unwrap();
+    let global_cfg = env.root.join("xdg/config/mise/config.toml");
+    fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+    fs::write(&global_cfg, "[tools]\nnode = \"20.11.0\"\n").unwrap();
+
+    let run_mise = |dir: &Path, args: &[&str]| {
+        env.mo()
+            .current_dir(dir)
+            .env("MISE_CONFIG_DIR", env.root.join("xdg/config/mise"))
+            .env("MISE_DATA_DIR", env.root.join("xdg/data/mise"))
+            .env("MISE_CACHE_DIR", env.root.join("xdg/cache/mise"))
+            .env("MISE_STATE_DIR", env.root.join("xdg/state/mise"))
+            .env("MISE_GLOBAL_CONFIG_FILE", &global_cfg)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Preview from child directory targets nested `.config/mise.toml` with `--no-prune`
+    let preview = run_mise(
+        &child,
+        &[
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22.14.0",
+            "--scope",
+            "project",
+            "--preview",
+        ],
+    );
+    assert!(preview.status.success(), "{}", text(&preview));
+    let preview_out = stdout(&preview);
+    assert!(
+        preview_out.contains("unuse --no-prune") && preview_out.contains(".config/mise.toml"),
+        "{preview_out}"
+    );
+
+    // Cross-layer symlink to outside file MUST be refused with zero modification to target
+    let secret = outside.join("secret.toml");
+    fs::write(&secret, "[tools]\nnode = \"22.14.0\"\n").unwrap();
+    fs::remove_file(&nested_cfg).unwrap();
+    symlink(&secret, &nested_cfg).unwrap();
+    let denied = run_mise(
+        &proj,
+        &[
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22.14.0",
+            "--scope",
+            "project",
+        ],
+    );
+    assert!(
+        !denied.status.success(),
+        "cross-layer symlink must be rejected:\n{}",
+        text(&denied)
+    );
+    assert_eq!(
+        fs::read_to_string(&secret).unwrap(),
+        "[tools]\nnode = \"22.14.0\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&global_cfg).unwrap(),
+        "[tools]\nnode = \"20.11.0\"\n"
+    );
+}

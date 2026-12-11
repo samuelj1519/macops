@@ -1,0 +1,521 @@
+//! 应用列表、选择、详情、预览与原生交付。
+
+use crate::claude_plugin::Context;
+use crate::cli::{self, AppCommand as AC, ObjectArgs};
+use crate::mise::{self, Class, Install, MiseError, Request, World, claude::ID};
+use crate::native_app::{self, Action, Inventory, Snapshot, execution::Launch};
+use crate::object::{ObjectKey, Selector};
+use crate::terminal::operation::{self as op, OutputFormat};
+use crate::terminal::picker::{self, ActionItem};
+use crate::terminal::presentation::{self as ui, PanelLine};
+use crate::{agent, claude_install, claude_ranges::Ranges, dispatch, output};
+use std::{env, fs, io, io::Write as _, path::Path, process::ExitCode, sync::Arc};
+
+pub(crate) use crate::util::exit_code;
+
+const COLS: &[&str] = &["名称", "管理器", "版本", "状态", "范围", "标识"];
+const OUT: &[&str] = &["管理器", "标识", "范围", "状态"];
+type Opt<'a> = Option<&'a str>;
+type IoCode = io::Result<ExitCode>;
+type ClaudeRes = Result<Option<Arc<mise::claude::ClaudeInstall>>, MiseError>;
+type MiseView = (Option<mise::Session>, World, Option<MiseError>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Show,
+    Install,
+    Upgrade(bool),
+    Unuse,
+    Uninstall,
+}
+impl Verb {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Upgrade(_) => "upgrade",
+            Self::Unuse => "unuse",
+            Self::Uninstall => "uninstall",
+            _ => "查看",
+        }
+    }
+}
+#[derive(Clone)]
+enum Item {
+    Req(Request),
+    Inst(Install, bool),
+    Nat(Arc<Snapshot>, usize),
+    Claude(Arc<mise::claude::ClaudeInstall>),
+}
+impl Item {
+    fn key(&self) -> &ObjectKey {
+        match self {
+            Self::Req(r) => &r.0,
+            Self::Inst(r, _) => &r.key,
+            Self::Nat(s, i) => &s.records[*i].key,
+            Self::Claude(c) => &c.0,
+        }
+    }
+    fn fields(&self) -> ([String; 6], Option<String>) {
+        let (key, mut ex) = (self.key(), None);
+        let (name, ver, st, sc): (&str, &str, &str, String) = match self {
+            Self::Req(r) => {
+                let note = r.note();
+                let i = usize::from(r.3) * 2 + usize::from(note.is_empty());
+                ex = (!note.is_empty()).then(|| note.into());
+                let st = ["只读", "候选", "生效", "生效"][i];
+                let sc = format!("{} {}", r.2.label(), key.scope);
+                ("Node", &r.1, st, sc)
+            }
+            Self::Inst(i, ok) => {
+                ex = (!*ok).then(|| "mise 配置待核验。".into());
+                let st = ["仅安装", "已安装"][usize::from(*ok)];
+                let sc = format!("安装 {}", i.canonical.display());
+                ("Node", &i.version, st, sc)
+            }
+            Self::Nat(s, idx) => {
+                let (rec, lim) = (&s.records[*idx], s.listing_limit(*idx));
+                ex = lim.map(str::to_owned);
+                let grp = rec.group.as_deref().and_then(Path::file_name);
+                let fb = || key.scope.clone();
+                let sc = grp.map_or_else(fb, |x| format!("组 {}", x.to_string_lossy()));
+                let st = ["已安装", "仅查看"][usize::from(lim.is_some())];
+                (&rec.name, &rec.version, st, sc)
+            }
+            Self::Claude(c) => {
+                let st = ["仅声明", "已安装"][usize::from(c.4.is_some())];
+                ("Claude Code", &c.3, st, key.scope.clone())
+            }
+        };
+        let (m, i) = (key.manager.clone(), key.id.clone());
+        ([name.into(), m, ver.into(), st.into(), sc, i], ex)
+    }
+    fn out_row(&self) -> Vec<String> {
+        let ([name, mgr, ver, st, sc, id], _) = self.fields();
+        vec![mgr, id, sc, format!("{name} · {ver} · {st}")]
+    }
+    fn notes(&self, ok: bool) -> Vec<String> {
+        let ([name, mgr, ver, st, sc, id], ex) = self.fields();
+        let st = if ok { st } else { format!("{st} · 仅查看") };
+        let mut out = vec![format!("{name} {ver}")];
+        let fs = [("状态", st), ("来源", mgr), ("标识", id), ("范围", sc)];
+        out.extend(picker::field_notes(&fs));
+        out.extend(ex);
+        out
+    }
+}
+pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode {
+    let (tty, ctx) = (ui::tty(), (caller, project));
+    if cmd.is_none() && tty {
+        return browse(ctx);
+    }
+    let (arg, verb, prev, mode) = match cmd {
+        None => (None, Verb::Show, false, 0u8),
+        Some(AC::List(a)) => (Some(a), Verb::Show, false, 0),
+        Some(AC::Show(a)) => (Some(a), Verb::Show, false, 1),
+        Some(AC::Install(w)) => (Some(&w.args), Verb::Install, w.preview, 0),
+        Some(AC::Upgrade { latest, write: w }) => {
+            (Some(&w.args), Verb::Upgrade(*latest), w.preview, 1)
+        }
+        Some(AC::Unuse(w)) => (Some(&w.args), Verb::Unuse, w.preview, 0),
+        Some(AC::Uninstall(w)) => (Some(&w.args), Verb::Uninstall, w.preview, 2),
+        Some(AC::Pin(w)) => (Some(&w.args), Verb::Show, w.preview, 2),
+    };
+    let raw = arg.map_or_else(ObjectArgs::default, cli::TargetArgs::resolve);
+    // CE-C2: ONLY recognize mise agents when manager is None or Some("mise").
+    let owned = if mode > 0 && raw.manager.as_deref().is_none_or(|m| m == "mise") {
+        match mise::agents::recognize(&raw, mode == 2) {
+            Ok(s) => s,
+            Err(r) => return stop(&r),
+        }
+    } else {
+        raw
+    };
+    if matches!(cmd, Some(AC::Pin(_))) {
+        return claude_install::pin(&owned, prev);
+    }
+    if let Some(res) = route_agent(cmd, &owned, verb, (prev, tty), ctx) {
+        return res;
+    }
+    let (mgr, id, sc) = owned.parts();
+    if let Some(m) = mgr
+        && !matches!(m, "mise" | "homebrew" | "npm" | "pnpm")
+    {
+        return stop(&format!("管理器 {m} 尚未接入。"));
+    }
+    if verb == Verb::Install {
+        return match (mgr, id, sc) {
+            (Some("mise"), _, _) => stop("首次安装入口适用于 Homebrew、npm 和 pnpm。"),
+            (Some(m), Some(id), Some(s)) => Inventory::install_direct(m, id, s, prev),
+            _ => stop("请指定 --manager、--id 和 --scope。"),
+        };
+    }
+    match (verb, mgr, id) {
+        (v, _, None) if v != Verb::Show && !tty => return stop("请用 --id 指定应用。"),
+        (Verb::Unuse, Some(x), _) if x != "mise" => return stop("unuse 仅用于去掉 mise 请求。"),
+        (Verb::Upgrade(_), Some("mise"), _) => return stop("mise 升级请直接用 mise upgrade。"),
+        _ => {}
+    }
+    let list = matches!(cmd, None | Some(AC::List(_)));
+    let cl = verb == Verb::Show
+        && mgr.is_none_or(|x| x == "mise")
+        && id.is_none_or(|x| x == ID)
+        && sc.is_none_or(|x| x == "global");
+    if cl && id == Some(ID) {
+        return open_claude(ctx, tty && !list);
+    }
+    let (view, sel) = (
+        load_view(ctx, mgr, cl, verb == Verb::Show),
+        Selector::new(mgr, id, sc),
+    );
+    dispatch(&view, verb, sel, (prev, tty, list), ctx)
+}
+type Flags = (bool, bool);
+fn route_agent(
+    c: Option<&AC>,
+    s: &ObjectArgs,
+    v: Verb,
+    f: Flags,
+    ctx: Context<'_>,
+) -> Option<IoCode> {
+    let ((pv, tty), (mgr, id, sc)) = (f, s.parts());
+    let (is_m, may_m) = (mgr == Some("mise"), mgr.is_none_or(|m| m == "mise"));
+    let man = id.and_then(mise::agents::managed);
+    match v {
+        Verb::Show if may_m && sc.is_none_or(|x| x == "global") => {
+            let sp = man.filter(|x| x.id != ID)?;
+            let is_show = tty && matches!(c, Some(AC::Show(_)));
+            Some(agent::show_application(sp, is_show, ctx))
+        }
+        Verb::Upgrade(lat)
+            if (is_m && (man.is_some() || id.is_none())) || (may_m && id == Some(ID)) =>
+        {
+            Some(if lat {
+                stop("mise upgrade 由原生配置决定目标版本。")
+            } else if man.is_some_and(|x| x.id != ID) {
+                mise::agents::deliver(s, false, pv)
+            } else {
+                claude_install::run(mise::claude::Action::Upgrade, s, pv)
+            })
+        }
+        Verb::Uninstall if is_m => {
+            mise::agents::managed(id?.rsplit_once('@')?.0)?;
+            Some(mise::agents::deliver(s, true, pv))
+        }
+        _ => None,
+    }
+}
+struct View(MiseView, Inventory, Option<ClaudeRes>);
+fn load_view(ctx: Context<'_>, mgr: Opt<'_>, cl: bool, list: bool) -> View {
+    std::thread::scope(|s| {
+        let want_n = mgr.is_none_or(|m| m != "mise");
+        let nj = want_n.then(|| s.spawn(move || Inventory::scan(mgr)));
+        let cj = cl.then(|| s.spawn(|| mise::open(None)?.claude().map(|v| v.map(Arc::new))));
+        let (mut ses, mut err, mut world) = (None, None, World::empty());
+        if mgr.is_none_or(|m| m == "mise") {
+            let mut go = || -> Result<_, MiseError> {
+                let e_cwd = |e| MiseError::Text(format!("工作目录错误：{e}"));
+                let cwd = env::current_dir().map_err(e_cwd)?;
+                let x = mise::open(mise::resolve(&cwd, ctx.0, ctx.1, true)?.as_deref())?;
+                match x.discover() {
+                    Ok(w) => Ok((x, w)),
+                    Err(e) => {
+                        if list {
+                            world.3 = x.installed_without_config();
+                        }
+                        Err(e)
+                    }
+                }
+            };
+            match go() {
+                Ok((x, w)) => (ses, world) = (Some(x), w),
+                Err(e) => err = Some(e),
+            }
+        }
+        let inv = nj.and_then(|j| j.join().ok()).unwrap_or_default();
+        View((ses, world, err), inv, cj.and_then(|j| j.join().ok()))
+    })
+}
+fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
+    let (mut out, id) = (Vec::new(), sel.id.filter(|i| *i != "node"));
+    let sc_ok = |cls: Option<Class>, p: &Path| match (sel.scope, cls) {
+        (None, _)
+        | (Some("project"), Some(Class::Project))
+        | (Some("global"), Some(Class::Global))
+        | (Some("system"), Some(Class::System)) => true,
+        (Some("project" | "global" | "system"), _) => false,
+        (Some(s), _) => fs::canonicalize(s).unwrap_or_else(|_| s.into()) == p,
+    };
+    let ok =
+        |k: &ObjectKey| sel.manager.is_none_or(|m| m == k.manager) && id.is_none_or(|x| x == k.id);
+    for r in &v.0.1.2 {
+        let hit = sel
+            .scope
+            .is_some_and(|x| Path::new(&r.0.scope) == Path::new(x))
+            || sc_ok(Some(r.2), &r.4);
+        out.extend((ok(&r.0) && hit).then(|| Item::Req(r.clone())));
+    }
+    for i in &v.0.1.3 {
+        let keep = ok(&i.key) && sc_ok(None, &i.canonical);
+        out.extend(keep.then(|| Item::Inst(i.clone(), v.0.0.is_some())));
+    }
+    if let Some(Ok(Some(c))) = &v.2 {
+        out.push(Item::Claude(Arc::clone(c)));
+    }
+    let nat =
+        v.1.rows(sel.id, sel.scope)
+            .into_iter()
+            .map(|(s, i)| Item::Nat(s, i));
+    out.extend(nat);
+    out
+}
+pub(crate) fn claude_err(e: &MiseError) -> io::Result<()> {
+    let msg = output::sanitize(&claude_install::reason(e), false);
+    let line = format!("Claude Code · mise · {ID} · global · 待核验 · {msg}");
+    writeln!(io::stderr(), "{line}")
+}
+fn print_notices(v: &View) -> io::Result<()> {
+    if cli::output_format() != OutputFormat::Text {
+        return Ok(());
+    }
+    if let Some(Err(e)) = &v.2 {
+        claude_err(e)?;
+    }
+    if matches!(v.2, Some(Err(_) | Ok(None))) {
+        Ranges::discover().print()?;
+    }
+    if let Some(e) = &v.0.2 {
+        let msg = format!("mise · 配置待核验 · {}", claude_install::reason(e));
+        let _ = stop(&msg);
+    }
+    for n in &v.1.notices {
+        let _ = stop(&format!("{} · 待核验 · {}", n.0.name(), n.1));
+    }
+    Ok(())
+}
+fn query_notices(v: &View) -> Vec<(String, String)> {
+    let mut out: Vec<_> =
+        v.0.2
+            .iter()
+            .map(|e| ("mise".into(), claude_install::reason(e)))
+            .collect();
+    let pend = v.1.notices.iter().filter(|n| n.2 && !n.3);
+    out.extend(pend.map(|n| (n.0.name().into(), n.1.clone())));
+    out
+}
+fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCode {
+    if let Item::Nat(snap, idx) = item {
+        let act = match verb {
+            Verb::Upgrade(latest) => Action::Upgrade { latest },
+            Verb::Uninstall => Action::Uninstall,
+            _ => return stop("没有对应的原生写入动作"),
+        };
+        return match native_app::Plan::for_record(snap, *idx, act) {
+            Ok(p) => v.1.deliver(verb.title(), &p, prev, pause),
+            Err(m) => stop(&m),
+        };
+    }
+    let Some(ses) = &v.0.0 else {
+        return stop("mise 来源待核验。");
+    };
+    let world = &v.0.1;
+    let plan = match match (verb, item) {
+        (Verb::Unuse, Item::Req(r)) => match world.cd_for(r.2) {
+            Some(cd) => mise::unuse_plan(&cd, r),
+            None => return stop("没有项目目录。"),
+        },
+        (Verb::Uninstall, Item::Inst(i, true)) => {
+            mise::uninstall_plan(world.0.as_ref().unwrap_or(&world.1), i, &world.3)
+        }
+        _ => return stop("没有对应的写入动作。"),
+    } {
+        Ok(p) => p,
+        Err(e) => return adapt(e),
+    };
+    let mut launch = Launch::direct("mise");
+    let ek: &[&str] = if plan.0 == world.1 {
+        let val = plan.0.as_os_str().into();
+        launch.env.insert("MISE_CEILING_PATHS".into(), val);
+        &["MISE_CEILING_PATHS"]
+    } else {
+        &[]
+    };
+    let head = (verb.title(), item.key(), "由 mise 执行配置变更。");
+    let oper = dispatch::Operation::new(head, (&launch, &plan.0, &plan.1), (false, ek));
+    let err = |e: MiseError| claude_install::reason(&e);
+    let chk = || ses.recheck(&plan).map_err(err);
+    let rd = || {
+        let rm = ses.read_removed(&plan).map_err(err)?;
+        let idx = usize::from(verb == Verb::Unuse) * 2 + usize::from(rm);
+        let msg = ["该安装仍在", "该安装已移除", "该请求仍在", "该请求已去掉"][idx];
+        Ok((rm, msg.into()))
+    };
+    let (code, ver) = oper.run_plan(prev, chk, Some(&rd))?;
+    if pause {
+        op::return_if_needed(ver.unwrap_or(prev))?;
+    }
+    Ok(code)
+}
+type Fl3 = (bool, bool, bool);
+fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) -> IoCode {
+    let ((prev, tty, list), mut items) = (fl, view_items(v, sel));
+    let avail = v.0.0.is_some()
+        || !v.0.1.3.is_empty()
+        || v.1.available()
+        || matches!(v.2, Some(Ok(Some(_))));
+    if list || (verb == Verb::Show && sel.id.is_none() && sel.scope.is_none()) {
+        print_notices(v)?;
+        return if avail {
+            print_world(&v.0.1, &items)
+        } else {
+            Ok(ExitCode::FAILURE)
+        };
+    }
+    items.retain(|it| match verb {
+        Verb::Upgrade(_) => matches!(it, Item::Nat(..)),
+        Verb::Unuse => matches!(it, Item::Req(_)),
+        Verb::Uninstall => !matches!(it, Item::Req(_)),
+        _ => true,
+    });
+    if items.is_empty() {
+        print_notices(v)?;
+        return stop("没有可核实的匹配对象。可查询 mo app list。");
+    }
+    let abs = sel.manager.is_some() && sel.scope.is_some_and(|s| Path::new(s).is_absolute());
+    let pend = (v.0.2.is_some() && verb == Verb::Uninstall) || v.1.notices.iter().any(|n| n.2);
+    let one = items.len() == 1 && (verb == Verb::Show || (!pend || abs) && sel.id.is_some());
+    let chosen = if one {
+        if !tty || !matches!(items.first(), Some(Item::Claude(_))) {
+            print_notices(v)?;
+        }
+        items.pop()
+    } else if !tty {
+        print_notices(v)?;
+        let fmt = |i: &Item| format!("{}  {}", i.out_row().join("  "), i.key().flags());
+        let joined = items.iter().map(fmt).collect::<Vec<_>>().join("\n");
+        return stop(&format!("对象不明确：\n{joined}\n可查询：mo app list"));
+    } else {
+        let rows: Vec<Vec<String>> = items.iter().map(|i| i.fields().0.into()).collect();
+        let ns = query_notices(v);
+        picker::rows_with_notices(COLS, &rows, &ns, "多个对象", 0)?.map(|i| items[i].clone())
+    };
+    let Some(item) = chosen else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    if verb == Verb::Show {
+        if matches!(item, Item::Claude(_)) {
+            return open_claude(ctx, tty);
+        }
+        let has = !actions_for(&v.0.1, &item).is_empty();
+        let ls: Vec<_> = item.notes(has).into_iter().map(PanelLine::Item).collect();
+        return op::panel("详情", &ls).map(|()| ExitCode::SUCCESS);
+    }
+    exec_item(v, verb, &item, prev, false)
+}
+fn browse(ctx: Context<'_>) -> IoCode {
+    let (mut v, mut sel) = (load_view(ctx, None, true, true), None);
+    loop {
+        let (items, notices) = (view_items(&v, Selector::default()), query_notices(&v));
+        if items.is_empty() && notices.is_empty() {
+            return print_world(&v.0.1, &items);
+        }
+        let eq = |it: &Item| Some(it.key()) == sel.as_ref();
+        let pos = items.iter().position(eq).unwrap_or(0);
+        let rows: Vec<Vec<String>> = items.iter().map(|i| i.fields().0.into()).collect();
+        let Some(idx) = picker::rows_with_notices(COLS, &rows, &notices, "应用", pos)? else {
+            let ok = v.0.0.is_some() || v.1.available() || !items.is_empty();
+            return Ok([ExitCode::FAILURE, ExitCode::SUCCESS][usize::from(ok)]);
+        };
+        sel = Some(items[idx].key().clone());
+        match &items[idx] {
+            Item::Claude(_) => {
+                let _ = open_claude(ctx, true)?;
+                v = load_view(ctx, None, true, true);
+            }
+            other => {
+                let acts = actions_for(&v.0.1, other);
+                let dock: Vec<_> = acts.iter().map(|(_, a)| a.clone()).collect();
+                let notes = other.notes(!acts.is_empty());
+                if let Some(ai) = picker::dock(&notes, &dock, "详情")? {
+                    let _ = exec_item(&v, acts[ai].0, other, false, true)?;
+                    v = load_view(ctx, None, true, true);
+                }
+            }
+        }
+    }
+}
+fn open_claude(ctx: Context<'_>, tty: bool) -> IoCode {
+    if tty && let Some(spec) = mise::agents::managed(ID) {
+        return agent::show_application(spec, true, ctx);
+    }
+    let facts = mise::open(None).and_then(|x| x.claude());
+    let ranges = Ranges::discover();
+    match &facts {
+        Ok(f) => claude_install::print(f.as_ref())?,
+        Err(e) => claude_err(e)?,
+    }
+    ranges.print()?;
+    let fail = facts.is_err() && ranges.rows.is_empty();
+    Ok([ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(fail)])
+}
+fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
+    let key = item.key();
+    let mk = |vb: Verb, ch: char, dng: bool| {
+        let cmd = format!("{} {} {}", key.manager, vb.title(), key.id);
+        let act = ActionItem::new(vb.title()).key(ch).preview(cmd);
+        (vb, if dng { act.danger() } else { act })
+    };
+    let uniq = |v: &str| {
+        let hit = |x: &&Install| x.installed && x.version == v;
+        world.3.iter().filter(hit).count() == 1
+    };
+    match item {
+        Item::Req(r) if r.note().is_empty() => vec![mk(Verb::Unuse, 'U', true)],
+        Item::Inst(i, true) if i.installed && uniq(&i.version) => {
+            vec![mk(Verb::Uninstall, 'x', true)]
+        }
+        Item::Nat(s, idx) if s.listing_limit(*idx).is_none() => {
+            vec![
+                mk(Verb::Upgrade(false), 'u', false),
+                mk(Verb::Uninstall, 'x', true),
+            ]
+        }
+        _ => vec![],
+    }
+}
+fn print_world(w: &World, items: &[Item]) -> IoCode {
+    let rows: Vec<_> = items.iter().map(Item::out_row).collect();
+    if cli::output_format().emit(OUT, &rows)? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let dir = w.0.as_ref().unwrap_or(&w.1);
+    writeln!(io::stdout(), "目录 {}", dir.display())?;
+    let lim = ui::interactive().then(ui::table_width).unwrap_or(4096);
+    write!(io::stdout(), "{}", ui::table(OUT, &rows, lim))?;
+    for item in items {
+        if let Item::Req(r) = item
+            && (r.2 == Class::Unknown || r.6.is_some())
+        {
+            writeln!(io::stdout(), "{} · {}", r.0.scope, r.note())?;
+        }
+        if matches!(item, Item::Claude(_)) {
+            Ranges::discover().print()?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+pub(crate) fn stop(reason: &str) -> IoCode {
+    op::error(&format!("mo · {}", output::sanitize(reason, true)))?;
+    Ok(ExitCode::FAILURE)
+}
+pub(crate) fn adapt(error: MiseError) -> IoCode {
+    match error {
+        MiseError::Text(m) => stop(&m),
+        MiseError::Native(out) => {
+            op::query_output("mise", &out)?;
+            let _ = stop("查询未完成。来源待核验。");
+            let c = [exit_code(out.status), ExitCode::FAILURE][usize::from(out.status.success())];
+            Ok(c)
+        }
+        MiseError::NotFound => stop("找不到 mise。可查询：command -v mise"),
+        MiseError::Start(e) => stop(&format!("启动失败：{e}")),
+    }
+}

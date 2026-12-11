@@ -1,0 +1,208 @@
+//! 终端 Agent 的 mise 安装清单与升级/卸载交付。
+
+use super::{Res, Session, claude, err, find_mise, unverified, valid_version, verified};
+use crate::catalog::{self, BuiltinAgent, UserAgent};
+use crate::native_app::execution::Launch;
+use crate::{app, claude_install, cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::{env, fs, io, process::ExitCode};
+
+pub(crate) type Installed = (String, claude::Program);
+pub(crate) type Inventory = BTreeMap<String, Vec<Installed>>;
+
+pub(crate) fn managed(id: &str) -> Option<&'static BuiltinAgent> {
+    catalog::builtin()
+        .ok()?
+        .agents
+        .iter()
+        .find(|s| s.id == id && s.mise_directory.is_some())
+}
+pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs, String> {
+    let ok_m = sel.manager.as_deref().is_none_or(|m| m == "mise");
+    let Some(tok) = sel.id.as_deref().filter(|_| ok_m) else {
+        return Ok(sel.clone());
+    };
+    let agents = &catalog::builtin().map_err(str::to_owned)?.agents;
+    let hit = |s: &BuiltinAgent, t: &str| {
+        s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
+    };
+    let (name, ver) = match tok.rsplit_once('@') {
+        Some((n, v)) if versioned && !v.is_empty() && agents.iter().any(|s| hit(s, n)) => {
+            (n, Some(v))
+        }
+        _ => (tok, None),
+    };
+    let hits: Vec<_> = agents.iter().filter(|s| hit(s, name)).collect();
+    let [spec] = hits.as_slice() else {
+        if hits.is_empty() {
+            return Ok(sel.clone());
+        }
+        let xs: Vec<_> = hits
+            .iter()
+            .map(|s| format!("{} · {}", s.name, s.id))
+            .collect();
+        return Err(format!("目标对应多个终端 Agent。\n{}", xs.join("\n")));
+    };
+    let mut out = sel.clone();
+    out.id = Some(ver.map_or_else(|| spec.id.clone(), |v| format!("{}@{v}", spec.id)));
+    if spec.mise_directory.is_some() {
+        out.manager.get_or_insert_with(|| "mise".into());
+        out.scope.get_or_insert_with(|| "global".into());
+    }
+    Ok(out)
+}
+pub(crate) fn launcher(exe: &str) -> Option<PathBuf> {
+    let raw = env::var_os("PATH")?;
+    let exec = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0);
+    env::split_paths(&raw)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(exe))
+        .find(exec)
+}
+fn scan_one(p: &Path, version: String, exe: &str) -> Option<Installed> {
+    if !valid_version(&version)
+        || p.symlink_metadata().ok()?.is_symlink()
+        || p.canonicalize().ok().as_deref() != Some(p)
+    {
+        return None;
+    }
+    let dirs = [p.join("bin"), p.to_path_buf(), p.join("node_modules/.bin")];
+    let can = dirs
+        .into_iter()
+        .filter_map(|d| d.join(exe).canonicalize().ok());
+    let prog = can
+        .filter(|c| c.starts_with(p))
+        .find_map(|c| claude::Program::at(&c).ok())?;
+    Some((version, prog))
+}
+impl Session {
+    pub(crate) fn agent_inventory(&self, users: &[UserAgent]) -> Res<Inventory> {
+        let (installs, mut inv) = (self.4.join("installs"), Inventory::new());
+        for spec in &catalog::builtin().map_err(err)?.agents {
+            let Some(dir) = spec.mise_directory.as_deref() else {
+                continue;
+            };
+            let mut rows = Vec::new();
+            for e in fs::read_dir(installs.join(dir))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if let Ok(v) = e.file_name().into_string()
+                    && let Some(r) = scan_one(&e.path(), v, &spec.executable)
+                {
+                    rows.push(r);
+                }
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            inv.insert(spec.id.clone(), rows);
+        }
+        let um: Vec<_> = users
+            .iter()
+            .filter_map(|u| Some((u.mise_id.as_deref()?, u.executable.as_str())))
+            .collect();
+        if !um.is_empty() {
+            let val = self.json(&["--no-config", "ls", "--installed", "--json"])?;
+            let map = val
+                .as_object()
+                .ok_or_else(|| unverified("安装清单格式待核验"))?;
+            for (id, exe) in um {
+                let mut rows = Vec::new();
+                let list = map.get(id).and_then(serde_json::Value::as_array);
+                for r in list.into_iter().flatten() {
+                    if let (Some(true), Some(ver), Some(ip)) = (
+                        r["installed"].as_bool(),
+                        r["version"].as_str(),
+                        r["install_path"].as_str(),
+                    ) {
+                        let p = Path::new(ip);
+                        if p.parent().and_then(Path::parent) == Some(installs.as_path())
+                            && p.file_name() == Some(OsStr::new(ver))
+                            && let Some(item) = scan_one(p, ver.into(), exe)
+                        {
+                            rows.push(item);
+                        }
+                    }
+                }
+                inv.insert(id.to_owned(), rows);
+            }
+        }
+        Ok(inv)
+    }
+}
+pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::Result<ExitCode> {
+    let Some(id) = sel.id.as_deref() else {
+        return app::stop("请指定 mise 的完整工具标识。");
+    };
+    if sel.manager.as_deref() != Some("mise") || sel.scope.as_deref() != Some("global") {
+        return app::stop("请指定 --manager mise 和 --scope global。");
+    }
+    let (tool, ver) = if uninstall {
+        let Some((t, v)) = id.rsplit_once('@') else {
+            return app::stop("卸载需要完整工具标识及版本。");
+        };
+        (t, Some(v))
+    } else {
+        (id, None)
+    };
+    let Some(spec) = managed(tool) else {
+        return app::stop("该工具没有可定点的 mise 安装。");
+    };
+    let vers = |rs: &[Installed]| {
+        rs.iter()
+            .map(|r| r.0.as_str())
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let (s, bin, before, vstr) = match (|| -> Res<_> {
+        let (s, bin) = (super::open(None)?, claude::Program::at(&find_mise()?)?);
+        let before = s.agent_inventory(&[])?;
+        let known = before.get(&spec.id).map_or(&[][..], Vec::as_slice);
+        let ok =
+            !known.is_empty() && ver.is_none_or(|v| known.iter().filter(|r| r.0 == v).count() == 1);
+        verified(ok, "选中的程序或完整版本已无法核实")?;
+        let vstr = vers(known);
+        Ok((s, bin, before, vstr))
+    })() {
+        Ok(v) => v,
+        Err(e) => return app::adapt(e),
+    };
+    let mut args = vec!["--cd".into(), crate::util::disp(&s.1)];
+    let (action, impact) = if let Some(v) = ver {
+        args.extend([
+            "--no-config".into(),
+            "uninstall".into(),
+            format!("{}@{v}", spec.id),
+        ]);
+        ("卸载", "仅删除所选版本，保留 mise 配置声明。")
+    } else {
+        args.extend(["upgrade".into(), "--global".into(), spec.id.clone()]);
+        ("升级", "按 mise 的全局或系统请求升级该工具。")
+    };
+    let key = ObjectKey::new("mise", &spec.id, "global");
+    let pair = (OsString::from("MISE_CEILING_PATHS"), s.0.clone().into());
+    let launch = Launch::with_env(s.2.clone(), BTreeMap::from([pair]));
+    let op = Operation::new(
+        (action, &key, impact),
+        (&launch, &s.1, &args),
+        (false, &["MISE_CEILING_PATHS"]),
+    );
+    let check = || {
+        let ok = find_mise().is_ok_and(|p| p == s.2)
+            && claude::Program::at(&s.2).is_ok_and(|p| p == bin)
+            && s.agent_inventory(&[])
+                .is_ok_and(|a| a.get(&spec.id) == before.get(&spec.id));
+        crate::util::ok_or(ok, "预览后的 mise 程序或安装记录已变化")
+    };
+    let read = || {
+        let after = s
+            .agent_inventory(&[])
+            .map_err(|e| claude_install::reason(&e))?;
+        let cur = vers(after.get(&spec.id).map_or(&[][..], Vec::as_slice));
+        Ok((cur != vstr, if cur.is_empty() { "无".into() } else { cur }))
+    };
+    op.exec(preview, check, read)
+}
