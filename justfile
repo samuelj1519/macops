@@ -16,13 +16,17 @@ test:
     cargo test --workspace --all-targets --all-features --locked
     cargo test --workspace --doc --all-features --locked
 
+# Check architecture boundaries, LOC budgets, and locale hygiene.
+health:
+    python3 -B tools/check_health.py
+
 # Run public-source hygiene and tooling script tests.
 public-source:
     python3 -B tools/check_public_source.py
     python3 -B -m unittest discover -s tools/tests -v
 
 # Full local verification matching CI checks.
-ci: check test public-source
+ci: check test health public-source
 
 # Run native host and PTY acceptance tests (requires local tools).
 native:

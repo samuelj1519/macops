@@ -124,12 +124,17 @@ pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn manifest_dir() -> PathBuf {
+    env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
+}
+
 /// Compiles `tests/fixtures/step6-plugin.c` ONCE per test binary and caches it.
 pub fn step6_plugin_binary() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let out = env::temp_dir().join(format!("mo-cached-step6-plugin-{}", std::process::id()));
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/step6-plugin.c");
+        let src = manifest_dir().join("tests/fixtures/step6-plugin.c");
         let status = Command::new("/usr/bin/clang")
             .args(["-O1", "-o"])
             .arg(&out)
@@ -206,7 +211,7 @@ pub fn interrupt_foreground(command: &Command, at: InterruptAt<'_>, exit_code: i
         InterruptAt::Running(ready) => ("running", ready),
         InterruptAt::Prompt(ready) => ("prompt", ready),
     };
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-interrupt.py");
+    let script = manifest_dir().join("tests/fixtures/native-interrupt.py");
     let mut driver = Command::new("/usr/bin/python3");
     driver.env_clear();
     for (key, value) in command.get_envs() {

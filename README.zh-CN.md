@@ -136,7 +136,8 @@ mo lang en                   # 切回默认英文
 ```sh
 just check          # 快速内循环：rustfmt 检查与严格 Clippy（-D warnings）
 just test           # 全目标快速测试：单元、属性、状态机不变量、离线契约与文档测试
-just ci             # 本地完整 CI 门禁：check + test + 公开源码与工具脚本测试
+just health         # 架构边界、代码行数预算、workspace lint 继承与双语词表检查
+just ci             # 本地完整 CI 门禁：check + test + health + 公开源码与工具脚本测试
 just deny           # 依赖漏洞、禁止项、许可证与来源审计（cargo-deny）
 just native         # 本机真实宿主与 PTY 验收测试（#[ignore = "native"]）
 just release        # 构建优化后的 release 二进制

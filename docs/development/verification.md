@@ -30,8 +30,9 @@ The repository uses [`justfile`](../../justfile) as the shared entrypoint for de
 | --- | --- |
 | `just check` | Fast inner loop: formatting check and strict Clippy (`--all-targets --all-features --locked -- -D warnings`). |
 | `just test` | All-target fast tests (unit, property, formal invariants, `i18n.rs` catalog guards, and business contracts) plus doc tests. |
+| `just health` | Architecture boundaries, LOC budgets, workspace lint inheritance, and locale reachability (`tools/check_health.py`). |
 | `just public-source` | Public-source sanitization and sensitive-file checks, plus `tools/tests/` script tests (including `test_docs.py` for Markdown relative links and bilingual mirror parity). |
-| `just ci` | Full local gate matching GitHub Actions `checks` (`check` + `test` + `public-source`). |
+| `just ci` | Full local gate matching GitHub Actions `checks` (`check` + `test` + `health` + `public-source`). |
 | `just deny` | Audit dependencies for advisories, bans, license allowlists, and sources via `cargo-deny`. |
 | `just native` | Run local real-host and PTY acceptance tests marked `#[ignore = "native"]`. |
 | `just release` | Build the size-optimized release binary with `--locked`. |

@@ -36,14 +36,52 @@ def findings(name, lines):
             yield number, "literal account path"
 
 
+NON_GIT_SKIP_DIRS = {".git", "target", ".worktrees", "__pycache__"}
+
+
+def list_source_files():
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        probe = None
+    if probe is not None and probe.returncode == 0:
+        root = Path(probe.stdout.strip())
+        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).split(b"\0")
+        deleted = set(subprocess.check_output(
+            ["git", "ls-files", "--deleted", "-z"], cwd=root
+        ).split(b"\0"))
+        names = sorted({os.fsdecode(path) for path in files if path and path not in deleted})
+        return root, names
+
+    root = Path(__file__).resolve().parent.parent
+    names = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        kept_dirs = []
+        for dirname in sorted(dirnames):
+            if dirname in NON_GIT_SKIP_DIRS:
+                continue
+            candidate = Path(dirpath, dirname)
+            if candidate.is_symlink():
+                names.append(candidate.relative_to(root).as_posix())
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+        for filename in sorted(filenames):
+            if filename == ".DS_Store" or filename.endswith(".pyc"):
+                continue
+            rel = Path(dirpath, filename).relative_to(root).as_posix()
+            names.append(rel)
+    return root, sorted(names)
+
+
 def main():
-    root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
-    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).split(b"\0")
-    deleted = set(subprocess.check_output(
-        ["git", "ls-files", "--deleted", "-z"], cwd=root
-    ).split(b"\0"))
+    root, names = list_source_files()
     failed = False
-    for name in sorted({os.fsdecode(path) for path in files if path and path not in deleted}):
+    for name in names:
         path = root / name
         if (
             path.is_symlink()

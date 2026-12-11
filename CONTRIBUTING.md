@@ -19,7 +19,8 @@ The [`justfile`](justfile) defines the unified verification entry points (when `
 just fmt            # Format all workspace Rust code
 just check          # Fast inner loop: rustfmt --check + strict Clippy (-D warnings)
 just test           # All workspace unit, property, contract, and doc tests
-just ci             # Full local CI gate: check + test + public-source & tools tests
+just health         # Architecture boundaries, LOC budgets, and locale hygiene
+just ci             # Full local CI gate: check + test + health + public-source & tools tests
 just deny           # Dependency advisories, bans, licenses, and sources audit
 just native         # Real local host and PTY acceptance tests (#[ignore = "native"])
 ```
@@ -31,7 +32,7 @@ See [Verification & Acceptance](docs/development/verification.md) for the comple
 - **Native-first boundaries**: Do not introduce a shadow install database, copy native payloads, directly edit native tool configs, or read/write `~/.local/state/macops` or `~/.cursor`.
 - **Workspace lints**: Workspace crates inherit `[lints] workspace = true` from root [`Cargo.toml`](Cargo.toml). Do not weaken `[workspace.lints]` (`unsafe_code = "forbid"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`) or add `#[allow(...)]` without `reason = "..."`.
 - **Dependencies**: Declare shared external crates in root `[workspace.dependencies]` and run `just deny` after any dependency change. Do not add an async runtime or `ratatui`.
-- **Codebase budget**: Keep production Rust code compact (`<= 10,500` lines total, target `<= 600` lines per file).
+- **Codebase budget**: Keep production Rust code compact (`<= 13,000` lines total, `<= 600` lines per file; enforced by `tools/check_health.py`).
 - **Bug fixes**: Every bug fix must add a regression test (property test or contract test) that fails without the fix.
 
 ## Updating or Adding a Locale

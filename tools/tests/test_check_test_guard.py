@@ -1,0 +1,164 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check_test_guard import check_diff, is_guarded_test_path
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _init_repo(root: Path) -> None:
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "test@example.com")
+    _git(root, "config", "user.name", "Test User")
+    rs_test = root / "crates" / "app" / "tests" / "cli.rs"
+    rs_test.parent.mkdir(parents=True)
+    rs_test.write_text(
+        "#[test]\nfn one() {\n    assert_eq!(1, 1);\n}\n\n"
+        "#[test]\nfn two() {\n    assert!(true);\n}\n",
+        encoding="utf-8",
+    )
+    py_test = root / "tools" / "tests" / "test_sample.py"
+    py_test.parent.mkdir(parents=True)
+    py_test.write_text(
+        "import unittest\n\nclass T(unittest.TestCase):\n"
+        "    def test_a(self):\n        self.assertEqual(1, 1)\n",
+        encoding="utf-8",
+    )
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "init")
+
+
+class CheckTestGuardTests(unittest.TestCase):
+    def test_recognizes_rust_and_python_test_paths(self):
+        self.assertEqual(is_guarded_test_path("crates/app/tests/cli.rs"), "rust")
+        self.assertEqual(is_guarded_test_path("crates/app/tests/unit/i18n.rs"), "rust")
+        self.assertEqual(is_guarded_test_path("crates/app/src/dispatch/tests.rs"), "rust")
+        self.assertEqual(is_guarded_test_path("crates/app/src/native_app/cask_tests.rs"), "rust")
+        self.assertEqual(is_guarded_test_path("tools/tests/test_docs.py"), "python")
+        self.assertIsNone(is_guarded_test_path("crates/app/src/cli.rs"))
+        self.assertIsNone(is_guarded_test_path("tools/check_health.py"))
+
+    def test_allows_adding_tests_and_assertions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            rs_test = root / "crates/app/tests/cli.rs"
+            rs_test.write_text(
+                rs_test.read_text(encoding="utf-8")
+                + '\n#[test]\n#[ignore = "native"]\nfn three() {\n    assert_ne!(1, 2);\n}\n',
+                encoding="utf-8",
+            )
+            violations, checked = check_diff(root, base="HEAD")
+            self.assertEqual(checked, 1)
+            self.assertEqual(violations, [])
+
+    def test_blocks_non_native_ignore_and_commented_out_assertions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            rs_test = root / "crates/app/tests/cli.rs"
+            rs_test.write_text(
+                '#[test]\n#[ignore = "flaky"]\nfn one() {\n    // assert_eq!(1, 1);\n}\n\n'
+                "#[test]\nfn two() {\n    /* assert!(true); */\n}\n",
+                encoding="utf-8",
+            )
+            py_test = root / "tools/tests/test_sample.py"
+            py_test.write_text(
+                "import unittest\nfrom unittest import skip\n\nclass T(unittest.TestCase):\n"
+                "    @skip('temporarily disabled')\n"
+                "    def test_a(self):\n        # self.assertEqual(1, 1)\n        self.skipTest('nope')\n",
+                encoding="utf-8",
+            )
+            violations, checked = check_diff(root, base="HEAD")
+            self.assertEqual(checked, 2)
+            joined = "\n".join(violations)
+            self.assertIn('#[ignore = "flaky"]', joined)
+            self.assertIn("assertion count decreased (2 -> 0)", joined)
+            self.assertIn("@skip('temporarily disabled')", joined)
+            self.assertIn("self.skipTest('nope')", joined)
+            self.assertIn("assertion count decreased (1 -> 0)", joined)
+
+    def test_blocks_unwiring_cfg_test_module_in_prod_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            src = root / "crates" / "app" / "src" / "lib.rs"
+            src.parent.mkdir(parents=True)
+            src.write_text(
+                '#[cfg(test)]\n#[path = "../tests/unit/i18n.rs"]\nmod i18n_tests;\n',
+                encoding="utf-8",
+            )
+            _git(root, "add", "crates/app/src/lib.rs")
+            _git(root, "commit", "-q", "-m", "wire test mod")
+
+            src.write_text("// test module unwired\n", encoding="utf-8")
+            violations, _ = check_diff(root, base="HEAD")
+            self.assertIn("#[cfg(test)] wiring count decreased (1 -> 0)", "\n".join(violations))
+
+    def test_blocks_rust_test_deletion_skip_and_assertion_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            rs_test = root / "crates/app/tests/cli.rs"
+            rs_test.write_text(
+                "#[test]\n#[ignore]\nfn one() {\n    let _ = 1;\n}\n",
+                encoding="utf-8",
+            )
+            violations, checked = check_diff(root, base="HEAD")
+            self.assertEqual(checked, 1)
+            joined = "\n".join(violations)
+            self.assertIn("added test skip/disable directive", joined)
+            self.assertIn("test count decreased (2 -> 1)", joined)
+            self.assertIn("assertion count decreased (2 -> 0)", joined)
+
+    def test_blocks_deleting_guarded_file_and_python_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / "crates/app/tests/cli.rs").unlink()
+            py_test = root / "tools/tests/test_sample.py"
+            py_test.write_text(
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    @unittest.skip('flaky')\n"
+                "    def test_a(self):\n        self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
+            violations, checked = check_diff(root, base="HEAD")
+            self.assertEqual(checked, 2)
+            joined = "\n".join(violations)
+            self.assertIn("guarded rust test file deleted", joined)
+            self.assertIn("added test skip/disable directive", joined)
+
+    def test_supports_staged_mode_and_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            rs_test = root / "crates/app/tests/cli.rs"
+            rs_test.write_text("#[test]\nfn one() {\n    assert_eq!(1, 1);\n}\n", encoding="utf-8")
+            _git(root, "add", "crates/app/tests/cli.rs")
+
+            violations, _ = check_diff(root, staged=True)
+            self.assertTrue(violations)
+
+            allow = root / ".devnorm" / "test-guard-allow.txt"
+            allow.parent.mkdir()
+            allow.write_text("# documented spec migration\ncrates/app/tests/cli.rs\n", encoding="utf-8")
+            violations_allowed, checked_allowed = check_diff(root, staged=True, allow_file=allow)
+            self.assertEqual(violations_allowed, [])
+            self.assertEqual(checked_allowed, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

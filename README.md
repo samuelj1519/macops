@@ -136,7 +136,8 @@ Tasks are unified through [`justfile`](justfile) (if `just` is not installed, ru
 ```sh
 just check          # Fast inner loop: rustfmt check + strict Clippy (-D warnings)
 just test           # Full fast suite: unit, property, state-machine invariants, offline contracts, doctests
-just ci             # Local CI gate: check + test + public-source hygiene & tool tests
+just health         # Architecture boundaries, LOC budgets, lint inheritance, and locale hygiene
+just ci             # Local CI gate: check + test + health + public-source hygiene & tool tests
 just deny           # Dependency advisories, bans, licenses, and source audit (cargo-deny)
 just native         # Local real-host and PTY acceptance tests (#[ignore = "native"])
 just release        # Build the optimized release binary

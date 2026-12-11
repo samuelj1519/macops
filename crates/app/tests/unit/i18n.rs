@@ -1,7 +1,12 @@
 use crate::i18n::{self, Lang, Source};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
+
+fn manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
+}
 
 fn placeholders(s: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -88,7 +93,7 @@ fn lang_resolution_follows_flag_env_config_default_precedence() {
 fn all_static_i18n_keys_in_source_exist_in_en_catalog() {
     let (en_raw, _) = i18n::raw_catalogs();
     let en = i18n::parse_catalog(en_raw);
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_root = manifest_dir().join("src");
     let mut stack = vec![src_root];
     let mut missing = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -129,7 +134,7 @@ fn all_static_i18n_keys_in_source_exist_in_en_catalog() {
 
 #[test]
 fn production_sources_contain_no_hardcoded_cjk_literals() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_root = manifest_dir().join("src");
     let mut stack = vec![src_root];
     let mut offenders = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -197,7 +202,7 @@ fn every_locale_key_is_referenced_in_production_source_or_cli_tree() {
     let mut cli_keys = BTreeSet::new();
     collect_cli(&Cli::command(), &[], true, &mut cli_keys);
 
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_root = manifest_dir().join("src");
     let mut stack = vec![src_root];
     let mut all_src = String::new();
     while let Some(dir) = stack.pop() {

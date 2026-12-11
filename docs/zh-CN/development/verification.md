@@ -30,8 +30,9 @@
 | --- | --- |
 | `just check` | 快速内循环：格式检查与严格 Clippy（`--all-targets --all-features --locked -- -D warnings`）。 |
 | `just test` | 全目标快速测试（单元、属性、形式化不变量、`i18n.rs` 双语语料守卫和业务契约）与文档测试。 |
+| `just health` | 架构边界、代码行数预算、workspace lint 继承与双语词表可达性检查（`tools/check_health.py`）。 |
 | `just public-source` | 公开源码脱敏与敏感文件检查，以及 `tools/tests/` 工具脚本测试（含 `test_docs.py` Markdown 相对链接与双语镜像校验）。 |
-| `just ci` | 与 GitHub Actions `checks` 对齐的完整本地门禁（`check` + `test` + `public-source`）。 |
+| `just ci` | 与 GitHub Actions `checks` 对齐的完整本地门禁（`check` + `test` + `health` + `public-source`）。 |
 | `just deny` | 使用 `cargo-deny` 审计依赖安全通告、禁止项、许可证白名单与来源。 |
 | `just native` | 运行标记为 `#[ignore = "native"]` 的本机真实宿主与 PTY 验收测试。 |
 | `just release` | 以 `--locked` 构建启用体积优化的 release 二进制。 |

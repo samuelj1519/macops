@@ -20,7 +20,7 @@
 
 编辑前先确认仓库、分支、已有改动、任务范围、授权和项目规范。保留其他人的工作，并遵循范围内的 AGENTS.md。若有 CONTRIBUTING.md，维护前先读。
 
-使用 `justfile` 作为统一验证入口（无 `just` 时直接运行 `justfile` 中列出的对应 `cargo` 命令）：编辑内循环走 `just check`（格式与严格 Clippy），完成改动前走 `just ci`（格式、严格 Clippy、全目标快速测试与公开源码/工具脚本检查），依赖变更走 `just deny`，本机真实宿主与 PTY 对照走 `just native`。保留现有测试和断言；每修复一个缺陷须补充对应属性测试或契约回归，属性测试使用真实随机生成并能捕获变异（见[安全红线契约](docs/zh-CN/development/verification.md#安全红线契约)）。规格变化导致测试迁移时，先标明受影响的行为和替换保护。`config apply` 已按单文件边界验收。不要在只改文档的任务里改测试或代码。
+DevNorm 门禁由 `.devnorm/config.json` 与 `dn gate <commit|push>` 驱动（离线且不依赖 `just`），本地 `pre-commit`/`pre-push` hooks 通过 `dn init` 安装；`justfile` 提供等价人工快捷入口：内循环 `just check`，完整门禁 `just ci`（含 `tools/check_health.py`、`tools/check_public_source.py` 与 `tools/tests`），依赖变更 `just deny`，本机真实宿主与 PTY 对照 `just native`（手动，不进隔离 CI）。保留现有测试和断言（CI 通过 `tools/check_test_guard.py` 守护 Rust/Python 测试不被削弱，`.sh` 脚本由 `tools/tests/test_install.py` 行为覆盖）；每修复一个缺陷须补充对应属性测试或契约回归，属性测试使用真实随机生成并能捕获变异（见[安全红线契约](docs/zh-CN/development/verification.md#安全红线契约)）。规格变化导致测试迁移时，先标明受影响的行为和替换保护。`config apply` 已按单文件边界验收。不要在只改文档的任务里改测试或代码。
 
 工作区成员通过 `[lints] workspace = true` 继承根 `Cargo.toml` 的 lint 策略，共享外部依赖统一声明在根 `[workspace.dependencies]`；不得削弱 `[workspace.lints]` 或添加无 `reason = "..."` 的 `#[allow(...)]`。依赖、许可证白名单、安装、提交、集成、远程操作、发布和真实数据，都按该任务的授权执行。使用常规 hooks；降低质量门槛或改写历史须得到明确批准。
 

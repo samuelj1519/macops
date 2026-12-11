@@ -24,6 +24,7 @@ jobs:
         run: test "$(uname -m)" = arm64
       - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
@@ -37,6 +38,30 @@ jobs:
         env:
           CARGO_NET_OFFLINE: 'true'
           RUSTUP_AUTO_INSTALL: '0'
+      - name: Run test-guard against test weakening
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              BASE="$(git rev-parse HEAD^1)"
+            else
+              BASE="$PR_BASE"
+            fi
+            if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+              echo "test-guard: unable to resolve PR base commit: ${BASE}" >&2
+              exit 1
+            fi
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE="$(git rev-parse HEAD~1)"
+          else
+            exit 0
+          fi
+          python3 -B tools/check_test_guard.py --base "$BASE" --head HEAD
 
   audit:
     runs-on: ubuntu-latest

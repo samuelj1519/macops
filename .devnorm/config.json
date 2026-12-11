@@ -13,7 +13,12 @@
     "-D",
     "warnings"
   ],
-  "fullCmd": ["just", "ci"],
+  "fullCmd": [
+    "sh",
+    "-eu",
+    "-c",
+    "cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings && cargo test --workspace --all-targets --all-features --locked --offline && cargo test --workspace --doc --all-features --locked --offline && python3 -B tools/check_health.py && python3 -B tools/check_public_source.py && python3 -B -m unittest discover -s tools/tests -p 'test_*.py'"
+  ],
   "healthCmds": [
     {
       "name": "architecture-boundaries-and-budget",
