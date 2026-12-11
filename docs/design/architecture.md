@@ -27,7 +27,7 @@ flowchart LR
 Both interactive users and scripts identify a concrete item with `ObjectKey { manager, id, scope }`. `scope` may be global, project, a config directory, or an install path; configuration and Claude plugins extend these fields rather than inventing private per-entry keys.
 
 - Node may appear in both Homebrew and mise simultaneously, distinguished by manager, version, and install path.
-- Claude Code is one mise-managed binary plus multiple configuration directories. The install key is `mise`, `aqua:anthropics/claude-code`, global; a specific profile adds its config directory such as `~/.claude-kimi` (see [Claude Code Instances](claude-code-instances.md)).
+- Claude Code uses the single mise-managed binary (`mise`, `aqua:anthropics/claude-code`, global) and the single official `~/.claude` configuration directory (see [Claude Code Scope](claude-code-instances.md)).
 - Homebrew IDs include formula/cask kind and package name, with prefix and install location in scope. npm and pnpm preserve full package names (including `@scope/name`) with the active npm prefix or pnpm global root in scope.
 - Configuration keys use `chezmoi`, the relative target path, and the active `destDir`.
 - User-level skills use `~/.agents/skills`, project-level skills use the repository's `.agents/skills`, and host-private roots are used only for explicit host pack operations. Plugin scopes carry host config directory and plugin layer.
@@ -77,7 +77,7 @@ User-supplied targets and identifiers are placed in fixed positional slots or af
 
 UI copy, help output, and diagnostics support runtime localization backed by TOML locale tables embedded in the binary (`crates/app/locales/en.toml` and `crates/app/locales/zh-CN.toml`), defaulting to English (`en`).
 
-At startup, language is resolved once in order: `--lang` > `MO_LANG` > `~/.config/macops/config.toml` (or `$XDG_CONFIG_HOME/macops/config.toml` when `XDG_CONFIG_HOME` is an absolute path) > default `en`. `mo lang set` refuses to write through symlinks and updates `lang` atomically via a temporary file without touching any other native tool's config.
+At startup, language is resolved once in order: `--lang` > `MO_LANG` > `~/.config/macops/config.toml` (or `$XDG_CONFIG_HOME/macops/config.toml` when `XDG_CONFIG_HOME` is an absolute path) > default `en`. `mo lang <en|zh>` refuses to write through symlinks and updates `lang` atomically via a temporary file without touching any other native tool's config.
 
 ## Dependencies and Runtime
 

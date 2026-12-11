@@ -2,7 +2,7 @@
 
 use crate::native_app::execution::Launch;
 use crate::terminal::{self, operation as op, presentation::PanelLine};
-use crate::{app, claude_install, i18n, mise, object::ObjectKey, output::sanitize, util};
+use crate::{app, i18n, mise, object::ObjectKey, output::sanitize, util};
 use std::io::{self, IsTerminal as _, Write as _};
 use std::os::unix::{fs::MetadataExt as _, fs::PermissionsExt as _, process::ExitStatusExt as _};
 use std::path::{Component, Path, PathBuf};
@@ -68,7 +68,7 @@ pub(crate) fn cwd(caller: Option<&str>, project: Option<&str>) -> Res<Identity> 
     let cur = env::current_dir().map_err(|e| e.to_string())?;
     let found = mise::resolve(&cur, caller, project, true);
     let dir = found
-        .map_err(|e| claude_install::reason(&e))?
+        .map_err(|e| mise::claude::reason(&e))?
         .ok_or_else(|| i18n::t("dispatch.cwd_unverified").to_owned())?;
     Identity::directory(&dir)
 }

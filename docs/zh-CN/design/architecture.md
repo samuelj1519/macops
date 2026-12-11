@@ -27,7 +27,7 @@ flowchart LR
 用户和脚本指定「这一份对象」的键是 `ObjectKey { manager, id, scope }`。范围可以是全局、项目、配置目录或安装路径；配置和 Claude 插件在这组字段上扩展范围，不另造私有键。
 
 - Node 可同时出现在 Homebrew 和 mise 中，按管理器、版本和安装路径区分。
-- Claude Code 是一份由 mise 管理的二进制加多套配置目录。安装的键是 `mise`、`aqua:anthropics/claude-code`、全局；某一套配置再加上配置目录，如 `~/.claude-kimi`。见 [Claude Code 实例](claude-code-instances.md)。
+- Claude Code 使用单一 mise 托管二进制（键为 `mise`、`aqua:anthropics/claude-code`、全局）与单一官方 `~/.claude` 配置目录。见 [Claude Code 实例与配置范围](claude-code-instances.md)。
 - Homebrew 的标识含 formula/cask 类型和包名，范围带前缀及安装位置。npm、pnpm 保留完整包名（含 `@scope/name`），范围指向实际 npm prefix 或 pnpm 全局根。
 - 配置的键是 `chezmoi`、相对目标路径和实际 `destDir`。
 - 技能的用户级范围是 `~/.agents/skills`，项目级是仓库的 `.agents/skills`；宿主私有根只用于显式选择宿主的整包操作。插件的范围带宿主配置目录和作用层。
@@ -77,7 +77,7 @@ JSON 用 `serde_json`、TOML 用 `toml`、frontmatter 用 `serde` 派生结构�
 
 界面文案、帮助与错误提示支持运行时本地化，语言包以 TOML 文件嵌入二进制（`crates/app/locales/en.toml` 与 `crates/app/locales/zh-CN.toml`），默认语言为英文（`en`）。
 
-启动时按 `--lang` > `MO_LANG` > `~/.config/macops/config.toml`（若 `XDG_CONFIG_HOME` 为绝对路径则使用 `$XDG_CONFIG_HOME/macops/config.toml`）> 默认 `en` 解析一次并缓存于进程状态。`mo lang set` 在写入前拒绝符号链接路径，并通过临时文件原子替换更新 `lang` 项，不改写其他原生工具配置。
+启动时按 `--lang` > `MO_LANG` > `~/.config/macops/config.toml`（若 `XDG_CONFIG_HOME` 为绝对路径则使用 `$XDG_CONFIG_HOME/macops/config.toml`）> 默认 `en` 解析一次并缓存于进程状态。`mo lang <en|zh>` 在写入前拒绝符号链接路径，并通过临时文件原子替换更新 `lang` 项，不改写其他原生工具配置。
 
 ## 依赖与运行时
 

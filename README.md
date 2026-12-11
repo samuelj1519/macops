@@ -18,17 +18,16 @@ English | [简体中文](README.zh-CN.md)
 
 ## Capabilities
 
-| Entry | Managed Objects | Native Sources / Tools | Aliases |
-| --- | --- | --- | --- |
-| `mo app` | Language runtimes and CLI apps | Homebrew, npm, pnpm, mise | — |
-| `mo agent` | Terminal agent installs and Claude Code config profiles | mise, `chezmoi` | — |
-| `mo skill` | Individual skills (default user or project `.agents/skills`) | `gh skill`, Vercel Skills CLI, local `.agents` | `mo cap skill` |
-| `mo pack` | Skill capability packs (shared root or host-private root) | `gh skill`, Vercel Skills CLI | `mo cap pack` |
-| `mo plugin` | Claude Code and Codex plugins | `claude plugin`, `codex plugin` | `mo agent plugin` |
-| `mo market` | Claude Code and Codex plugin marketplaces | `claude plugin`, `codex plugin` | `mo agent marketplace` |
-| `mo config` | `chezmoi`-managed file inspection, edit, single-file apply, re-add | `chezmoi` | — |
-| `mo lang` | Display language inspection and persistence (`en` / `zh-CN`) | `~/.config/macops/config.toml` | — |
-| `mo tldr` | Offline usage summary for any subcommand | Built-in command tree | — |
+| Entry | Managed Objects | Native Sources / Tools |
+| --- | --- | --- |
+| `mo app` | Language runtimes and CLI apps | Homebrew, npm, pnpm, mise |
+| `mo agent` | Terminal agent installs and official Claude Code (`~/.claude`) | mise, `chezmoi` |
+| `mo skill` | Individual skills (default user or project `.agents/skills`), invocation mode & symlink doctor | `gh skill`, Vercel Skills CLI, local `.agents` |
+| `mo pack` | Skill capability packs (shared root or explicit single-host root) | `gh skill`, Vercel Skills CLI |
+| `mo plugin` | Claude Code (`~/.claude`) and Codex (`~/.codex`) plugins | `claude plugin`, `codex plugin`, `~/.codex/config.toml` |
+| `mo market` | Claude Code and Codex plugin marketplaces | `claude plugin`, `codex plugin` |
+| `mo config` | `chezmoi`-managed file inspection, edit, single-file apply, re-add | `chezmoi` |
+| `mo lang` | Display language inspection and persistence (`en` / `zh-CN`) | `~/.config/macops/config.toml` |
 
 ## Installation
 
@@ -61,28 +60,31 @@ Run `mo` with no arguments to open the inline interactive menu (`/` fuzzy filter
 
 ```sh
 mo                                              # Open the inline interactive menu
-mo app list                                     # List Homebrew / npm / pnpm / mise apps side by side
-mo agent list                                   # List terminal agents and Claude Code profiles
-mo skill list                                   # List skills, sources, and install roots
-mo pack list                                    # List installed capability packs
-mo plugin list --manager codex-plugin           # List Codex plugins
-mo market list --manager codex-plugin           # List Codex plugin marketplaces
-mo config list                                  # List chezmoi-managed files and current diffs
-mo tldr pack                                    # Print offline usage for `pack`
+mo app ls                                       # List Homebrew / npm / pnpm / mise apps side by side
+mo agent ls                                     # List terminal agents and official Claude Code
+mo skill ls                                     # List skills, sources, mode (auto/manual), and install roots
+mo skill doctor                                 # Check for dangling symlinks in ~/.claude/skills
+mo pack ls                                      # List installed capability packs
+mo plugin ls                                    # List Claude Code and Codex plugins together
+mo market ls                                    # List Claude Code and Codex plugin marketplaces together
+mo config ls                                    # List chezmoi-managed files and current diffs
+mo pack --help                                  # Print offline usage for `pack`
 ```
 
 ### Preview, Scripting, and Structured Output
 
 - **Preview without executing**: Append `--preview` to any write command to print the semantic native command and scope without running the underlying tool.
-- **Unambiguous non-interactive targeting**: Pass `--manager`, `--id`, and `--scope` (target path for `config`; `--profile` and `--plugin-scope` for Claude plugins). When non-interactive input is ambiguous, `mo` exits with code `3` and prints concrete candidates.
+- **Unambiguous non-interactive targeting**: Pass `--manager`, `--id`, and `--scope` (target path for `config`; `--host claude|codex` and `--layer user|project|local` for plugins). When non-interactive input is ambiguous, `mo` exits with code `3` and prints concrete candidates.
+- **Short verbs**: Common subcommands accept short aliases (`ls`, `add`, `update`, `rm`) alongside `list`, `install`, `upgrade`, and `uninstall`.
 - **Machine-readable output**: Lists, details, and previews support `--json` and `--format tsv` (data on stdout, diagnostics on stderr).
 
 ```sh
-mo config diff ~/.claude-kimi/settings.json
-mo config apply ~/.claude-kimi/settings.json --preview
-mo pack install mattpocock/skills --profile claude-kimi --preview
-mo app list --json
-mo app list --format tsv
+mo config diff ~/.claude/settings.json
+mo config apply ~/.claude/settings.json --preview
+mo pack install mattpocock/skills --host claude --preview
+mo skill ls --mode auto --json
+mo plugin ls --host codex --json
+mo app ls --format tsv
 ```
 
 ## Language & Configuration
@@ -98,10 +100,10 @@ Manage the saved preference with `mo lang`:
 
 ```sh
 mo lang                      # Show active language, resolution source, and config path
-mo lang show --json          # Inspect language state as JSON
-mo lang set zh --preview     # Preview writing `lang = "zh-CN"` to config.toml
-mo lang set zh               # Switch default language to Simplified Chinese
-mo lang set en               # Switch default language back to English
+mo lang --json               # Inspect language state as JSON
+mo lang zh --preview         # Preview writing `lang = "zh-CN"` to config.toml
+mo lang zh                   # Switch default language to Simplified Chinese
+mo lang en                   # Switch default language back to English
 ```
 
 Setting `NO_COLOR` to any non-empty value disables ANSI colors while keeping the same layout and semantic symbols (`NO_COLOR=""` has no effect).
@@ -111,7 +113,7 @@ Setting `NO_COLOR` to any non-empty value disables ANSI colors while keeping the
 - **Single-file `config apply`**: `mo config apply` must target a single file inside the actual `chezmoi` `destDir`. Empty targets, directories, or full-tree `apply` are refused before launch with exit code `4`.
 - **Distinct mise verbs**: `unuse` (remove a config request) and `uninstall` (remove an installed version) remain separate actions; same-named tools across managers are shown side by side and never silently merged.
 - **No flag injection**: User targets and identifiers are passed as positional values or after `--` so native tools never parse them as options.
-- **Strict scope isolation**: Claude Code profiles (including `claude-kimi`, `claude-mi`, etc.) never scan `~/.agents/skills`; `mo` never reads `~/.cursor` and never reads or writes the legacy `~/.local/state/macops` directory.
+- **Strict scope isolation**: Claude Code (official `~/.claude`) never scans `~/.agents/skills`; `mo` never reads `~/.cursor` and never reads or writes the legacy `~/.local/state/macops` directory.
 
 | Exit Code | Meaning |
 | --- | --- |

@@ -21,7 +21,7 @@ UI copy is resolved once at startup from `--lang`, `MO_LANG`, and `~/.config/mac
 | Detail | Two-column field/value layout with wrapped long values and continuous scrolling; capability pack detail hoists source and root directory once and aligns members in columns below (two-column alignment when version/status differs, multi-column on wide screens otherwise); action dock at bottom |
 | Matrix | Symbol matrix for skills x agents or plugins x Claude profiles, with an evidence line beneath the focused cell |
 
-The main menu is a loop: pressing `Esc` inside any entry steps back layer by layer until returning to the main menu, where you can enter another view; only `q` on the root menu or `Ctrl+C` exits `mo`. Headers display breadcrumbs such as `mo › Plugins › claude-kimi › superpowers@official`.
+The main menu is a loop: pressing `Esc` inside any entry steps back layer by layer until returning to the main menu, where you can enter another view; only `q` on the root menu or `Ctrl+C` exits `mo`. Headers display breadcrumbs such as `mo › Plugins › claude › superpowers@official`.
 
 | Key | Behavior |
 | --- | --- |

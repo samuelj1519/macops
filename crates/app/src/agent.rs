@@ -1,25 +1,20 @@
-//! Entry points for terminal agents, Claude Code profiles, plugins, and marketplaces.
+//! Entry points for terminal agents and official Claude Code lifecycle.
 
 use crate::catalog::{self, BuiltinAgent};
-use crate::claude_plugin::{self, Action as PAct, Context, MANAGER, Plugin};
-use crate::claude_ranges::{Range, Ranges, profile_name_matches};
-use crate::cli::{self, AgentCommand as AC, AgentMarkets as AM, AgentPlugins as AP};
-use crate::cli::{ObjectArgs, PluginArgs};
+use crate::cli::{self, AgentCommand as AC, ObjectArgs, PluginHost};
 use crate::i18n::{t, tf};
-use crate::marketplace::{self, Action as MAct, Host};
-use crate::mise::claude::{Action as CAct, ID};
+use crate::mise::claude::{self as claude_install, Action as CAct, ID};
 use crate::mise::{self, agents as inst};
+use crate::plugin::{self, Context, claude as claude_plugin, market::Action as MAct};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::{operation as op, presentation::tty};
-use crate::{app, claude_drift, claude_install, codex_plugin, config, dispatch, output, util};
+use crate::{app, config, dispatch, output, util};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::{env, process::ExitCode};
+use std::process::ExitCode;
 
 type Opt<'a> = Option<&'a str>;
 type IoCode = io::Result<ExitCode>;
-type RangeRes = io::Result<Result<Range, ExitCode>>;
-type ReqRes<'a> = io::Result<Result<(Range, &'a str, &'a str), ExitCode>>;
 type Sp = Option<&'static BuiltinAgent>;
 type Tool<'a> = (&'a str, &'a str, Sp, &'a [inst::Installed], Option<PathBuf>);
 
@@ -28,8 +23,6 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
     match cmd {
         None | Some(AC::List) => show_agents(cmd.is_none() && is_tty, ctx),
         Some(AC::Show(s)) => show_named(s.name.as_deref(), &s.selector, is_tty, ctx),
-        Some(AC::Plugin(s)) => run_plugins(s.c.as_ref(), caller, project),
-        Some(AC::Marketplace(s)) => run_markets(s.c.as_ref(), caller, project),
         Some(AC::Upgrade(w) | AC::Uninstall(w) | AC::Pin(w)) => {
             let ver = !matches!(cmd, Some(AC::Upgrade(_)));
             let sel = match inst::recognize(&w.args.resolve(), ver) {
@@ -61,227 +54,44 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         }
     }
 }
-pub(crate) fn cap_claude_range(sc: Opt<'_>, is_tty: bool) -> RangeRes {
-    resolve_range(&Ranges::discover(), None, sc, is_tty)
-}
 fn show_named(name: Opt<'_>, sel: &ObjectArgs, is_tty: bool, ctx: Context<'_>) -> IoCode {
-    let (ranges, (mgr, id, sc)) = (Ranges::discover(), sel.parts());
-    // CE-E8: preserve user-supplied --manager / --scope.
-    let mut spec = id.and_then(inst::managed).filter(|s| s.id != ID);
-    let hit_p = |r: &Range, n: &str| profile_name_matches(&r.name, n) || r.dir == Path::new(n);
-    if let (None, None, Some(n)) = (spec, id, name)
-        && !ranges.rows.iter().any(|r| hit_p(r, n))
-    {
-        spec = match inst::recognize(&sel.with_target(Some(n)), false) {
-            Ok(s) => s.id.as_deref().and_then(inst::managed),
-            Err(r) => return app::stop(&r),
-        };
+    let (mgr, id, sc) = sel.parts();
+    let mut spec = id.and_then(inst::managed);
+    if spec.is_none() && id.is_none() {
+        if let Some(n) = name {
+            spec = match inst::recognize(&sel.with_target(Some(n)), false) {
+                Ok(s) => s.id.as_deref().and_then(inst::managed),
+                Err(r) => return app::stop(&r),
+            };
+        } else {
+            spec = inst::managed(ID);
+        }
     }
     if let Some(s) = spec {
+        if s.id == ID {
+            let dir = match claude_plugin::config_dir(sc) {
+                Ok(d) => d,
+                Err(_) if sc == Some("global") => match claude_plugin::config_dir(None) {
+                    Ok(d) => d,
+                    Err(e) => return app::stop(&e),
+                },
+                Err(r) => return app::stop(&r),
+            };
+            if mgr.is_some_and(|x| x != "mise") {
+                return app::stop(t("agent.err.claude_scope"));
+            }
+            if is_tty {
+                return show_application(s, true, ctx);
+            }
+            return detail(&dir, true).map(|()| ExitCode::SUCCESS);
+        }
         return if mgr.is_none_or(|x| x == "mise") && sc.is_none_or(|s| s == "global") {
             show_application(s, is_tty, ctx)
         } else {
             app::stop(t("agent.err.agent_scope"))
         };
     }
-    if mgr.is_some_and(|x| x != "mise") || id.is_some_and(|i| i != ID) {
-        return app::stop(t("agent.err.claude_scope"));
-    }
-    match resolve_range(&ranges, name, sc, is_tty)? {
-        Ok(r) => detail(&r, ctx, is_tty, true).map(|()| ExitCode::SUCCESS),
-        Err(c) => Ok(c),
-    }
-}
-fn claude_req<'a>(sel: &'a ObjectArgs, lay: Opt<'a>, def: Opt<'a>, ctx: Context<'_>) -> ReqRes<'a> {
-    let Some(layer @ ("user" | "project" | "local")) = lay.or(def) else {
-        return app::stop(t("agent.err.plugin_scope")).map(Err);
-    };
-    if layer != "user"
-        && let Err(r) = claude_plugin::project_root(ctx)
-    {
-        return app::stop(&r).map(Err);
-    }
-    let (ranges, is_tty) = (Ranges::discover(), tty());
-    if def.is_none() && !is_tty && sel.scope.is_none() {
-        let ls: Vec<_> = ranges.rows.iter().map(Range::label).collect();
-        return app::stop(&tf("agent.err.abs_scope", &[("scopes", &ls.join("\n"))])).map(Err);
-    }
-    let range = match resolve_range(&ranges, None, sel.scope.as_deref(), is_tty)? {
-        Ok(r) => r,
-        Err(c) => return Ok(Err(c)),
-    };
-    let Some(id) = sel.id.as_deref().filter(|i| claude_plugin::valid_id(i)) else {
-        return app::stop(t("agent.err.plugin_id")).map(Err);
-    };
-    Ok(Ok((range, layer, id)))
-}
-pub(crate) fn run_plugins(cmd: Option<&AP>, caller: Opt<'_>, project: Opt<'_>) -> IoCode {
-    let (ctx, is_tty) = ((caller, project), tty());
-    let (sel, layer, name, show) = match cmd {
-        None => (ObjectArgs::default(), None, None, false),
-        Some(AP::List { plugin_scope, sel }) => {
-            let (s, l, n) = (
-                sel.selector.clone(),
-                plugin_scope.as_deref(),
-                sel.name.as_deref(),
-            );
-            (s, l, n, false)
-        }
-        Some(AP::Show(t)) => (t.args.resolve(), t.plugin_scope.as_deref(), None, true),
-        Some(AP::Install(a)) => return write_plugin(a, PAct::Install, ctx),
-        Some(AP::Upgrade(a)) => return write_plugin(a, PAct::Update, ctx),
-        Some(AP::Uninstall(a)) => return write_plugin(a, PAct::Uninstall, ctx),
-        Some(AP::Enable(a)) => return write_plugin(a, PAct::Enable, ctx),
-        Some(AP::Disable(a)) => return write_plugin(a, PAct::Disable, ctx),
-    };
-    let mgr = sel.manager.as_deref();
-    if mgr == Some(codex_plugin::MANAGER) {
-        return if !show && layer.is_some() {
-            app::stop(t("agent.err.codex_plugin_scope"))
-        } else {
-            codex_plugin::view(&sel, show)
-        };
-    }
-    if show || (mgr == Some(MANAGER) && sel.id.is_some()) {
-        if mgr.is_some_and(|m| m != MANAGER) {
-            return app::stop(t("agent.err.plugin_host"));
-        }
-        return match claude_req(&sel, layer, Some("user"), ctx)? {
-            Ok((r, l, id)) => claude_drift::plugin(&r, l, id, ctx).map(|()| ExitCode::SUCCESS),
-            Err(c) => Ok(c),
-        };
-    }
-    if mgr.is_some_and(|m| m != MANAGER && m != "mise") {
-        return app::stop(t("agent.err.plugin_host"));
-    }
-    let range = match resolve_range(&Ranges::discover(), name, sel.scope.as_deref(), is_tty)? {
-        Ok(r) => r,
-        Err(c) => return Ok(c),
-    };
-    if is_tty {
-        return browse_plugins(&range, layer, ctx);
-    }
-    let res = match layer {
-        Some(l) => claude_plugin::scoped_list(&range, ctx, l),
-        None => claude_plugin::list(&range, ctx),
-    };
-    let (list, ro) = match res {
-        Ok(l) => l,
-        Err(e) => {
-            return app::stop(&tf(
-                "agent.err.plugin_query",
-                &[("range", &range.label()), ("err", &e)],
-            ));
-        }
-    };
-    let one = |p: &Plugin| {
-        vec![
-            range.name.clone(),
-            p.id.clone(),
-            p.scope.clone(),
-            pstate(p).into(),
-        ]
-    };
-    let rows: Vec<_> = list.iter().map(one).collect();
-    let hdr = [
-        t("agent.col.profile"),
-        t("agent.col.plugin"),
-        t("agent.col.scope"),
-        t("agent.col.status"),
-    ];
-    if cli::output_format().emit(&hdr, &rows)? {
-        return Ok(ExitCode::SUCCESS);
-    }
-    if layer.is_none() {
-        dispatch::print(&tf("agent.heading.plugins", &[("range", &range.label())]))?;
-    }
-    if let Some(p) = &ro {
-        dispatch::print(&tf(
-            "agent.heading.read_only",
-            &[("path", &p.display().to_string())],
-        ))?;
-    }
-    list.iter()
-        .try_for_each(|p| dispatch::print(&p.label(&range)))?;
-    Ok(ExitCode::SUCCESS)
-}
-fn write_plugin(args: &PluginArgs, act: PAct, ctx: Context<'_>) -> IoCode {
-    let mut sel = args.target.args.resolve();
-    let mgr = sel.manager.as_deref();
-    if mgr == Some(codex_plugin::MANAGER) {
-        if args.target.plugin_scope.is_some() || !matches!(act, PAct::Install | PAct::Uninstall) {
-            return app::stop(t("agent.err.codex_plugin_ops"));
-        }
-        if sel.scope.is_none() {
-            sel.scope = Some(match env::var("CODEX_HOME") {
-                Ok(h) => h,
-                Err(env::VarError::NotPresent) => match dispatch::home() {
-                    Ok(h) => util::disp(&h.path.join(".codex")),
-                    Err(r) => return app::stop(&r),
-                },
-                Err(_) => return app::stop(t("agent.err.codex_home_invalid")),
-            });
-        }
-        return codex_plugin::mutate(&sel, act == PAct::Uninstall, args.preview);
-    }
-    if mgr != Some(MANAGER) {
-        return app::stop(t("agent.err.plugin_manager"));
-    }
-    match claude_req(&sel, args.target.plugin_scope.as_deref(), None, ctx)? {
-        Ok((r, l, id)) => claude_plugin::write(&r, l, id, act, ctx, args.preview),
-        Err(c) => Ok(c),
-    }
-}
-pub(crate) fn run_markets(cmd: Option<&AM>, caller: Opt<'_>, project: Opt<'_>) -> IoCode {
-    let (ctx, empty) = ((caller, project), ObjectArgs::default());
-    let (sel, act, prev) = match cmd {
-        None => (&empty, MAct::List, false),
-        Some(AM::List(s)) => (s, MAct::List, false),
-        Some(AM::Add { source, write }) => (&write.selector, MAct::Add(source), write.preview),
-        Some(AM::Refresh(m)) => (&m.write.selector, MAct::Refresh(&m.name), m.write.preview),
-        Some(AM::Remove(m)) => (&m.write.selector, MAct::Remove(&m.name), m.write.preview),
-    };
-    let host = match sel.manager.as_deref() {
-        Some(m) if m == codex_plugin::MANAGER => Host::Codex,
-        Some(m) if m == MANAGER => Host::Claude,
-        None if tty() => {
-            let opts = [vec!["Claude Code".into()], vec!["Codex".into()]];
-            let Some(i) =
-                picker::choose_row(&[t("agent.col.host")], &opts, t("agent.title.choose_host"))?
-            else {
-                return Ok(ExitCode::SUCCESS);
-            };
-            [Host::Claude, Host::Codex][i]
-        }
-        _ => return app::stop(t("agent.err.market_host")),
-    };
-    marketplace::run(host, sel.scope.as_deref(), act, prev, ctx)
-}
-fn resolve_range(rs: &Ranges, name: Opt<'_>, sc: Opt<'_>, is_tty: bool) -> RangeRes {
-    rs.print_diagnostics()?;
-    let hit = |r: &&Range| {
-        name.is_none_or(|v| profile_name_matches(&r.name, v) || r.dir == Path::new(v))
-            && sc.is_none_or(|v| r.dir == Path::new(v))
-    };
-    let hits: Vec<_> = rs.rows.iter().filter(hit).collect();
-    match hits.as_slice() {
-        [r] => Ok(Ok((*r).clone())),
-        [] => app::stop(t("agent.err.no_claude_range")).map(Err),
-        _ if is_tty => {
-            let rows: Vec<_> = hits.iter().map(|r| r.cells()).collect();
-            let i =
-                picker::choose_named_row(&Range::headers(), &rows, t("agent.title.claude_dirs"))?;
-            Ok(i.map(|k| hits[k].clone()).ok_or(ExitCode::SUCCESS))
-        }
-        _ => {
-            let ls: Vec<_> = hits.iter().map(|r| r.label()).collect();
-            let msg = tf(
-                "agent.err.ambiguous_claude_range",
-                &[("scopes", &ls.join("\n"))],
-            );
-            app::stop(&msg).map(Err)
-        }
-    }
+    app::stop(t("agent.err.claude_scope"))
 }
 fn tool_cells(tool: &Tool<'_>) -> [String; 4] {
     let (vs, ln) = (tool.3, tool.4.as_ref());
@@ -310,20 +120,19 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
     let builtin = catalog::builtin().map_err(io::Error::other)?;
     let ((u_agents, u_notices), mut focus) = (catalog::user(builtin), None::<String>);
     loop {
-        let (cl_res, inv_res, ranges) = std::thread::scope(|s| {
+        let (cl_res, inv_res) = std::thread::scope(|s| {
             let c = (!is_tty).then(|| s.spawn(|| mise::open(None).and_then(|x| x.claude())));
-            let r = s.spawn(Ranges::discover);
             let inv = mise::open(None).and_then(|x| x.agent_inventory(&u_agents));
-            let rng = r.join().unwrap_or_else(|_| Ranges::discover());
-            (c.and_then(|j| j.join().ok()), inv, rng)
+            (c.and_then(|j| j.join().ok()), inv)
         });
+        let has_claude_dir = claude_plugin::config_dir(None).is_ok_and(|d| d.is_dir());
         let mut tools: Vec<Tool<'_>> = Vec::new();
-        let (empty, prof) = (inst::Inventory::new(), is_tty && !ranges.rows.is_empty());
+        let empty = inst::Inventory::new();
         let inv = inv_res.as_ref().unwrap_or(&empty);
         let mut push = |name, exe, id: Opt<'_>, sp| {
             let vs = id.and_then(|k| inv.get(k)).map_or_default(Vec::as_slice);
             let ln = inst::launcher(exe);
-            if !vs.is_empty() || ln.is_some() || (id == Some(ID) && prof) {
+            if !vs.is_empty() || ln.is_some() || (id == Some(ID) && has_claude_dir) {
                 tools.push((name, exe, sp, vs, ln));
             }
         };
@@ -355,7 +164,7 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
                 return Ok(ExitCode::SUCCESS);
             };
             focus = Some(tools[i].1.to_owned());
-            application_detail(&tools[i], &ranges, ctx)?;
+            application_detail(&tools[i], ctx)?;
             continue;
         }
         if cli::output_format().emit(&hdr, &rows)? {
@@ -381,8 +190,7 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
         }
         rows.iter()
             .try_for_each(|r| dispatch::print(&r.join(" · ")))?;
-        ranges.print()?;
-        let any = ok || !ranges.rows.is_empty() || !tools.is_empty();
+        let any = ok || !tools.is_empty();
         return Ok([ExitCode::FAILURE, ExitCode::SUCCESS][usize::from(any)]);
     }
 }
@@ -405,13 +213,24 @@ pub(crate) fn show_application(sp: &'static BuiltinAgent, tty: bool, ctx: Contex
         }
         return Ok(ExitCode::SUCCESS);
     }
-    application_detail(&tool, &Ranges::discover(), ctx).map(|()| ExitCode::SUCCESS)
+    application_detail(&tool, ctx).map(|()| ExitCode::SUCCESS)
 }
-fn application_detail(tool: &Tool<'_>, ranges: &Ranges, ctx: Context<'_>) -> io::Result<()> {
+fn application_detail(tool: &Tool<'_>, ctx: Context<'_>) -> io::Result<()> {
     let (mut keys, mut items) = (Vec::new(), Vec::new());
     let mut add = |k: u8, it| (keys.push(k), items.push(it));
+    let claude_dir = claude_plugin::config_dir(None).ok();
     if tool.2.is_some_and(|s| s.id == ID) {
-        add(0, ActionItem::new(t("agent.title.claude_dirs")).key('p'));
+        add(
+            0,
+            ActionItem::new(t("agent.action.installed_plugins")).key('p'),
+        );
+        add(5, ActionItem::new(t("agent.action.view_markets")).key('m'));
+        if claude_dir
+            .as_deref()
+            .is_some_and(|d| claude_plugin::settings_path(d).is_file())
+        {
+            add(6, ActionItem::new(t("agent.action.view_settings")).key('s'));
+        }
     } else if tool.2.is_some_and(|s| s.id == "aqua:openai/codex") {
         add(1, ActionItem::new(t("agent.action.view_plugins")).key('l'));
         add(2, ActionItem::new(t("agent.action.view_markets")).key('m'));
@@ -442,16 +261,21 @@ fn application_detail(tool: &Tool<'_>, ranges: &Ranges, ctx: Context<'_>) -> io:
     ]);
     while let Some(i) = picker::dock(&notes, &items, tool.0)? {
         match keys[i] {
-            0 => {
-                let rows: Vec<_> = ranges.rows.iter().map(Range::cells).collect();
-                let hdr = Range::headers();
-                let ttl = t("agent.title.claude_dirs");
-                while let Some(ri) = picker::choose_named_row(&hdr, &rows, ttl)? {
-                    detail(&ranges.rows[ri], ctx, true, false)?;
-                }
+            0 if let Some(d) = claude_dir.as_deref() => {
+                let _ = plugin::browse_claude(d, None, ctx)?;
             }
-            1 => drop(codex_plugin::view(&ObjectArgs::default(), false)?),
-            2 => drop(marketplace::run(Host::Codex, None, MAct::List, false, ctx)?),
+            5 => {
+                let _ = plugin::market::run(PluginHost::Claude, None, MAct::List, false, ctx)?;
+            }
+            6 if let Some(d) = claude_dir.as_deref() => {
+                let _ = config::open_range_settings(&claude_plugin::settings_path(d))?;
+            }
+            1 => {
+                let _ = plugin::codex::view(None, None, false)?;
+            }
+            2 => {
+                let _ = plugin::market::run(PluginHost::Codex, None, MAct::List, false, ctx)?;
+            }
             k @ (3 | 4) if let Some(s) = spec => {
                 let rm = k == 4;
                 let id = if rm {
@@ -483,111 +307,15 @@ fn application_detail(tool: &Tool<'_>, ranges: &Ranges, ctx: Context<'_>) -> io:
     }
     Ok(())
 }
-fn detail(range: &Range, ctx: Context<'_>, is_tty: bool, show_inst: bool) -> io::Result<()> {
-    if !is_tty {
-        dispatch::print(&range.line())?;
-        if show_inst && let Ok(f) = mise::open(None).and_then(|s| s.claude()) {
-            claude_install::print(f.as_ref())?;
-        }
-        if range.settings == Some(true) {
-            let q = util::quote(&util::disp(&range.settings_path()));
-            dispatch::print(&tf("agent.hint.config_show", &[("target", &q)]))?;
-        }
-        return Ok(());
+fn detail(dir: &Path, show_inst: bool) -> io::Result<()> {
+    dispatch::print(&claude_plugin::label(dir))?;
+    if show_inst && let Ok(f) = mise::open(None).and_then(|s| s.claude()) {
+        claude_install::print(f.as_ref())?;
     }
-    let notes = picker::field_notes(&[(t("agent.field.profile_dir"), util::disp(&range.dir))]);
-    let mut acts = vec![
-        ActionItem::new(t("agent.action.installed_plugins")).key('p'),
-        ActionItem::new(t("agent.action.view_markets")).key('m'),
-    ];
-    acts.extend(
-        (range.settings == Some(true))
-            .then(|| ActionItem::new(t("agent.action.view_settings")).key('s')),
-    );
-    let dir = range.dir.to_string_lossy();
-    while let Some(i) = picker::dock(&notes, &acts, &range.name)? {
-        let _ = match i {
-            0 => browse_plugins(range, None, ctx)?, // ui-opus #6
-            1 => marketplace::run(Host::Claude, Some(&dir), MAct::List, false, ctx)?,
-            _ => config::open_range_settings(&range.settings_path())?,
-        };
+    let sp = claude_plugin::settings_path(dir);
+    if sp.is_file() {
+        let q = util::quote(&util::disp(&sp));
+        dispatch::print(&tf("agent.hint.config_show", &[("target", &q)]))?;
     }
     Ok(())
-}
-fn pstate(r: &Plugin) -> &'static str {
-    if r.candidate {
-        t("agent.plugin_state.available")
-    } else if r.enabled {
-        t("agent.plugin_state.enabled")
-    } else {
-        t("agent.plugin_state.disabled")
-    }
-}
-fn browse_plugins(range: &Range, layer: Opt<'_>, ctx: Context<'_>) -> IoCode {
-    let target = layer.unwrap_or("user");
-    let msg = |title, m: &str| picker::message(title, &[m.into()]).map(|()| ExitCode::SUCCESS);
-    loop {
-        let mut res = claude_plugin::scoped_list(range, ctx, target);
-        if res.is_err() && target == "user" {
-            res = claude_plugin::list(range, ctx);
-        }
-        let (list, ro_p) = match res {
-            Ok((rs, r)) if !rs.is_empty() => (rs, r),
-            Ok(_) => return msg(&range.name, t("agent.empty.plugins")),
-            Err(r) => return msg(t("agent.title.claude_plugins"), &r),
-        };
-        let one = |r: &Plugin| vec![r.id.clone(), r.scope.clone(), pstate(r).into()];
-        let rows: Vec<_> = list.iter().map(one).collect();
-        let Some(i) = picker::choose_row(
-            &[
-                t("agent.col.plugin"),
-                t("agent.col.scope"),
-                t("agent.col.status"),
-            ],
-            &rows,
-            t("agent.title.claude_plugins"),
-        )?
-        else {
-            return Ok(ExitCode::SUCCESS);
-        };
-        let (p, ro) = (&list[i], ro_p.is_some());
-        let (mut acts, mut dock) = (Vec::new(), Vec::new());
-        if !ro {
-            if p.candidate {
-                acts.push(PAct::Install);
-            } else {
-                let tog = [PAct::Enable, PAct::Disable][usize::from(p.enabled)];
-                acts.extend([tog, PAct::Update, PAct::Uninstall]);
-            }
-            for &a in &acts {
-                let it = ActionItem::new(a.title());
-                let dng = matches!(a, PAct::Uninstall | PAct::Disable);
-                dock.push(if dng { it.danger() } else { it });
-            }
-            dock.push(ActionItem::new(t("agent.action.compare_config")).key('c'));
-        }
-        let fs = [
-            (t("agent.col.profile"), range.name.clone()),
-            (t("agent.col.status"), pstate(p).into()),
-            (t("agent.col.scope"), p.scope.clone()),
-        ];
-        let mut notes = picker::field_notes(&fs);
-        notes.extend(ro.then(|| t("agent.note.plugins_read_only").to_owned()));
-        while let Some(ai) = picker::dock(&notes, &dock, &p.id)? {
-            if let Some(&act) = acts.get(ai) {
-                let c = claude_plugin::write(range, target, &p.id, act, ctx, false)?;
-                op::return_if_needed(c == ExitCode::SUCCESS)?;
-                break;
-            }
-            let rep = claude_drift::plugin_report(range, target, &p.id, ctx);
-            let hdr = [
-                t("agent.col.profile"),
-                t("agent.col.installed"),
-                t("agent.col.enabled_decl"),
-            ];
-            let mut comp = picker::table_notes(&hdr, &rep.status_rows(), &[14, 8, 8], true);
-            comp.extend(rep.evidence());
-            picker::message(t("agent.title.plugin_compare"), &comp)?;
-        }
-    }
 }

@@ -4,7 +4,7 @@ use common::{TestEnv, stderr, stdout, text};
 use std::process::Command;
 
 #[test]
-fn help_version_and_tldr_work_offline_without_native_tools() {
+fn help_and_version_work_offline_without_native_tools() {
     let env = TestEnv::new("cli-help");
 
     let version = env.run(&["--version"]);
@@ -14,9 +14,6 @@ fn help_version_and_tldr_work_offline_without_native_tools() {
         format!("macops {}", env!("CARGO_PKG_VERSION"))
     );
 
-    // Spec migration (Phase 0/4): `mo recommend` was removed from the CLI (delegated to
-    // `skills/mo/SKILL.md`), and top-level shortcuts `mo skill`, `mo pack`, `mo plugin`,
-    // `mo market` were added alongside `mo cap` and `mo agent`.
     let root_help = env.run(&["--help"]);
     assert!(root_help.status.success());
     let help_text = stdout(&root_help);
@@ -28,11 +25,8 @@ fn help_version_and_tldr_work_offline_without_native_tools() {
         "mo pack list",
         "mo plugin list",
         "mo market list",
-        "mo cap skill",
-        "mo cap pack",
         "mo config list",
-        "mo lang show",
-        "mo tldr",
+        "mo lang",
         "--json",
         "--format",
         "--lang",
@@ -43,10 +37,21 @@ fn help_version_and_tldr_work_offline_without_native_tools() {
             "missing `{expected}`:\n{help_text}"
         );
     }
-    assert!(
-        !help_text.contains("mo recommend"),
-        "removed `recommend` must not appear in --help:\n{help_text}"
-    );
+    for removed in [
+        "mo cap",
+        "mo agent plugin",
+        "mo agent marketplace",
+        "mo skill configure",
+        "mo pack configure",
+        "mo tldr",
+        "mo recommend",
+        "--caller-dir",
+    ] {
+        assert!(
+            !help_text.contains(removed),
+            "removed `{removed}` must not appear in --help:\n{help_text}"
+        );
+    }
     assert!(!help_text.contains("Usage:") && !help_text.contains("用法"));
     assert!(!help_text.contains('\u{1b}'));
 
@@ -54,7 +59,6 @@ fn help_version_and_tldr_work_offline_without_native_tools() {
     for args in [
         &["help", "app"][..],
         &["app", "help"][..],
-        &["cap", "--help"][..],
         &["skill", "--help"][..],
         &["pack", "--help"][..],
         &["plugin", "--help"][..],
@@ -72,46 +76,13 @@ fn help_version_and_tldr_work_offline_without_native_tools() {
         );
     }
 
-    // Top-level shortcuts resolve cleanly in `mo tldr` offline without touching native tools
-    for (shortcut, expected) in [
-        (&["tldr", "skill"][..], "mo skill list"),
-        (&["tldr", "pack"][..], "mo pack list"),
-        (&["tldr", "plugin"][..], "mo plugin list"),
-        (&["tldr", "market"][..], "mo market list"),
-        (&["tldr", "cap"][..], "mo cap skill list"),
-    ] {
-        let out = env.run(shortcut);
-        assert!(out.status.success(), "{shortcut:?}: {}", text(&out));
-        let body = stdout(&out);
-        assert!(body.contains(expected), "{shortcut:?}:\n{body}");
-        assert!(!body.contains("npx "), "{shortcut:?}:\n{body}");
-    }
-
-    // Help & tldr bracket optional `[--preview]` and show `<HOME_PATH>` as required on `config apply`
-    for args in [
-        &["config", "apply", "--help"][..],
-        &["tldr", "config", "apply"][..],
-    ] {
-        let out = env.run(args);
-        assert!(out.status.success(), "{args:?}: {}", text(&out));
-        let body = stdout(&out);
-        assert!(
-            body.contains("[--preview]"),
-            "`--preview` must be bracketed as optional in {args:?}:\n{body}"
-        );
-        assert!(
-            body.contains("mo config apply <HOME_PATH>"),
-            "`config apply` target must be shown as required in {args:?}:\n{body}"
-        );
-        assert!(
-            !body.contains("mo config apply [<HOME_PATH>]"),
-            "`config apply` target must not be shown as optional in {args:?}:\n{body}"
-        );
-    }
-
-    let bad_tldr = env.run(&["tldr", "nonexistent-sub"]);
-    assert_eq!(bad_tldr.status.code(), Some(2), "{}", text(&bad_tldr));
-    assert!(stderr(&bad_tldr).contains("unknown command"));
+    // `config apply --help` brackets optional `[--preview]` and shows `<HOME_PATH>` as required
+    let cfg_help = env.run(&["config", "apply", "--help"]);
+    assert!(cfg_help.status.success(), "{}", text(&cfg_help));
+    let body = stdout(&cfg_help);
+    assert!(body.contains("[--preview]"), "{body}");
+    assert!(body.contains("mo config apply <HOME_PATH>"), "{body}");
+    assert!(!body.contains("mo config apply [<HOME_PATH>]"), "{body}");
 
     // Read-only help must not touch HOME or XDG state
     assert_eq!(std::fs::read_dir(&env.home).unwrap().count(), 0);
@@ -119,9 +90,9 @@ fn help_version_and_tldr_work_offline_without_native_tools() {
 }
 
 #[test]
-fn tldr_sanitizes_ansi_and_control_sequences_in_unknown_command_errors() {
-    // Regression for CE-F2: `mo tldr` with embedded ANSI/OSC/BiDi control characters
-    // must escape/strip them in stderr so zero raw escape sequences reach the terminal.
+fn cli_error_messages_sanitize_ansi_and_control_sequences() {
+    // Regression for CE-F2: unknown subcommands with ANSI/OSC/BiDi control characters
+    // must be sanitized in stderr so zero raw escape sequences reach the terminal.
     let env = TestEnv::new("cli-ce-f2");
     let payloads = [
         "\x1b[31mINJECTED\x1b[0m",
@@ -129,10 +100,9 @@ fn tldr_sanitizes_ansi_and_control_sequences_in_unknown_command_errors() {
         "bad\u{202e}bidi\r\nnewline",
     ];
     for payload in payloads {
-        let out = env.run(&["tldr", payload]);
+        let out = env.run(&[payload]);
         assert_eq!(out.status.code(), Some(2), "{}", text(&out));
         let err = stderr(&out);
-        assert!(err.contains("unknown command"), "{err}");
         assert!(
             !err.contains('\x1b') && !err.contains('\x07') && !err.contains('\u{202e}'),
             "raw control/escape sequence leaked into stderr: {err:?}"
@@ -145,55 +115,25 @@ fn tldr_sanitizes_ansi_and_control_sequences_in_unknown_command_errors() {
 }
 
 #[test]
-fn top_level_shortcuts_route_identically_to_nested_aliases() {
-    // Verify Phase 4 top-level shortcuts (`skill`, `pack`, `plugin`, `market`) reach the same
-    // offline read/validation paths as `cap skill`, `cap pack`, `agent plugin`, `agent marketplace`.
-    let env = TestEnv::new("cli-shortcuts");
+fn short_aliases_and_clean_subcommands_work_offline() {
+    let env = TestEnv::new("cli-aliases");
     env.write(
         "home/.agents/skills/demo/SKILL.md",
         "---\nname: demo\n---\n",
     );
 
-    let cap_skill = env.run(&["cap", "skill", "list", "--json"]);
-    let top_skill = env.run(&["skill", "list", "--json"]);
-    assert!(cap_skill.status.success(), "{}", text(&cap_skill));
-    assert!(top_skill.status.success(), "{}", text(&top_skill));
-    assert_eq!(stdout(&cap_skill), stdout(&top_skill));
-    assert!(
-        stdout(&top_skill).contains("\"demo\""),
-        "{}",
-        stdout(&top_skill)
-    );
+    let full = env.run(&["skill", "list", "--json"]);
+    let short = env.run(&["skill", "ls", "--json"]);
+    assert!(full.status.success(), "{}", text(&full));
+    assert!(short.status.success(), "{}", text(&short));
+    assert_eq!(stdout(&full), stdout(&short));
+    assert!(stdout(&short).contains("\"demo\""), "{}", stdout(&short));
 
-    let cap_pack = env.run(&["cap", "pack", "list", "--json"]);
-    let top_pack = env.run(&["pack", "list", "--json"]);
-    assert!(cap_pack.status.success(), "{}", text(&cap_pack));
-    assert!(top_pack.status.success(), "{}", text(&top_pack));
-    assert_eq!(stdout(&cap_pack), stdout(&top_pack));
-
-    // `mo plugin` and `mo market` reject unsupported managers identically to `mo agent plugin|marketplace`
-    let agent_plugin = env.run(&[
-        "agent",
-        "plugin",
-        "install",
-        "demo@fixture",
-        "--manager",
-        "cursor-plugin",
-    ]);
-    let top_plugin = env.run(&[
-        "plugin",
-        "install",
-        "demo@fixture",
-        "--manager",
-        "cursor-plugin",
-    ]);
-    assert!(!agent_plugin.status.success() && !top_plugin.status.success());
-    assert_eq!(stderr(&agent_plugin), stderr(&top_plugin));
-
-    let agent_market = env.run(&["agent", "marketplace", "list", "--manager", "unknown"]);
-    let top_market = env.run(&["market", "list", "--manager", "unknown"]);
-    assert!(!agent_market.status.success() && !top_market.status.success());
-    assert_eq!(stderr(&agent_market), stderr(&top_market));
+    let pack_full = env.run(&["pack", "list", "--json"]);
+    let pack_short = env.run(&["pack", "ls", "--json"]);
+    assert!(pack_full.status.success(), "{}", text(&pack_full));
+    assert!(pack_short.status.success(), "{}", text(&pack_short));
+    assert_eq!(stdout(&pack_full), stdout(&pack_short));
 }
 
 #[test]
@@ -210,20 +150,16 @@ fn retired_and_invalid_commands_exit_before_touching_native_tools() {
         );
     }
 
-    // Spec migration (Phase 0/4):
-    // - `mo skill` / `mo pack` are now first-class top-level shortcuts (tested above).
-    // - `mo recommend` was removed from the CLI (now handled by `skills/mo/SKILL.md`) and must
-    //   fail at CLI parse time (exit 2) with zero native tool invocations.
-    // - Retired nested paths (`cap skill catalog`, `cap plugin`, `cap marketplace`, `config apply --all`,
-    //   `quickstart`) remain rejected at CLI parse time (exit 2).
     let retired: &[&[&str]] = &[
         &["recommend"],
-        &["recommend", "install node"],
-        &["cap", "skill", "catalog", "owner/repo"],
-        &["cap", "plugin", "list"],
-        &["cap", "plugin", "install", "--id", "demo@fixture"],
-        &["cap", "marketplace", "list"],
-        &["cap", "marketplace", "add", "owner/repo"],
+        &["tldr"],
+        &["cap", "skill", "list"],
+        &["cap", "pack", "list"],
+        &["agent", "plugin", "list"],
+        &["agent", "marketplace", "list"],
+        &["skill", "configure", "demo"],
+        &["pack", "configure", "owner/repo"],
+        &["pack", "doctor"],
         &["config", "apply", "--all"],
         &["quickstart"],
     ];
@@ -238,8 +174,6 @@ fn retired_and_invalid_commands_exit_before_touching_native_tools() {
         );
     }
 
-    // Spec migration (Phase 4): bare `config apply` now has `required = true` in clap (exit 2),
-    // while empty/whitespace target `""` is still refused by `config.rs` (exit 1) before launching chezmoi.
     let bare_apply = env.run(&["config", "apply"]);
     assert_eq!(bare_apply.status.code(), Some(2), "{}", text(&bare_apply));
     assert!(
@@ -252,17 +186,14 @@ fn retired_and_invalid_commands_exit_before_touching_native_tools() {
     assert_eq!(blank_apply.status.code(), Some(1), "{}", text(&blank_apply));
     assert!(stderr(&blank_apply).contains("Refused apply without a target"));
 
-    // Bad write targets fail fast before querying native tools
     let bad_targets: &[&[&str]] = &[
         &["app", "install"],
         &["app", "upgrade"],
         &["app", "uninstall"],
-        &["cap", "skill", "install"],
         &["skill", "install"],
-        &["cap", "pack", "install"],
         &["pack", "install"],
-        &["agent", "plugin", "install"],
         &["plugin", "install"],
+        &["market", "add"],
     ];
     for args in bad_targets {
         let out = env.run(args);
@@ -313,8 +244,6 @@ fn lang_command_and_locale_precedence_default_to_english_and_switch_to_chinese()
         assert_eq!(parsed["config_path"], cfg_path);
     };
 
-    // 1. Default `mo --help` and `mo lang` are English even when `LANG=zh_CN.UTF-8` is set,
-    //    and read-only calls create NO files in config or state directories.
     assert_en_help(&run_with(
         &[("LANG", "zh_CN.UTF-8"), ("LC_ALL", "zh_CN.UTF-8")],
         &["--help"],
@@ -334,11 +263,9 @@ fn lang_command_and_locale_precedence_default_to_english_and_switch_to_chinese()
     assert!(!env.root.join("xdg/config/macops").exists());
     assert!(!env.root.join("xdg/state/macops").exists());
 
-    // 2. `MO_LANG=zh mo --help` and `mo --lang zh --help` output Chinese (`用法`, `选项`).
     assert_zh_help(&run_with(&[("MO_LANG", "zh")], &["--help"]));
     assert_zh_help(&env.run(&["--lang", "zh", "--help"]));
 
-    // 3. `mo --lang invalid` exits with code 2.
     let invalid = env.run(&["--lang", "invalid"]);
     assert_eq!(invalid.status.code(), Some(2), "{}", text(&invalid));
     assert!(
@@ -347,8 +274,8 @@ fn lang_command_and_locale_precedence_default_to_english_and_switch_to_chinese()
         text(&invalid)
     );
 
-    // 4. `mo lang set zh --preview` prints preview without creating `config.toml`.
-    let preview = env.run(&["lang", "set", "zh", "--preview"]);
+    // `mo lang zh --preview` prints preview without creating `config.toml`.
+    let preview = env.run(&["lang", "zh", "--preview"]);
     assert!(preview.status.success(), "{}", text(&preview));
     let preview_out = stdout(&preview);
     assert!(
@@ -357,9 +284,8 @@ fn lang_command_and_locale_precedence_default_to_english_and_switch_to_chinese()
     );
     assert!(!config_file.exists(), "preview must not create config.toml");
 
-    // 5. `mo lang set zh` persists `lang = "zh-CN"`, `MO_LANG=en` overrides config,
-    //    and `--lang zh` overrides `MO_LANG=en`.
-    let set_zh = env.run(&["lang", "set", "zh"]);
+    // `mo lang zh` persists `lang = "zh-CN"`, `MO_LANG=en` overrides config, `--lang zh` overrides `MO_LANG=en`.
+    let set_zh = env.run(&["lang", "zh"]);
     assert!(set_zh.status.success(), "{}", text(&set_zh));
     let saved = std::fs::read_to_string(&config_file).unwrap();
     assert!(saved.contains("lang = \"zh-CN\""), "{saved}");
@@ -367,7 +293,6 @@ fn lang_command_and_locale_precedence_default_to_english_and_switch_to_chinese()
     assert_en_help(&run_with(&[("MO_LANG", "en")], &["--help"]));
     assert_zh_help(&run_with(&[("MO_LANG", "en")], &["--lang", "zh", "--help"]));
 
-    // 6. `mo lang --json` emits valid JSON with `"lang"`, `"source"`, `"config_path"`.
     assert_lang_json(&env.run(&["lang", "--json"]), "zh-CN", "config");
     assert_lang_json(
         &run_with(&[("MO_LANG", "en")], &["--lang", "zh", "lang", "--json"]),

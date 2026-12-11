@@ -6,10 +6,10 @@
 //! with generic `ddmin`/structural shrinking.
 //! Override the seed via `MO_PROP_SEED=<u64|0xHEX>` to replay or explore.
 
+use crate::plugin::{claude as claude_plugin, codex as codex_plugin, market as marketplace};
+use crate::skill::{self, hosted as hosted_pack, invocation as claude_drift, vercel as cap};
 use crate::{
-    cap, cap_skills::hosted_pack, catalog, chezmoi, claude_drift, claude_plugin, claude_ranges,
-    codex_plugin, dispatch, help, marketplace, mise, native_app, output, skill,
-    terminal::presentation, util,
+    catalog, chezmoi, dispatch, help, mise, native_app, output, terminal::presentation, util,
 };
 use std::{
     collections::BTreeSet,
@@ -1356,19 +1356,22 @@ fn prop_claude_plugin_parser_profile_matching_and_drift_invariants() {
         }
     }
 
-    // A28: profile_name_matches handles full name, `claude-<short>` alias, and `default`.
-    let suffixes = ["kimi", "mi", "work", "personal"];
-    for _ in 0..80 {
-        let suf = *rng.pick(&suffixes);
-        let full = format!("claude-{suf}");
-        assert!(claude_ranges::profile_name_matches(&full, &full));
-        assert!(claude_ranges::profile_name_matches(&full, suf));
-        assert!(!claude_ranges::profile_name_matches(&full, "default"));
-        assert!(claude_ranges::profile_name_matches("claude", "default"));
-        assert!(claude_ranges::profile_name_matches("claude", "claude"));
+    // Migrated from multi-profile `profile_name_matches`: official `~/.claude` only.
+    // Protected behavior: `config_dir` accepts official aliases and rejects custom `.claude-*` profiles.
+    for ok_alias in ["claude", "default", "user"] {
+        assert!(
+            claude_plugin::config_dir(Some(ok_alias)).is_ok(),
+            "official alias {ok_alias} rejected"
+        );
+    }
+    for custom in ["claude-kimi", "claude-mi", "kimi", "/tmp/.claude-glm"] {
+        assert!(
+            claude_plugin::config_dir(Some(custom)).is_err(),
+            "custom profile {custom} must be rejected"
+        );
     }
 
-    // C9: claude_drift::overrides (cross-layer override + sticky unknown) and diff_pairs!
+    // C9: claude_drift::overrides (cross-layer override + sticky unknown) on official `~/.claude`.
     let valid_modes = ["on", "name-only", "user-invocable-only", "off"];
     let bad_payloads = [
         "{broken json",
@@ -1378,19 +1381,12 @@ fn prop_claude_plugin_parser_profile_matching_and_drift_invariants() {
     ];
     for case in 0..80 {
         let tmp = TempDir::new(&format!("drift-{case}"));
-        let range_dir = tmp.path().join(".claude-kimi");
+        let claude_dir = tmp.path().join(".claude");
         let proj_dir = tmp.path().join("proj");
-        fs::create_dir_all(&range_dir).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
         fs::create_dir_all(proj_dir.join(".claude")).unwrap();
-        let range = claude_ranges::Range {
-            name: "claude-kimi".into(),
-            dir: range_dir.clone(),
-            managed: Some(true),
-            settings: Some(true),
-            disk: Some(true),
-        };
         let layer_paths = [
-            range_dir.join("settings.json"),
+            claude_dir.join("settings.json"),
             proj_dir.join(".claude/settings.json"),
             proj_dir.join(".claude/settings.local.json"),
         ];
@@ -1421,7 +1417,8 @@ fn prop_claude_plugin_parser_profile_matching_and_drift_invariants() {
                 }
             }
         }
-        let (mode, _raw, unk) = claude_drift::overrides(&range, Some(&proj_dir), "demo");
+        let (mode, _raw, unk) =
+            claude_drift::claude_overrides(&claude_dir, Some(&proj_dir), "demo");
         assert_eq!(unk, expected_unk, "C9 sticky-unknown mismatch case {case}");
         if !expected_unk {
             assert_eq!(
@@ -1431,31 +1428,27 @@ fn prop_claude_plugin_parser_profile_matching_and_drift_invariants() {
         }
     }
 
-    // C9: diff_pairs never hallucinates drift on `None`, reports 0 when all `Some` match,
-    // and counts exact distinct pairs otherwise.
-    let vals = [None, Some("是"), Some("否"), Some("其他")];
-    for _ in 0..120 {
-        let n = 2 + rng.range(4);
-        let rows: Vec<(String, Option<String>)> = (0..n)
-            .map(|i| (format!("p{i}"), rng.pick(&vals).map(str::to_owned)))
-            .collect();
-        let diffs = claude_drift::diff_pairs("启用", &rows);
-        let mut expected_pairs = 0_usize;
-        for i in 0..rows.len() {
-            if let Some(a) = &rows[i].1 {
-                for (_, rb) in &rows[i + 1..] {
-                    if let Some(b) = rb
-                        && a != b
-                    {
-                        expected_pairs += 1;
-                    }
-                }
-            }
-        }
+    // Regression property for frontmatter_mode (`--mode auto|manual` & Issue #5b/#6a):
+    let keys = [
+        "disable-model-invocation",
+        "disableModelInvocation",
+        "disable_model_invocation",
+    ];
+    let vals = ["true", "TRUE", "false", "FALSE"];
+    for case in 0..80 {
+        let tmp = TempDir::new(&format!("fm-mode-{case}"));
+        let key = *rng.pick(&keys);
+        let val = *rng.pick(&vals);
+        let body = if rng.bool() {
+            format!("---\nname: s{case}\n{key}: {val}\n---\nbody\n")
+        } else {
+            format!("---\nname: s{case}\n---\nbody\n")
+        };
+        let expect_manual = body.contains(": true") || body.contains(": TRUE");
+        fs::write(tmp.path().join("SKILL.md"), &body).unwrap();
         assert_eq!(
-            diffs.len(),
-            expected_pairs,
-            "C9 diff_pairs mismatch for {rows:?}"
+            crate::skill::invocation::frontmatter_mode(tmp.path()),
+            if expect_manual { "manual" } else { "auto" }
         );
     }
 }
@@ -1743,7 +1736,7 @@ fn prop_skill_invocation_frontmatter_and_six_agent_configs() {
         }
 
         // Matrix & read-only guidance include `mo config edit` hints for configurable agents.
-        let guide = skill::invocation::guidance(None, &[&row], home).unwrap();
+        let guide = skill::invocation::guidance(&[&row], home).unwrap();
         assert!(guide.iter().any(|l| l.contains("mo config edit")));
     }
 }

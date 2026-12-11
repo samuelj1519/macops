@@ -41,7 +41,7 @@ mo 只发现并显示各宿主的调用配置，不生成启停计划，不改 `
 | ZCode 0.17.3 | `~/.zcode/cli/config.json` 的 `skills` 路径映射与 `enable`；不跑 `zcode skills list` |
 | Claude Code | 各层 settings 的 `skillOverrides`，见下节 |
 
-扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode、dsh、Kimi、MiMo；Claude Code（含 `claude-kimi`、`claude-mi`）不扫描。mo 不读 `~/.cursor`。
+扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode、dsh、Kimi、MiMo；官方 Claude Code（`~/.claude`）不扫描。mo 不读 `~/.cursor`。
 
 ### Claude 插件
 

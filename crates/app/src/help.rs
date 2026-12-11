@@ -39,17 +39,8 @@ pub(crate) fn parse() -> Result<Cli, ExitCode> {
         }
     }
 }
-pub(crate) fn show(path: &[String]) -> io::Result<ExitCode> {
-    match page(path) {
-        Ok(t) => writeln!(io::stdout(), "{t}").map(|()| ExitCode::SUCCESS),
-        Err(m) => {
-            let clean = output::sanitize(&m, false);
-            writeln!(io::stderr(), "{clean}").map(|()| ExitCode::from(2))
-        }
-    }
-}
 pub(crate) fn localized_root() -> Command {
-    localize_cmd(Cli::command(), &[])
+    localize_cmd(Cli::command(), &[], true)
 }
 pub(crate) fn stamped() -> Command {
     let col = color();
@@ -57,61 +48,16 @@ pub(crate) fn stamped() -> Command {
     cmd.build();
     fix_help(cmd, col, false)
 }
-pub(crate) fn page(path: &[String]) -> Result<String, String> {
-    let root = localized_root();
-    let (mut names, mut prev, mut cmd) = (vec!["mo".to_owned()], false, &root);
-    for raw in path {
-        let hit = |s: &&Command| s.get_name() == raw || s.get_all_aliases().any(|a| a == raw);
-        let Some(c) = cmd.get_subcommands().find(hit) else {
-            names.push(output::sanitize(raw, false));
-            return Err(i18n::tf("help.unknown_cmd", &[("cmd", &names.join(" "))]));
-        };
-        prev |= g_prev(cmd);
-        names.push(c.get_name().to_owned());
-        cmd = c;
-    }
-    let (col, mut out) = (color(), String::from(i18n::t("help.usage_hdr")));
-    for (u, ab, af) in entries(cmd, &names, prev) {
-        let _ = writeln!(out, "\n  {u}");
-        if !ab.is_empty() {
-            let _ = writeln!(out, "    {ab}");
-        }
-        for l in af.lines().filter(|l| !l.is_empty()) {
-            let _ = writeln!(out, "    {}", ui::paint(l, Tone::Warning, col));
-        }
-    }
-    Ok(out.trim_end().to_owned())
-}
-fn localize_cmd(mut cmd: Command, parents: &[String]) -> Command {
+fn localize_cmd(mut cmd: Command, parents: &[String], root: bool) -> Command {
     if !i18n::is_zh() {
         return cmd;
     }
     let mut path = parents.to_vec();
-    let key = if parents.is_empty() {
+    let key = if root {
         "cli.cmd.mo".to_owned()
     } else {
         path.push(cmd.get_name().to_owned());
-        let joined = path.join(".");
-        let norm = joined
-            .strip_prefix("cap.skill.")
-            .map(|r| format!("skill.{r}"))
-            .or_else(|| {
-                joined
-                    .strip_prefix("cap.pack.")
-                    .map(|r| format!("pack.{r}"))
-            })
-            .or_else(|| {
-                joined
-                    .strip_prefix("agent.plugin.")
-                    .map(|r| format!("plugin.{r}"))
-            })
-            .or_else(|| {
-                joined
-                    .strip_prefix("agent.marketplace.")
-                    .map(|r| format!("market.{r}"))
-            })
-            .unwrap_or(joined);
-        format!("cli.cmd.{norm}")
+        format!("cli.cmd.{}", path.join("."))
     };
     if let Some(ab) = i18n::t_dyn(&key) {
         cmd = cmd.about(ab);
@@ -136,7 +82,7 @@ fn localize_cmd(mut cmd: Command, parents: &[String]) -> Command {
         .collect();
     for s in subs {
         let p = path.clone();
-        cmd = cmd.mut_subcommand(s, |sub| localize_cmd(sub, &p));
+        cmd = cmd.mut_subcommand(s, |sub| localize_cmd(sub, &p, false));
     }
     cmd
 }
@@ -295,9 +241,7 @@ fn note(path: &[String]) -> Option<&'static str> {
     match ps.as_slice() {
         ["mo", "app", "unuse"] => Some(i18n::t("help.note.app_unuse")),
         ["mo", "app" | "agent", "uninstall"] => Some(i18n::t("help.note.uninstall_mise")),
-        ["mo", "cap", "pack", "native", "update"] | ["mo", "pack", "native", "update"] => {
-            Some(vercel_update_scope())
-        }
+        ["mo", "pack", "native", "update"] => Some(vercel_update_scope()),
         _ => None,
     }
 }

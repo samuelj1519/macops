@@ -1,12 +1,13 @@
-//! Native marketplace registration, refresh, and removal.
+//! Native marketplace registration, refresh, and removal for Claude Code and Codex.
 
-use crate::claude_plugin::{self, Context};
+use super::{Context, claude, codex};
+use crate::cli::{self, PluginHost};
 use crate::dispatch::{self, Operation};
 use crate::i18n::{t, tf};
 use crate::native_app::execution::Launch;
 use crate::terminal::{picker, presentation::tty};
 use crate::util::{self, disp, ok_or};
-use crate::{agent, app, cli, codex_plugin, object::ObjectKey};
+use crate::{app, object::ObjectKey};
 use std::path::{Path, PathBuf};
 use std::{io, process::ExitCode};
 
@@ -20,11 +21,6 @@ pub(crate) enum Action<'a> {
     Refresh(&'a str),
     Remove(&'a str),
 }
-#[derive(Clone, Copy)]
-pub(crate) enum Host {
-    Claude,
-    Codex,
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Market {
     pub(crate) name: String,
@@ -32,12 +28,12 @@ pub(crate) struct Market {
     pub(crate) source: Option<String>,
     pub(crate) root: Option<PathBuf>,
 }
-fn root_of(m: &Market) -> String {
+pub(crate) fn root_of(m: &Market) -> String {
     m.root
         .as_deref()
         .map_or_else(|| t("marketplace.unverified").into(), disp)
 }
-fn line(m: &Market) -> String {
+pub(crate) fn line(m: &Market) -> String {
     format!(
         "{} · {} · {}",
         m.name,
@@ -46,12 +42,18 @@ fn line(m: &Market) -> String {
     )
 }
 pub(crate) fn valid_source(v: &str) -> bool {
-    crate::cap::native_value(v)
+    crate::skill::vercel::native_value(v)
 }
 pub(crate) fn source_key(s: &str) -> String {
     util::source_key(s).unwrap_or_default()
 }
-pub(crate) fn run(h: Host, sc: Option<&str>, act: Action<'_>, pv: bool, ctx: Context<'_>) -> Io {
+pub(crate) fn run(
+    h: PluginHost,
+    sc: Option<&str>,
+    act: Action<'_>,
+    pv: bool,
+    ctx: Context<'_>,
+) -> Io {
     match act {
         Action::Add(s) if !valid_source(s) => return app::stop(t("marketplace.err.expect_source")),
         Action::Refresh(n) | Action::Remove(n) if !dispatch::scalar(n) => {
@@ -60,10 +62,10 @@ pub(crate) fn run(h: Host, sc: Option<&str>, act: Action<'_>, pv: bool, ctx: Con
         _ => {}
     }
     match h {
-        Host::Codex => codex_plugin::marketplace(sc, act, pv, ctx),
-        Host::Claude => match agent::cap_claude_range(sc, tty())? {
-            Ok(r) => claude_plugin::marketplace(&r, act, pv, ctx),
-            Err(c) => Ok(c),
+        PluginHost::Codex => codex::marketplace(sc, act, pv, ctx),
+        PluginHost::Claude => match claude::config_dir(sc) {
+            Ok(dir) => claude::marketplace(&dir, act, pv, ctx),
+            Err(r) => app::stop(&r),
         },
     }
 }
@@ -79,7 +81,7 @@ fn pick(rows: Vec<Market>, act: Action<'_>, id: &str) -> Res<Option<Market>> {
     ok_or(it.next().is_none(), t("marketplace.err.record_not_unique"))?;
     Ok(first)
 }
-fn list_markets(mgr: &str, scope: &Path, rows: &[Market]) -> Io {
+pub(crate) fn list_markets(mgr: &str, scope: &Path, rows: &[Market]) -> Io {
     let sc_disp = scope.display().to_string();
     let title = tf(
         "marketplace.list_title",
@@ -112,7 +114,7 @@ fn list_markets(mgr: &str, scope: &Path, rows: &[Market]) -> Io {
     Ok(ExitCode::SUCCESS)
 }
 pub(crate) fn exec(
-    (claude, scope, cwd, launch): Target<'_>,
+    (is_claude, scope, cwd, launch): Target<'_>,
     act: Action<'_>,
     pv: bool,
     ctx: Context<'_>,
@@ -121,9 +123,9 @@ pub(crate) fn exec(
     valid: impl Fn(&Market) -> Res,
 ) -> Res<Io> {
     let (mgr, rv, env) = [
-        (codex_plugin::MANAGER, "upgrade", ["CODEX_HOME"]),
-        (claude_plugin::MANAGER, "update", ["CLAUDE_CONFIG_DIR"]),
-    ][usize::from(claude)];
+        (codex::MANAGER, "upgrade", ["CODEX_HOME"]),
+        (claude::MANAGER, "update", ["CLAUDE_CONFIG_DIR"]),
+    ][usize::from(is_claude)];
     if matches!(act, Action::List) {
         let rows = inv()?;
         return Ok(list_markets(mgr, scope, &rows));
@@ -152,7 +154,7 @@ pub(crate) fn exec(
     let mut args = ["plugin", "marketplace", verb, &arg]
         .map(str::to_owned)
         .to_vec();
-    if claude && matches!(act, Action::Add(_) | Action::Remove(_)) {
+    if is_claude && matches!(act, Action::Add(_) | Action::Remove(_)) {
         args.extend(["--scope".into(), "user".into()]);
     }
     let act = if matches!(act, Action::Add(_)) {

@@ -38,7 +38,7 @@ The repository uses [`justfile`](../../justfile) as the shared entrypoint for de
 
 To run a targeted test binary or case, invoke Cargo directly (for example, `cargo test --workspace --locked --lib -- prop_` or `cargo test --workspace --locked --test cli -- help_`). The GitHub Actions `audit` job also verifies that every workspace member inherits `[lints] workspace = true`.
 
-Runtime localization lives in `crates/app/src/i18n.rs` with embedded catalogs `crates/app/locales/{en,zh-CN}.toml` (English default; `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, or `mo lang set`). `crates/app/tests/unit/i18n.rs` verifies that English and Simplified Chinese catalogs have identical key sets and placeholders, that language precedence resolves accurately, and that every static key referenced in source exists in `en.toml`.
+Runtime localization lives in `crates/app/src/i18n.rs` with embedded catalogs `crates/app/locales/{en,zh-CN}.toml` (English default; `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, or `mo lang <en|zh>`). `crates/app/tests/unit/i18n.rs` verifies that English and Simplified Chinese catalogs have identical key sets and placeholders, that language precedence resolves accurately, and that every static key referenced in source exists in `en.toml`.
 
 Standard tests are fully deterministic, offline, and independent of host tool versions. `native` tests probe local `chezmoi`, `mise`, `brew`, and terminal capabilities dynamically, recording `not_run` when prerequisites are absent. Place run logs and build outputs in Git-excluded `artifacts/` or `target/`; keep `artifacts/` only during review.
 
@@ -61,7 +61,7 @@ Every red line requires at least one contract test and one property test:
 | Non-TTY execution & `--preview` | Non-TTY with complete, unambiguous args prints preview then executes once; `--preview` prints identical output with zero writes. | Random argument completeness and TTY states. |
 | Pre-launch verification | Zero launches if the key becomes non-unique, path leaves scope/`destDir`, or file becomes a directory after preview. | Random mutation sequences between preview and launch. |
 | Legacy state directory | No entrypoint reads or writes `~/.local/state/macops`. | File-access trace across random command sequences. |
-| Claude never scans `~/.agents` | Claude entries (including `claude-kimi` and `claude-mi`) never open or enumerate `~/.agents`. | Random sets of Claude config scopes. |
+| Claude never scans `~/.agents` | Official Claude Code (`~/.claude`) entries never open or enumerate `~/.agents`, and custom `~/.claude-*` scopes are refused. | Random Claude scope inputs and host queries. |
 | Never read `~/.cursor` | No entrypoint accesses `~/.cursor`. | File-access trace across random command sequences. |
 | Separate `unuse` and `uninstall` | `unuse` removes only the chosen config request and keeps installs; `uninstall` removes only the exact full version and keeps config requests. | Random combinations of requests and installed versions. |
 | Exit codes | Pass native exit code through once launched; `mo` rejection, ambiguity, usage error, unverified readback, and launch failure exit 4, 3, 2, 5, and 6 respectively. | Random native exit codes and failure points. |

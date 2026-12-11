@@ -2,7 +2,7 @@
 
 # 本机终端 Agent 发现
 
-`mo agent` 首页按应用列出终端 Agent，详情显示安装版本、入口路径和宿主功能。Claude Code 详情可进入配置目录列表，每个目录是一套 Claude Code 的设置与插件，例如 `~/.claude-kimi`。独立的 Kimi 和 MiMo 各占应用行。
+`mo agent` 首页按应用列出终端 Agent，详情显示安装版本、入口路径和宿主功能。Claude Code 详情可直接进入官方 `~/.claude` 的插件、市场与 `settings.json`。独立的 Kimi 和 MiMo 各占应用行。
 
 ## 识别依据
 
@@ -54,5 +54,5 @@
 
 - Kimi 和 MiMo 有真实安装、多个版本和 mise shim：显示实际版本，不把 shim 当前版本猜成最新。
 - ZCode 只有脚本：显示入口路径，版本未知，脚本不被执行。
-- 同时有独立 Kimi 和 `claude-kimi`：两行可区分，`mo agent show claude-kimi` 和旧输入 `mo agent show kimi` 指向同一配置。
+- 同时有独立 Kimi 和官方 Claude Code：各自成行（`kimi` 与 `claude`）。自定义 `~/.claude-*` 配置目录不再由 `mo` 管理。
 - 用户条目增删改前后运行列表：错误配置、冲突、越界链接和不支持的动作不产生启动或写入，内置条目仍可查询。

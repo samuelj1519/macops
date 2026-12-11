@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use crate::cli::Cli;
-use crate::help::{index_block, page, stamped, vercel_update_scope};
+use crate::help::{index_block, stamped, vercel_update_scope};
 use crate::i18n::{self, Lang};
 use crate::terminal::presentation;
 use clap::CommandFactory as _;
@@ -48,16 +48,28 @@ fn assert_localized(command: &mut clap::Command) {
 }
 
 #[test]
-fn every_leaf_page_contains_its_generated_usage() {
-    let root = Cli::command();
-    let mut paths = Vec::new();
-    walk(&root, &mut Vec::new(), &mut paths);
-    assert!(paths.len() > 20, "expected >20 leaves, got {}", paths.len());
-    for path in paths {
-        let text = page(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
-        let shown = format!("mo {}", path.join(" "));
-        assert!(text.contains(&shown), "missing `{shown}` in:\n{text}");
-    }
+fn every_leaf_help_contains_its_generated_usage() {
+    with_lang(Lang::En, || {
+        let root = stamped();
+        let mut paths = Vec::new();
+        walk(&root, &mut Vec::new(), &mut paths);
+        assert!(
+            paths.len() >= 30,
+            "expected >=30 leaves, got {}",
+            paths.len()
+        );
+        for path in paths {
+            let mut cur = &root;
+            for seg in &path {
+                cur = cur
+                    .find_subcommand(seg)
+                    .unwrap_or_else(|| panic!("missing subcommand {seg} in {path:?}"));
+            }
+            let before = cur.get_before_help().unwrap().to_string();
+            let shown = format!("mo {}", path.join(" "));
+            assert!(before.contains(&shown), "missing `{shown}` in:\n{before}");
+        }
+    });
 }
 
 #[test]
@@ -70,67 +82,58 @@ fn every_command_including_builtin_help_is_localized_in_chinese_and_defaults_to_
     });
     with_lang(Lang::ZhCn, || {
         let mut command = stamped();
+        let zh_root = command.render_long_help().to_string();
         assert_localized(&mut command);
+        // Regression: every subcommand must receive its own localized `cli.cmd.<path>` about
+        // string rather than falling back to the root `cli.cmd.mo` description.
+        for expected in [
+            "查看和管理本机应用",
+            "按来源查看和管理能力包",
+            "检查并清理失效的技能软链",
+            "列出 Claude Code 与 Codex 已装插件",
+            "查看或保存显示语言（en 或 zh）",
+        ] {
+            assert!(
+                zh_root.contains(expected),
+                "zh root help missing distinct subcommand description `{expected}`:\n{zh_root}"
+            );
+        }
     });
 }
 
-// Migrated from legacy `skill` -> `cap` alias test: top-level `mo skill`, `mo pack`,
-// `mo plugin`, and `mo market` are now first-class shortcuts alongside `mo cap`/`mo agent`,
-// and unknown `tldr` paths must sanitize ANSI/OSC/BiDi characters (CE-F2).
 #[test]
-fn top_level_shortcuts_work_and_unknown_tldr_paths_are_sanitized() {
-    for shortcut in [
-        &["skill", "list"][..],
-        &["pack", "catalog"],
-        &["plugin", "list"],
-        &["market", "list"],
-    ] {
-        let args: Vec<String> = shortcut.iter().map(|s| (*s).to_owned()).collect();
-        let text = page(&args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
-        assert!(text.contains(&format!("mo {}", shortcut.join(" "))));
-    }
-
-    with_lang(Lang::En, || {
-        let missing = page(&["missing".into()]).unwrap_err();
-        assert!(missing.contains("unknown command") && missing.contains("mo missing"));
-
-        // CE-F2: unknown tldr path tokens must be sanitized before display.
-        let hostile = "\x1b[31mINJECTED\x1b[0m\x1b]0;pwned\x07\u{202e}spoof";
-        let err = page(&[hostile.into()]).unwrap_err();
-        assert!(err.contains("unknown command"));
-        assert!(
-            !err.contains('\x1b') && !err.contains('\x07') && !err.contains('\u{202e}'),
-            "CE-F2 unsanitized tldr error: {err:?}"
-        );
-    });
-    with_lang(Lang::ZhCn, || {
-        let missing = page(&["missing".into()]).unwrap_err();
-        assert!(missing.contains("没有这个命令") && missing.contains("mo missing"));
-    });
-}
-
-// Migrated from `mo recommend` assertion: CLI dropped `recommend` (owned by `skills/mo/SKILL.md`)
-// and promoted `skill`/`pack`/`plugin`/`market` to top-level shortcuts.
-// Protected behavior: root index stays compact, lists top-level shortcuts, respects color flag,
-// and aligns CJK/ASCII entries by display width (B11.2 / kills M6e).
-#[test]
-fn root_index_aligns_entries_by_display_width_and_respects_color_flag() {
+fn root_index_is_flat_seven_domains_aligned_by_display_width() {
     let plain = index_block(&Cli::command(), false);
-    assert!(plain.contains("mo app list"));
-    assert!(plain.contains("mo cap skill"));
-    assert!(plain.contains("mo skill list"));
-    assert!(plain.contains("mo pack list"));
-    assert!(plain.contains("mo plugin list"));
-    assert!(plain.contains("mo market list"));
-    assert!(!plain.contains("mo cap skill list"));
-    assert!(!plain.contains("--manager") && !plain.contains("--preview"));
-    assert!(plain.contains("mo tldr") && !plain.contains("mo recommend"));
+    for expected in [
+        "mo app list",
+        "mo agent list",
+        "mo skill list",
+        "mo pack list",
+        "mo plugin list",
+        "mo market list",
+        "mo config list",
+        "mo lang",
+    ] {
+        assert!(plain.contains(expected), "missing `{expected}`:\n{plain}");
+    }
+    for removed in [
+        "mo cap",
+        "mo agent plugin",
+        "mo agent marketplace",
+        "mo skill configure",
+        "mo pack configure",
+        "mo pack doctor",
+        "mo tldr",
+        "mo recommend",
+        "--caller-dir",
+    ] {
+        assert!(!plain.contains(removed), "unexpected `{removed}`:\n{plain}");
+    }
     assert!(!plain.contains('\u{1b}'));
 
     let colored = index_block(&Cli::command(), true);
     assert!(colored.contains('\u{1b}'));
     assert!(colored.contains("mo app list"));
-    assert!(colored.contains("app"));
 
     // B11.2 / kills M6e: mixed CJK and ASCII command labels align descriptions by display width.
     let synthetic = clap::Command::new("mo")
@@ -152,8 +155,6 @@ fn root_index_aligns_entries_by_display_width_and_respects_color_flag() {
     );
 }
 
-// Migrated from `crate::guide::VERCEL_UPDATE_SCOPE`: constant now lives in `crate::help`,
-// and optional `--preview` renders in brackets `[--preview]`.
 #[test]
 fn help_subcommand_stops_at_positionals_and_write_notes_stay_visible() {
     with_lang(Lang::En, || {
@@ -171,22 +172,19 @@ fn help_subcommand_stops_at_positionals_and_write_notes_stay_visible() {
             .unwrap();
         assert!(show.find_subcommand("help").is_none());
 
-        let cap_page = page(&["cap".into()]).unwrap();
-        assert!(cap_page.contains(vercel_update_scope()));
-        assert!(!cap_page.contains("npx "));
+        let pack_update = command
+            .find_subcommand("pack")
+            .and_then(|pack| pack.find_subcommand("native"))
+            .and_then(|nat| nat.find_subcommand("update"))
+            .unwrap();
+        let note = pack_update.get_after_help().unwrap().to_string();
+        assert!(note.contains(vercel_update_scope()), "{note}");
         assert!(
-            cap_page
-                .lines()
-                .any(|line| line.contains("mo cap pack native update")
-                    && line.contains("[--preview]"))
-        );
-
-        let pack_page = page(&["pack".into()]).unwrap();
-        assert!(pack_page.contains(vercel_update_scope()));
-        assert!(
-            pack_page
-                .lines()
-                .any(|line| line.contains("mo pack native update") && line.contains("[--preview]"))
+            pack_update
+                .get_before_help()
+                .unwrap()
+                .to_string()
+                .contains("mo pack native update")
         );
 
         let uninstall = command

@@ -1,22 +1,24 @@
-//! Read-only discovery and config path display for the six shared `.agents` agents (edits go through `mo config edit`).
+//! Read-only host skill invocation status, config paths, and official Claude skillOverrides inspection.
 
 use super::Skill;
-use crate::{cap::read_frontmatter, i18n, terminal::presentation, util};
-use clap::ValueEnum;
+use super::vercel::read_frontmatter;
+use crate::plugin::claude::{self as claude_plugin, DEFAULT_NAME};
+use crate::{dispatch, i18n, terminal::presentation, util};
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
-use std::{collections::BTreeMap, env};
+use std::{collections::BTreeMap, env, io};
 use toml::Value as Toml;
 
+const CLAUDE_MANAGED: &str = "/Library/Application Support/ClaudeCode/managed-settings.json";
 type Fm = Result<BTreeMap<String, String>, String>;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SkillAgent {
     Codex,
     Grok,
     Agy,
     Kimi,
     Mimo,
-    #[value(name = "zcode")]
     Zcode,
 }
 use SkillAgent as A;
@@ -47,15 +49,31 @@ pub(crate) fn codex_skills_dir(home: &Path) -> PathBuf {
         .roots(home)
         .map_or_else(|_| home.join(".codex/skills"), |r| r.0)
 }
+pub(crate) fn frontmatter_mode(skill_dir: &Path) -> &'static str {
+    let Ok(f) = read_frontmatter(&skill_dir.join("SKILL.md")) else {
+        return "unverified";
+    };
+    let eq = |k: &str, v| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case(v));
+    let manual_keys = [
+        "disable-model-invocation",
+        "disableModelInvocation",
+        "disable_model_invocation",
+    ];
+    if manual_keys.iter().any(|&k| eq(k, "true")) {
+        "manual"
+    } else {
+        "auto"
+    }
+}
 pub(crate) fn lines(row: &Skill, home: &Path) -> Vec<String> {
     let fm = read_frontmatter(&row.4.join("SKILL.md"));
     let one = |ag: A| {
         let (_, sum, cfg) = observe(ag, row, home, &fm);
         let tail = cfg.map_or(String::new(), |p| {
-            i18n::tf(
-                "skill_inv.config_tail",
-                &[("path", &p.display().to_string())],
-            )
+            let ps = util::disp(&p);
+            let q = util::quote(&ps);
+            let path_part = i18n::tf("skill_inv.config_tail", &[("path", &ps)]);
+            format!("{path_part} · mo config edit {q} / mo config apply {q} --preview")
         });
         format!("{} · {sum}{tail}", ag.label())
     };
@@ -79,9 +97,9 @@ pub(crate) fn matrix(rows: &[&Skill], home: &Path, budget: usize) -> Vec<String>
     out.push(i18n::t("skill_inv.legend").into());
     out
 }
-pub(crate) fn guidance(ag: Option<A>, rows: &[&Skill], home: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn guidance(rows: &[&Skill], home: &Path) -> Result<Vec<String>, String> {
     let mut out = matrix(rows, home, presentation::table_width());
-    for &a in ag.as_ref().map_or(&A::ALL[..], std::slice::from_ref) {
+    for a in A::ALL {
         let tail = match a.roots(home)?.1 {
             Some(p) => {
                 let s = util::disp(&p);
@@ -207,10 +225,10 @@ fn fm_state(ag: A, fm: &Fm) -> (&'static str, &'static str) {
         "disable_model_invocation",
     ];
     let lim = match ag {
-        A::Agy => eq("disable-slash-command", "true"),
+        A::Agy => eq("disable-slash-command", "true") || eq("disable-model-invocation", "true"),
         A::Kimi => eq("type", "flow") || kk.iter().any(|k| eq(k, "true")),
         A::Grok => eq("disable-model-invocation", "true") || eq("user-invocable", "false"),
-        _ => f.contains_key("disable-model-invocation") || f.contains_key("hidden"),
+        _ => eq("disable-model-invocation", "true") || eq("hidden", "true"),
     };
     [
         ("✓", i18n::t("skill_inv.state_auto_manual")),
@@ -219,4 +237,160 @@ fn fm_state(ag: A, fm: &Fm) -> (&'static str, &'static str) {
             i18n::t("skill_inv.state_restricted"),
         ),
     ][usize::from(lim)]
+}
+pub(crate) fn read_claude_settings(path: &Path) -> Result<Option<Json>, String> {
+    if let Some(par) = path.parent()
+        && par.symlink_metadata().is_ok_and(|m| !m.is_dir())
+    {
+        return Err(i18n::tf(
+            "claude_drift.err.unverified_path",
+            &[("path", &par.display().to_string())],
+        ));
+    }
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(m) if !m.is_file() => Err(i18n::tf(
+            "claude_drift.err.unverified_path",
+            &[("path", &path.display().to_string())],
+        )),
+        Ok(_) => {
+            let val = util::read_json(path, 1 << 20)?;
+            if val.is_object() {
+                Ok(Some(val))
+            } else {
+                Err(i18n::t("claude_drift.err.invalid_settings").into())
+            }
+        }
+    }
+}
+pub(crate) fn claude_overrides(
+    dir: &Path,
+    proj: Option<&Path>,
+    name: &str,
+) -> (Option<String>, String, bool) {
+    let mut paths = vec![claude_plugin::settings_path(dir)];
+    if let Some(r) = proj {
+        paths.extend([
+            r.join(".claude/settings.json"),
+            r.join(".claude/settings.local.json"),
+        ]);
+    }
+    paths.push(CLAUDE_MANAGED.into());
+    let (mut mode, mut ev, mut unk) = (None, Vec::new(), false);
+    let unk_lbl = i18n::t("claude_drift.unverified");
+    for path in &paths {
+        let dp = path.display().to_string();
+        let data = match read_claude_settings(path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(why) => {
+                ev.push(format!("{dp} · {unk_lbl} · {why}"));
+                unk = true;
+                continue;
+            }
+        };
+        let Some(obj) = data.get("skillOverrides") else {
+            continue;
+        };
+        let Some(fields) = obj.as_object() else {
+            unk = true;
+            ev.push(i18n::tf(
+                "claude_drift.override_raw_unverified",
+                &[("path", &dp)],
+            ));
+            continue;
+        };
+        let Some(raw) = fields.get(name) else {
+            continue;
+        };
+        let val = raw.as_str().or_else(|| raw["mode"].as_str());
+        ev.push(format!("{dp} · {name} = {}", val.unwrap_or(unk_lbl)));
+        let valid = |v: &&str| matches!(*v, "on" | "name-only" | "user-invocable-only" | "off");
+        if let Some(f) = val.filter(valid) {
+            mode = Some(f.to_owned());
+        } else {
+            unk = true;
+        }
+    }
+    let raw = if ev.is_empty() {
+        i18n::t("claude_drift.not_configured").into()
+    } else {
+        ev.join(" / ")
+    };
+    (mode, raw, unk)
+}
+pub(crate) fn claude_skill_lines(
+    name: &str,
+    caller: Option<&str>,
+    project: Option<&str>,
+) -> Vec<String> {
+    if !dispatch::scalar(name) {
+        return vec![i18n::t("claude_drift.skill_id_unverified").into()];
+    }
+    let Ok(dir) = claude_plugin::config_dir(None) else {
+        return Vec::new();
+    };
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let root = claude_plugin::project_root((caller, project)).ok();
+    let unk_lbl = i18n::t("claude_drift.unverified");
+    let is_lnk = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_symlink());
+    let lnk = |p: &Path| {
+        let to = p
+            .read_link()
+            .ok()
+            .map_or_else(|| unk_lbl.into(), |d| util::disp(&d));
+        if p.metadata().is_err() {
+            i18n::tf(
+                "claude_drift.dangling_link",
+                &[("path", &util::disp(p)), ("target", &to)],
+            )
+        } else {
+            format!("{} → {to}", p.display())
+        }
+    };
+    let mut places = Vec::new();
+    let ps = [
+        Some(dir.join("skills").join(name)),
+        root.as_ref().map(|d| d.join(".claude/skills").join(name)),
+    ];
+    for p in ps.into_iter().flatten() {
+        let Some(par) = p.parent() else { continue };
+        if is_lnk(par) {
+            places.push(lnk(par));
+        } else if is_lnk(&p) {
+            places.push(lnk(&p));
+        } else if p
+            .join("SKILL.md")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        {
+            places.push(util::disp(&p));
+        }
+    }
+    let (mode, raw, unk) = claude_overrides(&dir, root.as_deref(), name);
+    let eff = if unk {
+        unk_lbl
+    } else {
+        mode.as_deref().unwrap_or("on")
+    };
+    let loc = if places.is_empty() {
+        i18n::t("claude_drift.no_local_record").into()
+    } else {
+        places.join(" / ")
+    };
+    let dstr = dir.display().to_string();
+    let line = i18n::tf(
+        "claude_drift.skill_line",
+        &[
+            ("name", DEFAULT_NAME),
+            ("dir", &dstr),
+            ("loc", &loc),
+            ("raw", &raw),
+            ("eff", eff),
+        ],
+    );
+    vec![line, i18n::t("claude_drift.native_skills_hint").into()]
 }

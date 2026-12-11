@@ -1,4 +1,4 @@
-use crate::cli::{LangCommand, output_format};
+use crate::cli::output_format;
 use crate::output;
 use crate::terminal::operation::{self as op, OutputFormat};
 use serde_json::json;
@@ -253,10 +253,10 @@ pub(crate) fn raw_catalogs() -> (&'static str, &'static str) {
     (EN_RAW, ZH_RAW)
 }
 
-pub(crate) fn run(cmd: Option<&LangCommand>) -> io::Result<ExitCode> {
-    match cmd {
-        None | Some(LangCommand::Show) => show(),
-        Some(LangCommand::Set { lang, preview }) => set_config(lang, *preview),
+pub(crate) fn run(lang: Option<&str>, preview: bool) -> io::Result<ExitCode> {
+    match lang {
+        None => show(),
+        Some(raw) => set_config(raw, preview),
     }
 }
 

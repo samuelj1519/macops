@@ -219,7 +219,7 @@ fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
         Err(err) => return picker::message(title, &[chezmoi::error_reason(&err)]),
     };
     let dir = crate::mise::unique_dir("macops-config-diff")
-        .map_err(|x| io::Error::other(crate::claude_install::reason(&x)))?;
+        .map_err(|x| io::Error::other(crate::mise::claude::reason(&x)))?;
     let res = (|| -> io::Result<()> {
         let mut opt = fs::OpenOptions::new();
         opt.write(true).create_new(true).mode(0o600);

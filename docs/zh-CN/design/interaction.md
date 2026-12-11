@@ -9,9 +9,9 @@
 - 知道动作时直接打命令：`mo <入口> <动作> [目标] [限定参数] [--preview]`。
 - 不知道时运行 `mo` 或 `mo <入口>` 浏览：列表 → 详情与动作坞 → 原生命令 → 读回结果。写操作成功且读回已核验时自动回到原对象；失败、待核验或中断时停下等待按键。原对象已移除时回到仍可用的上级列表。
 
-## 帮助与 tldr
+## 帮助
 
-`mo --help` 先给常用示例，再按入口分块，每个直接子命令一行：左列 `mo <入口> <动作>`，右列一句说明，子命令不重复列两遍。`mo <命令路径> --help` 先列从命令树生成的用法，再列参数说明。无位置参数的分组命令也接受末尾的 `help`，例如 `mo app help`。
+`mo --help` 先给常用示例，再列出七个顶层领域（`app`、`agent`、`skill`、`pack`、`plugin`、`market`、`config`）与 `lang` 的简洁说明。`mo <命令路径> --help` 先列从命令树生成的用法，再列参数说明。无位置参数的分组命令也接受末尾的 `help`，例如 `mo app help`。
 
 用法行规则：
 
@@ -20,7 +20,7 @@
 - 互斥必选写成 `(--a | --b)`。
 - 命令树看不出的约束由帮助统一附上：`unuse` 的 `--id` 是配置请求；mise 卸载的 `--id` 带完整版本；Vercel 原生升级可能在其他宿主目录新建技能链接或副本。
 
-`mo tldr [命令路径]` 打印同一份用法，省略路径时列出全部命令；顶层快捷入口与别名路径给出相同用法。clap 的错误按当前生效语言渲染（默认英文 `en`，支持简体中文 `zh-CN`），并保留拼写纠错提示。
+常用子命令同时支持高频短别名（`ls`、`add`、`update`、`rm`）与完整动词（`list`、`install`、`upgrade`、`uninstall`）。clap 的错误按当前生效语言渲染（默认英文 `en`，支持简体中文 `zh-CN`），并保留拼写纠错提示。
 
 启动原生查询或写入前，先报告能从参数确认的缺项和错误。能力包的目标是来源（如 `mattpocock/skills`），插件的目标是完整的 `NAME@MARKET`。
 
@@ -33,7 +33,7 @@
 3. 配置文件：`~/.config/macops/config.toml`（若 `XDG_CONFIG_HOME` 为绝对路径，则读取 `$XDG_CONFIG_HOME/macops/config.toml`）中的 `lang` 字段。
 4. 内置默认：`en`。
 
-使用 `mo lang`（或 `mo lang show`）查看当前语言、解析来源和配置文件路径，支持 `--json` 与 `--format tsv`。使用 `mo lang set <en|zh>` 持久化默认语言，支持 `--preview`；写配置时拒绝通过符号链接写入，并以临时文件原子替换。
+使用 `mo lang` 查看当前语言、解析来源和配置文件路径，支持 `--json` 与 `--format tsv`。使用 `mo lang <en|zh>` 持久化默认语言，支持 `--preview`；写配置时拒绝通过符号链接写入，并以临时文件原子替换。
 
 ## 共用命令形状
 
@@ -42,27 +42,27 @@
 | 要指定的项 | 参数 | 说明 |
 | --- | --- | --- |
 | 目标 | 位置参数 | 人记得的那一个词。按「精确标识 → 名称 → 可执行文件名 → 唯一子串」匹配；插件用 `名称@市场`。与 `--id` 二选一，省略时不选默认对象 |
-| 管理器 | `--manager` | 原工具在本方案中的名称，如 `mise`、`homebrew`。对象唯一时可省略 |
+| 管理器 | `--manager` | 原工具在本方案中的名称，如 `mise`、`homebrew`、`skills`、`gh-skill`。对象唯一时可省略 |
 | 标识 | `--id` | 该管理器中的原生标识，从列表复制 |
 | 范围 | `--scope` | 全局、项目、配置目录或安装路径。对象唯一时可省略 |
-| Claude 配置 | `--profile` | 配置全称（如 `claude-kimi`）、旧短名或绝对目录 |
-| 插件作用层 | `--plugin-scope` | `user`、`project` 或 `local` |
+| 插件宿主 | `--host` | 插件或市场宿主：`claude` 或 `codex`（`plugin ls` / `market ls` 省略时聚合两者） |
+| 插件作用层 | `--layer` | Claude 插件作用层：`user`、`project` 或 `local` |
 | 项目目录 | `--project-dir <DIR>` | mise 项目操作和项目级技能、插件；省略时从调用目录定位，显式路径优先 |
 | 显示语言 | `--lang <LANG>` | 覆盖当次运行的界面和帮助语言（`en` 或 `zh` / `zh-CN`） |
 | 配置目标 | 目标路径 | 默认写家目录路径；自定义 `destDir` 时写该根内的路径 |
 
-目标与 `--` 之后的参数一律按值处理，不会被解析成原生命令的选项。会先切换到稳定目录的启动器用顶层 `--caller-dir <DIR>` 传递来源，来源未知时传 `--caller-dir=-`，此时项目操作须给出绝对 `--project-dir`。这两个参数只由 mo 解析，规则见 [mise 项目目录定位](architecture.md#mise-项目目录定位)。
+目标与 `--` 之后的参数一律按值处理，不会被解析成原生命令的选项。会先切换到稳定目录的启动器用隐藏的顶层 `--caller-dir <DIR>` 传递来源，来源未知时传 `--caller-dir=-`，此时项目操作须给出绝对 `--project-dir`。这两个参数只由 mo 解析，规则见 [mise 项目目录定位](architecture.md#mise-项目目录定位)。
 
-对象键在所有入口共用，字段是「管理器 + 原生标识 + 范围」。配置用目标路径扩展范围；Claude 插件的范围带配置目录和作用层。不要做成各入口私有的键。
+对象键在所有入口共用，字段是「管理器 + 原生标识 + 范围」。配置用目标路径扩展范围；Claude 插件针对官方 `~/.claude` 目录并显式指定作用层。不要做成各入口私有的键。
 
 配置示例（默认目标根）：
 
 ```sh
 mo config                                   # 列出受管文件和当次差异
-mo config show ~/.claude-kimi/settings.json
-mo config diff ~/.claude-kimi/settings.json
-mo config edit ~/.claude-kimi/settings.json
-mo config apply ~/.claude-kimi/settings.json --preview
+mo config show ~/.claude/settings.json
+mo config diff ~/.claude/settings.json
+mo config edit ~/.claude/settings.json
+mo config apply ~/.claude/settings.json --preview
 mo config re-add <家目录路径>
 mo config add <家目录路径>
 mo config forget <家目录路径>
@@ -76,7 +76,7 @@ mise 示例：`mo app unuse --manager mise --id node@22 --scope project --projec
 
 列表默认把不同管理器的对象排在一起，同名对象各占一行，不合并。管理器、范围和状态是筛选条件，不是必经的第一步。已安装、配置已声明但未安装、以及显式指定要安装的包可区分。
 
-按 `/` 做模糊加子串匹配，同时匹配名称、标识、管理器、范围和路径，忽略大小写，命中字符有标记。`/kimi` 能找到 `claude-kimi`，`/skills` 能找到 `mattpocock/skills`。多选的已选数量包含被筛选隐藏的条目。
+按 `/` 做模糊加子串匹配，同时匹配名称、标识、管理器、范围和路径，忽略大小写，命中字符有标记。`/claude` 能找到 Claude Code，`/skills` 能找到 `mattpocock/skills`。多选的已选数量包含被筛选隐藏的条目。
 
 本次能从原生来源读到的对象照常显示；某个来源失败时只在页脚汇总一行，展开后看原因。列表按需重新读取原生来源，不缓存到下一次运行。
 
@@ -86,9 +86,9 @@ mise 示例：`mo app unuse --manager mise --id node@22 --scope project --projec
 | 终端 Agent 的那份安装 | `agent` | `app` |
 | 单个技能 | `skill` | Agent 详情 |
 | 能力包 | `pack` | — |
-| 插件 | `plugin` | Agent 或 Claude 配置详情 |
+| 插件 | `plugin` | Agent 详情 |
 | 插件市场 | `market` | Agent 详情 |
-| chezmoi 已纳入的文件 | `config` | Claude 配置详情 |
+| chezmoi 已纳入的文件 | `config` | Agent 详情 |
 
 同一对象无论从哪个入口进入，动作集只由对象和原生能力决定。同一份安装从多个入口可见时，底层仍是同一个原生适配器。
 
@@ -134,18 +134,18 @@ mise 示例：`mo app unuse --manager mise --id node@22 --scope project --projec
 
 ## Claude 与配置呈现
 
-- `app` 里 Claude Code 是一个安装对象，可进入它的配置范围。
-- `agent` 里配置名显示为 `claude-kimi`、`claude-glm` 等全称，目录另列；独立的 Kimi、MiMo 显示各自的应用名。
-- `config` 里是各套家目录下的 `settings.json`。
+- `app` 里 Claude Code 是一个 mise 安装对象。
+- `agent` 里官方 Claude Code（`~/.claude`）与独立终端 Agent（`codex`、`grok`、`kimi`、`mimo`、`agy`、`zcode` 等）各自成行。
+- `config` 里 `~/.claude/settings.json` 受 chezmoi 托管时以家目录相对路径展示。
 
-Claude Code（包括 `claude-kimi`、`claude-mi` 等配置范围）不扫描 `~/.agents/skills`，Claude 入口不去扫该目录。插件的 project 和 local 层只在工作目录是真正仓库时提供；在家目录请求 project 层直接报错。
+官方 Claude Code（`~/.claude`）不扫描 `~/.agents/skills`，Claude 入口不去扫该目录。插件的 project 和 local 层只在工作目录是真正仓库时提供；在家目录请求 project 层直接报错。
 
 配置详情可用 `cat` 查看本机文件，编辑托管源交给 `chezmoi edit`（已有编辑器设置优先，默认 Vim）。普通托管文件可用 Vim 只读并排对比本机文件与目标内容；需要运行模板、解密或外部操作的目标说明无法并排比较。
 
-## 技能与插件对照
+## 技能与插件检查
 
-技能和插件详情提供只读对照，用可导航的符号矩阵呈现：技能 × Agent、插件 × Claude 配置。单元格只显示当次读到的原值与来源，原值不冒充有效结果，无法核实时标「待核验」；指向同一实际目录的记录标为「同一落点」。窄屏转置矩阵，不退化为竖排文本。共享发现的宿主与 Claude 各套目录在矩阵中分开，数据源也分开。
+`mo skill show <名称>` 只读展示 6 个共享发现宿主（Codex、Grok、agy、Kimi、MiMo、ZCode）的调用状态、原生配置文件路径与可直接复制的 `mo config edit` / `mo config apply --preview` 指引，同时展示官方 `~/.claude` 的 `skillOverrides` 与符号链接状态。`mo skill doctor` 诊断 `~/.claude/skills` 中的悬空软链并通过 `--fix` 清理（自动跳过受 chezmoi 托管的软链）。单元格与状态行只显示当次读到的原值与来源，无法解析的配置标为「待核验」而不中断只读查询。
 
-「漂移」指各套 Claude 之间的差异：安装或启用不一致、`skillOverrides` 不一致、市场路径指到另一套配置目录。
+`mo plugin ls` 与 `mo market ls` 默认并发聚合 Claude Code（`~/.claude`）与 Codex（`~/.codex`），也可通过 `--host claude|codex` 限定单个宿主。
 
 [产品方案](native-first-rebuild.md) · [技术架构](architecture.md) · [技能与插件](skills-and-plugins.md) · [Claude Code 实例](claude-code-instances.md)

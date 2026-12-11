@@ -1,28 +1,20 @@
 mod agent;
 mod app;
-mod cap;
 mod catalog;
 mod chezmoi;
-mod claude_drift;
-mod claude_install;
-mod claude_plugin;
-mod claude_ranges;
 mod cli;
-mod codex_plugin;
 mod config;
 mod dispatch;
 mod help;
 pub(crate) mod i18n;
-mod marketplace;
 mod mise;
 mod native_app;
 mod object;
 mod output;
+mod plugin;
 mod skill;
 pub mod terminal;
 pub(crate) mod util;
-
-pub(crate) use skill::cap_skills;
 
 use cli::{Cli, Section};
 use std::{io, process::ExitCode};
@@ -56,13 +48,11 @@ fn show(req: &Cli) -> io::Result<ExitCode> {
         Some(Section::Config(s)) => config::run(s.c.as_ref()),
         Some(Section::App(s)) => app::run(s.c.as_ref(), c, p),
         Some(Section::Agent(s)) => agent::run(s.c.as_ref(), c, p),
-        Some(Section::Cap(s)) => cap::run(s.c.as_ref(), c, p),
-        Some(Section::Skill(s)) => cap_skills::run(s.c.as_ref(), false, c, p),
-        Some(Section::Pack(s)) => cap_skills::run_pack(s.c.as_ref(), c, p),
-        Some(Section::Plugin(s)) => agent::run_plugins(s.c.as_ref(), c, p),
-        Some(Section::Market(s)) => agent::run_markets(s.c.as_ref(), c, p),
-        Some(Section::Lang(s)) => i18n::run(s.c.as_ref()),
-        Some(Section::Tldr { path }) => help::show(path),
+        Some(Section::Skill(s)) => skill::run(s.c.as_ref(), c, p),
+        Some(Section::Pack(s)) => skill::pack::run(s.c.as_ref(), c, p),
+        Some(Section::Plugin(s)) => plugin::run(s.c.as_ref(), c, p),
+        Some(Section::Market(s)) => plugin::run_markets(s.c.as_ref(), c, p),
+        Some(Section::Lang { value, preview }) => i18n::run(value.as_deref(), *preview),
         None if terminal::presentation::tty() => browse(c, p),
         None => help::stamped().print_help().map(|()| ExitCode::SUCCESS),
     }
@@ -85,13 +75,11 @@ fn browse(c: Option<&str>, p: Option<&str>) -> io::Result<ExitCode> {
             "config" => config::run(None)?,
             "app" => app::run(None, c, p)?,
             "agent" => agent::run(None, c, p)?,
-            "cap" => cap::run(None, c, p)?,
-            "skill" => cap_skills::run(None, false, c, p)?,
-            "pack" => cap_skills::run_pack(None, c, p)?,
-            "plugin" => agent::run_plugins(None, c, p)?,
-            "market" => agent::run_markets(None, c, p)?,
-            "lang" => i18n::run(None)?,
-            "tldr" => help::show(&[])?,
+            "skill" => skill::run(None, c, p)?,
+            "pack" => skill::pack::run(None, c, p)?,
+            "plugin" => plugin::run(None, c, p)?,
+            "market" => plugin::run_markets(None, c, p)?,
+            "lang" => i18n::run(None, false)?,
             _ => ExitCode::SUCCESS,
         };
         Ok(terminal::picker::Flow::Stay)

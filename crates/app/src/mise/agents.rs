@@ -4,7 +4,7 @@ use super::{Res, Session, claude, err, find_mise, unverified, valid_version, ver
 use crate::catalog::{self, BuiltinAgent, UserAgent};
 use crate::i18n::{t, tf};
 use crate::native_app::execution::Launch;
-use crate::{app, claude_install, cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
+use crate::{app, cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt as _;
@@ -208,9 +208,7 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let after = s
-            .agent_inventory(&[])
-            .map_err(|e| claude_install::reason(&e))?;
+        let after = s.agent_inventory(&[]).map_err(|e| claude::reason(&e))?;
         let cur = vers(after.get(&spec.id).map_or(&[][..], Vec::as_slice));
         Ok((
             cur != vstr,

@@ -18,17 +18,16 @@
 
 ## 功能覆盖
 
-| 入口 | 管理对象 | 底层原生工具 / 来源 | 别名 |
-| --- | --- | --- | --- |
-| `mo app` | 语言运行时与命令行应用 | Homebrew、npm、pnpm、mise | — |
-| `mo agent` | 终端 Agent 安装与 Claude Code 多配置范围 | mise、`chezmoi` | — |
-| `mo skill` | 单个技能（默认用户或项目 `.agents/skills`） | `gh skill`、Vercel Skills CLI、本地 `.agents` | `mo cap skill` |
-| `mo pack` | 能力包（共享目录或指定宿主私有根） | `gh skill`、Vercel Skills CLI | `mo cap pack` |
-| `mo plugin` | Claude Code 与 Codex 插件 | `claude plugin`、`codex plugin` | `mo agent plugin` |
-| `mo market` | Claude Code 与 Codex 插件市场 | `claude plugin`、`codex plugin` | `mo agent marketplace` |
-| `mo config` | `chezmoi` 受管文件查看、编辑、单文件应用与收回 | `chezmoi` | — |
-| `mo lang` | 界面语言查看与持久化设置（`en` / `zh-CN`） | `~/.config/macops/config.toml` | — |
-| `mo tldr` | 任意子命令的离线用法速查 | 内置命令树 | — |
+| 入口 | 管理对象 | 底层原生工具 / 来源 |
+| --- | --- | --- |
+| `mo app` | 语言运行时与命令行应用 | Homebrew、npm、pnpm、mise |
+| `mo agent` | 终端 Agent 安装与官方 Claude Code（`~/.claude`） | mise、`chezmoi` |
+| `mo skill` | 单个技能（默认用户或项目 `.agents/skills`）、调用模式与悬空软链诊断 | `gh skill`、Vercel Skills CLI、本地 `.agents` |
+| `mo pack` | 能力包（共享目录或显式单宿主私有根） | `gh skill`、Vercel Skills CLI |
+| `mo plugin` | Claude Code（`~/.claude`）与 Codex（`~/.codex`）插件 | `claude plugin`、`codex plugin`、`~/.codex/config.toml` |
+| `mo market` | Claude Code 与 Codex 插件市场 | `claude plugin`、`codex plugin` |
+| `mo config` | `chezmoi` 受管文件查看、编辑、单文件应用与收回 | `chezmoi` |
+| `mo lang` | 界面语言查看与持久化设置（`en` / `zh-CN`） | `~/.config/macops/config.toml` |
 
 ## 安装
 
@@ -61,28 +60,31 @@ mo --help
 
 ```sh
 mo                                              # 打开内联交互主菜单
-mo app list                                     # 并列列出 Homebrew / npm / pnpm / mise 应用
-mo agent list                                   # 查看终端 Agent 与 Claude Code 配置范围
-mo skill list                                   # 查看技能、来源与安装落点
-mo pack list                                    # 查看已安装能力包
-mo plugin list --manager codex-plugin           # 查看 Codex 插件
-mo market list --manager codex-plugin           # 查看 Codex 插件市场
-mo config list                                  # 查看 chezmoi 受管文件与当次差异
-mo tldr pack                                    # 离线查看 pack 子命令用法
+mo app ls                                       # 并列列出 Homebrew / npm / pnpm / mise 应用
+mo agent ls                                     # 查看终端 Agent 与官方 Claude Code
+mo skill ls                                     # 查看技能、来源、调用模式（auto/manual）与安装落点
+mo skill doctor                                 # 诊断 ~/.claude/skills 中的悬空符号链接
+mo pack ls                                      # 查看已安装能力包
+mo plugin ls                                    # 聚合查看 Claude Code 与 Codex 插件
+mo market ls                                    # 聚合查看 Claude Code 与 Codex 插件市场
+mo config ls                                    # 查看 chezmoi 受管文件与当次差异
+mo pack --help                                  # 离线查看 pack 子命令用法
 ```
 
 ### 预览、脚本与结构化输出
 
 - **只看不跑**：任何写操作附加 `--preview`，仅打印语义原生命令和作用范围，不启动底层工具。
-- **无交互精确指定**：使用 `--manager`、`--id`、`--scope`（配置使用目标路径，Claude 插件另可用 `--profile` 与 `--plugin-scope`）消除歧义；无终端且存在歧义时以退出码 `3` 失败并列出候选。
+- **无交互精确指定**：使用 `--manager`、`--id`、`--scope`（配置使用目标路径；插件使用 `--host claude|codex` 与 `--layer user|project|local`）消除歧义；无终端且存在歧义时以退出码 `3` 失败并列出候选。
+- **高频短动词**：常用子命令同时支持 `ls`、`add`、`update`、`rm` 短别名与 `list`、`install`、`upgrade`、`uninstall`。
 - **机器可读输出**：列表、详情与预览支持 `--json` 和 `--format tsv`（数据写入 stdout，诊断写入 stderr）。
 
 ```sh
-mo config diff ~/.claude-kimi/settings.json
-mo config apply ~/.claude-kimi/settings.json --preview
-mo pack install mattpocock/skills --profile claude-kimi --preview
-mo app list --json
-mo app list --format tsv
+mo config diff ~/.claude/settings.json
+mo config apply ~/.claude/settings.json --preview
+mo pack install mattpocock/skills --host claude --preview
+mo skill ls --mode auto --json
+mo plugin ls --host codex --json
+mo app ls --format tsv
 ```
 
 ## 语言与配置
@@ -98,10 +100,10 @@ mo app list --format tsv
 
 ```sh
 mo lang                      # 查看当前语言、生效来源和配置文件路径
-mo lang show --json          # 以 JSON 输出语言状态
-mo lang set zh --preview     # 预览向 config.toml 写入 lang = "zh-CN"
-mo lang set zh               # 将默认语言持久化为简体中文
-mo lang set en               # 切回默认英文
+mo lang --json               # 以 JSON 输出语言状态
+mo lang zh --preview         # 预览向 config.toml 写入 lang = "zh-CN"
+mo lang zh                   # 将默认语言持久化为简体中文
+mo lang en                   # 切回默认英文
 ```
 
 将 `NO_COLOR` 设为任意非空值时关闭 ANSI 色彩，但保留原有布局与状态符号（空值 `NO_COLOR=""` 不生效）。
@@ -111,7 +113,7 @@ mo lang set en               # 切回默认英文
 - **单文件 `config apply`**：`mo config apply` 必须指向实际 `chezmoi` `destDir` 内的单个文件；无目标、目录或全量 `apply` 在启动前以退出码 `4` 拒绝。
 - **语义不混淆**：mise 的 `unuse`（移除配置请求）与 `uninstall`（删除已安装版本）保持独立；跨管理器同名对象并列展示，不静默合并。
 - **防止参数注入**：用户提供的目标与标识始终按位置参数或 `--` 之后的值传递，不会被原生命令解析为选项。
-- **严格范围隔离**：Claude Code 入口（含 `claude-kimi`、`claude-mi` 等配置范围）不扫描 `~/.agents/skills`；`mo` 不读取 `~/.cursor`，也不读写旧状态目录 `~/.local/state/macops`。
+- **严格范围隔离**：官方 Claude Code（`~/.claude`）不扫描 `~/.agents/skills`；`mo` 不读取 `~/.cursor`，也不读写旧状态目录 `~/.local/state/macops`。
 
 | 退出码 | 含义 |
 | --- | --- |

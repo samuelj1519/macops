@@ -153,47 +153,47 @@ fn ce_e8_agent_show_respects_explicit_manager_and_scope_flags() {
 fn claude_entries_never_scan_shared_agents_skills_and_reject_home_git_project_scope() {
     let env = TestEnv::new("agent-claude-boundaries");
 
-    // Seed `~/.agents/skills/shared-only` (shared skill dir) and `~/.claude-kimi`
+    // Seed `~/.agents/skills/shared-only` (shared skill dir) and official `~/.claude`
     env.write(
         "home/.agents/skills/shared-only/SKILL.md",
         "---\nname: shared-only\n---\n",
     );
-    env.write(
-        "home/.claude-kimi/settings.json",
-        r#"{"enabledPlugins":{}}"#,
-    );
     env.write("home/.claude/settings.json", r#"{"enabledPlugins":{}}"#);
 
-    // Install fake claude binary inside a mise-like path and on PATH
+    // Install fake claude binary inside PATH
     install_step6_plugin(&env.bin.join("claude"));
 
-    // 1. `mo agent show claude-kimi` shows the profile and NEVER surfaces `shared-only` from ~/.agents/skills
-    let show = env.run(&["agent", "show", "claude-kimi"]);
+    // 1. `mo agent show claude` shows official ~/.claude and NEVER surfaces `shared-only` from ~/.agents/skills
+    let show = env.run(&["agent", "show", "claude"]);
     let show_text = text(&show);
-    assert!(show_text.contains("claude-kimi"), "{show_text}");
+    assert!(show.status.success(), "{show_text}");
+    assert!(show_text.contains(".claude"), "{show_text}");
     assert!(
         !show_text.contains("shared-only"),
         "Claude entry must never scan ~/.agents/skills:\n{show_text}"
     );
+    // Custom multi-Claude profiles are rejected
+    let custom = env.run(&["agent", "show", "claude-kimi"]);
+    assert!(
+        !custom.status.success(),
+        "custom Claude profile must be rejected:\n{}",
+        text(&custom)
+    );
 
-    // 2. Even if `$HOME` itself has `.git` metadata, `--plugin-scope project` and `local` MUST fail with zero writes!
+    // 2. Even if `$HOME` itself has `.git` metadata, `--layer project` and `local` MUST fail with zero writes!
     init_git_repo(&env.home);
-    let kimi_dir = env.home.join(".claude-kimi").display().to_string();
-    let log = env.home.join(".claude-kimi/plugins/native.log");
+    let log = env.home.join(".claude/plugins/native.log");
     for layer in ["project", "local"] {
         let out = env.run_in(
             &env.home,
             &[
-                "agent",
                 "plugin",
                 "install",
                 "demo@fixture",
-                "--manager",
-                "claude-plugin",
-                "--plugin-scope",
+                "--host",
+                "claude",
+                "--layer",
                 layer,
-                "--scope",
-                &kimi_dir,
             ],
         );
         assert!(

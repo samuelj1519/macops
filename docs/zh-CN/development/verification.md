@@ -38,7 +38,7 @@
 
 定向运行单个测试目标或用例直接使用 Cargo 原生命令（例如 `cargo test --workspace --locked --lib -- prop_` 或 `cargo test --workspace --locked --test cli -- help_`）。GitHub Actions 的 `audit` 作业还会核对所有工作区成员继承 `[lints] workspace = true`。
 
-运行时国际化覆盖 `crates/app/src/i18n.rs` 与内嵌词表 `crates/app/locales/{en,zh-CN}.toml`（默认英文，通过 `--lang`、`MO_LANG`、`~/.config/macops/config.toml` 或 `mo lang set` 切换 `zh-CN`）。`crates/app/tests/unit/i18n.rs` 校验英文与简体中文词表键集合和占位符完全一致、语言解析优先级正确，且源码中引用的所有静态键均存在于 `en.toml`。
+运行时国际化覆盖 `crates/app/src/i18n.rs` 与内嵌词表 `crates/app/locales/{en,zh-CN}.toml`（默认英文，通过 `--lang`、`MO_LANG`、`~/.config/macops/config.toml` 或 `mo lang <en|zh>` 切换 `zh-CN`）。`crates/app/tests/unit/i18n.rs` 校验英文与简体中文词表键集合和占位符完全一致、语言解析优先级正确，且源码中引用的所有静态键均存在于 `en.toml`。
 
 常规测试完全确定、离线，不依赖某台机器上的工具版本。`native` 测试动态探测本机的 `chezmoi`、`mise`、`brew` 和终端能力；缺少前置条件时记 `not_run`。运行日志和构建输出放到 Git 排除的 `artifacts/` 或 `target/`，`artifacts/` 只在审查期间保留。
 
@@ -61,7 +61,7 @@
 | 无终端执行与 `--preview` | 无终端且参数完整、无歧义时打印预览后执行一次；`--preview` 打印相同内容，写次数为零。 | 随机参数完整度与终端状态。 |
 | 启动前复核 | 预览后键不再唯一、路径越出范围或 `destDir`、文件变为目录时零启动。 | 预览与启动之间的随机变化序列。 |
 | 旧状态目录 | 任何入口都不读、不写 `~/.local/state/macops`。 | 随机命令序列下的文件访问记录。 |
-| Claude 不扫描 `~/.agents` | Claude 入口（含 `claude-kimi`、`claude-mi`）不打开、不枚举 `~/.agents`。 | 随机 Claude 配置范围集合。 |
+| Claude 不扫描 `~/.agents` | 官方 Claude Code（`~/.claude`）入口不打开、不枚举 `~/.agents`，并拒绝自定义 `~/.claude-*` 范围。 | 随机 Claude 范围输入与宿主查询。 |
 | 不读 `~/.cursor` | 任何入口都不访问 `~/.cursor`。 | 随机命令序列下的文件访问记录。 |
 | `unuse` 与 `uninstall` 分开 | `unuse` 只移除所选配置请求，保留安装；`uninstall` 只移除指定的完整版本，保留配置请求。 | 随机的请求与已装版本组合。 |
 | 退出码 | 原生已启动时透传原生退出码；mo 拒绝、歧义、用法错误、读回待核验、启动失败分别为 4、3、2、5、6。 | 随机原生退出码与失败时点。 |

@@ -28,7 +28,7 @@ master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 140, 0, 0))
 saved = termios.tcgetattr(slave)
 process = subprocess.Popen(
-    [program, "cap", "pack"],
+    [program, "--lang", "zh", "pack"],
     stdin=slave,
     stdout=slave,
     stderr=slave,
@@ -56,27 +56,20 @@ try:
     ]
     if scenario == "cancel":
         steps.extend([
-            ("╭─ 宿主能力包", b"1\r"),
-            ("来源仓库或本地绝对目录", b"owner/pack\r"),
+            ("╭─ Claude Code", b"1\r"),
+            ("能力包来源", b"owner/pack\r"),
             ("Native fixture confirmation [y/N]", b"n\r"),
-            ("↵ 返回", b"\r"),
         ])
     else:
         assert scenario == "manage"
         steps.extend([
-            ("╭─ Claude Code 配置目录", b"1\r"),
-            ("╭─ 宿主能力包", b"2\r"),
-            ("╭─ 已安装的能力包", b"1\r"),
+            ("╭─ Claude Code", b"1\r"),
             ("╭─ 能力包 · owner/pack", b"1\r"),
-            ("↵ 返回", b"\r"),
-            ("╭─ 已安装的能力包", b"1\r"),
+            ("╭─ Claude Code", b"1\r"),
             ("╭─ 能力包 · owner/pack", b"2\r"),
-            ("↵ 返回", b"\r"),
-            ("╭─ 已安装的能力包", b"\r"),
         ])
     steps.extend([
-        ("╭─ 宿主能力包", b"\x1b"),
-        ("╭─ 能力包", b"\x1b"),
+        ("╭─ Claude Code", b"\x1b"),
     ])
     for text, answer in steps:
         consumed = read_until(text, consumed)

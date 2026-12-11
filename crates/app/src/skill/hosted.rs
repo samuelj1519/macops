@@ -1,18 +1,17 @@
 //! Explicit user-level packs installed by Skills CLI into one host's skill directory.
 
-use super::{Io, Res, Skill, VERCEL};
-use crate::cap::{
-    Npx, ask_source, display_source, exact_pack_source, selector, vercel_lock_at, vercel_name,
+use super::vercel::{
+    Npx, ask_source, display_source, exact_pack_source, source_id, vercel_lock_at, vercel_name,
 };
-use crate::claude_ranges::{DEFAULT_PROFILE_NAME, Ranges, profile_name_matches};
-use crate::cli::{self, CapSkillTarget, CapSkills, PackHost};
+use super::{Io, Res, Skill, VERCEL, invocation};
+use crate::cli::{self, PackCommand, PackHost, PackTarget};
 use crate::dispatch::{self, Identity, Operation};
-use crate::skill::{invocation, source_id};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::{operation, presentation};
-use crate::util::{canon_or, disp, jstr, ok_or, present};
+use crate::util::{disp, jstr, ok_or, present};
 use crate::{app, i18n, object::ObjectKey};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{fs, process::ExitCode, time::UNIX_EPOCH};
@@ -43,23 +42,14 @@ fn meta(k: PackHost) -> (&'static str, &'static str, &'static str) {
     }
 }
 impl Host {
-    fn select(kind: PackHost, prof: Option<&str>) -> Res<Option<Self>> {
+    fn select(kind: PackHost) -> Res<Self> {
         let home = dispatch::home()?;
-        let ok_p = kind == PackHost::Claude || prof.is_none();
-        ok_or(ok_p, i18n::t("hosted_pack.err_profile_claude_only"))?;
-        let config = if kind == PackHost::Claude {
-            let Some(c) = claude_config(&home.path, prof)? else {
-                return Ok(None);
-            };
-            c
-        } else {
-            home.path.join(meta(kind).2)
-        };
+        let config = home.path.join(meta(kind).2);
         let ok_s = config.to_str().is_some_and(|v| v == v.trim());
         ok_or(ok_s, i18n::t("hosted_pack.err_host_dir_whitespace"))?;
         let host = Self(kind, home, config);
         host.boundary()?;
-        Ok(Some(host))
+        Ok(host)
     }
     fn skills(&self) -> PathBuf {
         self.2.join("skills")
@@ -163,6 +153,7 @@ impl Host {
         let env: &[&str] = &["PATH", "CLAUDE_CONFIG_DIR", "XDG_STATE_HOME"];
         let head = (action, &key, imp.as_str());
         let op = Operation::new(head, (&npx.0, &npx.2.cwd, &args), (false, env));
+        let still_kept = Cell::new(false);
         let read = || {
             let after = self.snap(Some(src))?;
             if act == Act::Remove {
@@ -174,6 +165,7 @@ impl Host {
                         rem.push(n.as_str());
                     }
                 }
+                still_kept.set(!rem.is_empty());
                 let msg = if rem.is_empty() {
                     i18n::t("hosted_pack.all_removed").into()
                 } else {
@@ -199,7 +191,14 @@ impl Host {
             )?;
             self.check_remove(&ms)
         };
-        Ok(op.exec(pv, check, read))
+        let res = op.exec(pv, check, read);
+        Ok(res.map(|code| {
+            if !pv && act == Act::Remove && still_kept.get() && code == ExitCode::SUCCESS {
+                ExitCode::FAILURE
+            } else {
+                code
+            }
+        }))
     }
     fn groups(&self, src: Option<&str>) -> Res<BTreeMap<String, Vec<String>>> {
         let snap = self.snap(src)?;
@@ -241,44 +240,6 @@ pub(crate) fn iso_utc_ms(date: &str) -> Option<u128> {
     let days = (yr - 1970) * 365 + lp(yr - 1) - lp(1969) + md[..idx].iter().sum::<u64>() + dy - 1;
     let ms = (((days * 24 + hr) * 60 + mn) * 60 + sc) * 1000 + n(20, 23)?;
     Some(u128::from(ms))
-}
-fn claude_config(home: &Path, prof: Option<&str>) -> Res<Option<PathBuf>> {
-    let canon = prof.and_then(|v| Path::new(v).canonicalize().ok());
-    let mut cands = Vec::new();
-    if home.join(".claude").is_dir() {
-        cands.push((DEFAULT_PROFILE_NAME.into(), home.join(".claude")));
-    }
-    for r in Ranges::discover().rows {
-        let d = canon_or(r.dir);
-        if d.is_dir() {
-            cands.push((r.name, d));
-        }
-    }
-    let keep = |(n, p): &(String, PathBuf)| {
-        prof.is_none_or(|v| {
-            profile_name_matches(n, v) || Path::new(v) == p || canon.as_ref() == Some(p)
-        })
-    };
-    cands.retain(keep);
-    if cands.len() == 1 {
-        return Ok(cands.pop().map(|(_, c)| c));
-    }
-    ok_or(
-        !cands.is_empty(),
-        i18n::t("hosted_pack.err_claude_profile_not_found"),
-    )?;
-    let fmt = |(n, c): &(String, PathBuf)| format!("{n} · {}", c.display());
-    let ch: Vec<_> = cands.iter().map(fmt).collect();
-    let msg = i18n::tf(
-        "hosted_pack.err_claude_profile_ambiguous",
-        &[("choices", &ch.join("\n"))],
-    );
-    ok_or(presentation::tty(), &msg)?;
-    let tbl: Vec<_> = ch.into_iter().map(|c| vec![c]).collect();
-    let hdr = [i18n::t("hosted_pack.col_profile")];
-    let idx = picker::choose_one(&hdr, &tbl, i18n::t("hosted_pack.title_claude_profile"), 0)
-        .map_err(|e| e.to_string())?;
-    Ok(idx.map(|i| cands.swap_remove(i).1))
 }
 fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
     let groups = match host.groups(src) {
@@ -324,23 +285,22 @@ fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
     }
     Ok(ExitCode::SUCCESS)
 }
-pub(super) fn run(cmd: &CapSkills, target: &CapSkillTarget) -> Io {
-    let sel = selector(target);
+pub(super) fn run(cmd: &PackCommand, target: &PackTarget) -> Io {
+    let sel = target.args.resolve();
     let err = i18n::t("hosted_pack.err_host_pack_scope");
     if sel.manager.as_deref().is_some_and(|m| m != "skills") {
         return app::stop(err);
     }
     let kind = target.host.unwrap_or(PackHost::Claude);
-    let host = match Host::select(kind, target.profile.as_deref()) {
-        Ok(Some(h)) => h,
-        Ok(None) => return Ok(ExitCode::SUCCESS),
+    let host = match Host::select(kind) {
+        Ok(h) => h,
         Err(r) => return app::stop(&r),
     };
     let sc_ok = |s: &str| matches!(s, "user" | "global") || s == disp(&host.skills());
     if sel.scope.as_deref().is_some_and(|s| !sc_ok(s)) {
         return app::stop(err);
     }
-    if matches!(cmd, CapSkills::List(_)) {
+    if matches!(cmd, PackCommand::List(_)) {
         return show(&host, sel.id.as_deref(), false);
     }
     let Some(src) = sel.id.as_deref().filter(|s| source_id(s)) else {
@@ -348,17 +308,14 @@ pub(super) fn run(cmd: &CapSkills, target: &CapSkillTarget) -> Io {
     };
     let go = |act, pv| host.prepare(act, src, pv).unwrap_or_else(|r| app::stop(&r));
     match cmd {
-        CapSkills::Install {
-            cap,
-            source: None,
-            member,
-            ..
-        } if member.is_empty() => go(Act::Install, cap.preview),
-        CapSkills::Install { .. } => app::stop(i18n::t("hosted_pack.err_host_install_full_pack")),
-        CapSkills::Configure { .. } => app::stop(i18n::t("hosted_pack.err_host_pack_readonly")),
-        CapSkills::Upgrade(w) => go(Act::Refresh, w.preview),
-        CapSkills::Uninstall(w) => go(Act::Remove, w.preview),
-        CapSkills::Show(_) | CapSkills::List(_) => show(&host, Some(src), true),
+        PackCommand::Install { pack, member, .. } if member.is_empty() => {
+            go(Act::Install, pack.preview)
+        }
+        PackCommand::Install { .. } => app::stop(i18n::t("hosted_pack.err_host_install_full_pack")),
+        PackCommand::Upgrade(w) => go(Act::Refresh, w.preview),
+        PackCommand::Uninstall { pack, .. } => go(Act::Remove, pack.preview),
+        PackCommand::Show(_) | PackCommand::List(_) => show(&host, Some(src), true),
+        PackCommand::Catalog { .. } | PackCommand::Native { .. } => Ok(ExitCode::SUCCESS),
     }
 }
 pub(super) fn browse() -> Io {
@@ -369,9 +326,8 @@ pub(super) fn browse() -> Io {
     else {
         return Ok(ExitCode::SUCCESS);
     };
-    let host = match Host::select(HOSTS[idx], None) {
-        Ok(Some(h)) => h,
-        Ok(None) => return Ok(ExitCode::SUCCESS),
+    let host = match Host::select(HOSTS[idx]) {
+        Ok(h) => h,
         Err(r) => return app::stop(&r),
     };
     let go = |act, src: &str| {

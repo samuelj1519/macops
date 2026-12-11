@@ -1,10 +1,12 @@
-use super::invocation::{self, SkillAgent};
-use super::{Ctx, GH, Io, Res, Scope, Skill, VERCEL, disk, gh_inventory, install_gh, inventory};
-use super::{launch, mutation_paths, open_skill, package, source_id, view_inventory};
-use crate::cap::vercel_lock_at;
-use crate::cap::{Npx, VERCEL_PACKAGE, ask_source, display_source, run_native, selector};
-pub(crate) use crate::cap::{exact_pack_source, native_value, vercel_name};
-use crate::cli::{self, CapPacks, CapSkills, ObjectArgs};
+//! Skill pack commands (`mo pack`), shared pack mutation, and Vercel lockfile observation.
+
+use super::vercel::{
+    Npx, VERCEL_PACKAGE, ask_source, display_source, exact_pack_source, native_value, run_native,
+    source_id, vercel_lock_at, vercel_name,
+};
+use super::{Ctx, GH, Io, Res, Scope, Skill, VERCEL, disk, gh_inventory, hosted, install_gh};
+use super::{invocation, launch, mutation_paths, open_skill, package};
+use crate::cli::{self, ObjectArgs, PackCommand};
 use crate::dispatch::{self, Operation};
 use crate::terminal::{
     operation,
@@ -13,16 +15,16 @@ use crate::terminal::{
 };
 use crate::util::{self, disp, jstr, ok_or};
 use crate::{app, help, i18n, object::ObjectKey};
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::{collections::BTreeMap, process::ExitCode};
+use std::process::ExitCode;
 
 type Packs<'a> = BTreeMap<(String, &'a str, PathBuf), Vec<Skill>>;
 type Opt<'a> = Option<&'a str>;
-type Flags = (bool, bool, bool);
-#[path = "hosted_pack.rs"]
-pub(crate) mod hosted_pack;
+type ChangeFlags = (bool, bool, bool, bool);
 
-fn res_scopes(val: Opt<'_>, ctx: Ctx<'_>) -> Res<Vec<Scope>> {
+pub(super) fn res_scopes(val: Opt<'_>, ctx: Ctx<'_>) -> Res<Vec<Scope>> {
     if let Some(v) = val {
         return Scope::resolve(v, ctx).map(|s| vec![s]);
     }
@@ -34,83 +36,62 @@ fn res_scopes(val: Opt<'_>, ctx: Ctx<'_>) -> Res<Vec<Scope>> {
     }
     Ok(out)
 }
-pub(crate) fn run_pack(cmd: Option<&CapPacks>, caller: Opt<'_>, proj: Opt<'_>) -> Io {
+pub(crate) fn run(cmd: Option<&PackCommand>, caller: Opt<'_>, proj: Opt<'_>) -> Io {
     let ctx = (caller, proj);
-    match cmd {
-        Some(CapPacks::Native { preview, command }) => {
-            run_native(command, *preview, ctx).unwrap_or_else(|r| app::stop(&r))
-        }
-        Some(CapPacks::Catalog {
-            source,
-            manager,
-            scope,
-        }) => {
-            let go = || {
-                ok_or(source_id(source), i18n::t("cap_skills.err_need_source_id"))?;
-                package(manager, source, &Scope::resolve(scope, ctx)?)
-            };
-            go().unwrap_or_else(|e| app::stop(&e))
-        }
-        Some(CapPacks::Skills(inner)) => run(Some(inner), true, caller, proj),
-        None => run(None, true, caller, proj),
-    }
-}
-pub(crate) fn run(c: Option<&CapSkills>, pack: bool, caller: Opt<'_>, proj: Opt<'_>) -> Io {
-    let ctx = (caller, proj);
-    let Some(inner) = c else {
+    let Some(inner) = cmd else {
         let opts = [
             vec![i18n::t("cap_skills.scope_shared").into()],
             vec![i18n::t("cap_skills.scope_host").into()],
         ];
         let hdr = [i18n::t("cap_skills.col_scope")];
-        if pack
-            && tty()
+        if tty()
             && picker::choose_one(&hdr, &opts, i18n::t("cap_skills.title_packs"), 0)? == Some(1)
         {
-            return hosted_pack::browse();
+            return hosted::browse();
         }
-        return match read(None, false, pack, ctx) {
-            Ok(code) => code,
-            Err(e) if !pack => {
-                let msg = i18n::tf("cap_skills.source_unverified", &[("err", &e)]);
-                dispatch::print(&msg).map(|()| ExitCode::SUCCESS)
-            }
-            Err(e) => app::stop(&e),
-        };
+        return read_packs(None, false, ctx).unwrap_or_else(|e| app::stop(&e));
     };
-    let tgt = match inner {
-        CapSkills::List(t) | CapSkills::Show(t) => t,
-        CapSkills::Install { cap: w, .. }
-        | CapSkills::Configure { cap: w, .. }
-        | CapSkills::Upgrade(w)
-        | CapSkills::Uninstall(w) => &w.target,
-    };
-    if tgt.host.is_some() || tgt.profile.is_some() {
-        return if pack {
-            hosted_pack::run(inner, tgt)
-        } else {
-            app::stop(i18n::t("cap_skills.err_use_cap_pack_for_host"))
-        };
-    }
-    let sel = selector(tgt);
-    let res = match inner {
-        CapSkills::List(_) => read(Some(&sel), false, pack, ctx),
-        CapSkills::Show(_) => read(Some(&sel), true, pack, ctx),
-        CapSkills::Install {
-            cap,
+    match inner {
+        PackCommand::Native { preview, command } => {
+            return run_native(command, *preview, ctx).unwrap_or_else(|r| app::stop(&r));
+        }
+        PackCommand::Catalog {
             source,
+            manager,
+            scope,
+        } => {
+            let go = || {
+                ok_or(source_id(source), i18n::t("cap_skills.err_need_source_id"))?;
+                package(manager, source, &Scope::resolve(scope, ctx)?)
+            };
+            return go().unwrap_or_else(|e| app::stop(&e));
+        }
+        _ => {}
+    }
+    let tgt = match inner {
+        PackCommand::List(t) | PackCommand::Show(t) => t,
+        PackCommand::Install { pack, .. }
+        | PackCommand::Upgrade(pack)
+        | PackCommand::Uninstall { pack, .. } => &pack.target,
+        PackCommand::Catalog { .. } | PackCommand::Native { .. } => return Ok(ExitCode::SUCCESS),
+    };
+    if tgt.host.is_some() {
+        return hosted::run(inner, tgt);
+    }
+    let sel = tgt.args.resolve();
+    let res = match inner {
+        PackCommand::List(_) => read_packs(Some(&sel), false, ctx),
+        PackCommand::Show(_) => read_packs(Some(&sel), true, ctx),
+        PackCommand::Install {
+            pack,
             member,
             all_members,
-        } => install_cap(
-            &sel,
-            source.as_deref(),
-            member,
-            (*all_members, cap.preview, pack),
-            ctx,
-        ),
-        CapSkills::Configure { agent, .. } => configure_cap(&sel, pack, *agent, ctx),
-        CapSkills::Upgrade(w) => change(&sel, (pack, false, w.preview), ctx),
-        CapSkills::Uninstall(w) => change(&sel, (pack, true, w.preview), ctx),
+        } => install_cap(&sel, None, member, (*all_members, pack.preview, true), ctx),
+        PackCommand::Upgrade(w) => change(&sel, (true, false, w.preview, false), ctx),
+        PackCommand::Uninstall { pack, all_agents } => {
+            change(&sel, (true, true, pack.preview, *all_agents), ctx)
+        }
+        PackCommand::Catalog { .. } | PackCommand::Native { .. } => Ok(Ok(ExitCode::SUCCESS)),
     };
     res.unwrap_or_else(|e| app::stop(&e))
 }
@@ -148,35 +129,12 @@ fn pack_groups(scopes: &[Scope], mgr: Opt<'_>, id: Opt<'_>) -> Res<(Packs<'stati
     }
     Ok((groups, notices))
 }
-pub(super) fn read(target: Option<&ObjectArgs>, show: bool, pack: bool, ctx: Ctx<'_>) -> Res<Io> {
+fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) -> Res<Io> {
     let empty = ObjectArgs::default();
     let tgt = target.unwrap_or(&empty);
-    let sc = tgt.scope.as_deref();
-    if !pack {
-        let bad = tgt
-            .id
-            .as_deref()
-            .is_some_and(|n| n.is_empty() || n.contains('/'));
-        ok_or(!bad, i18n::t("cap_skills.err_find_by_skill_name"))?;
-        let abs = sc.is_some_and(|s| Path::new(s).is_absolute());
-        if let Some(s) = sc.filter(|_| !abs && show) {
-            Scope::resolve(s, ctx)?;
-        }
-        let mut scopes = res_scopes(if abs || show { None } else { sc }, ctx)?;
-        if let Some(p) = sc.filter(|_| abs && !show) {
-            scopes.retain(|x| x.1 == Path::new(p));
-        }
-        return Ok(view_inventory(
-            tgt,
-            &scopes,
-            &dispatch::home()?.path,
-            show,
-            ctx,
-        ));
-    }
     let ok = (!show || tgt.id.is_some()) && tgt.id.as_deref().is_none_or(source_id);
     ok_or(ok, i18n::t("cap_skills.err_pack_source_format"))?;
-    let scopes = res_scopes(sc, ctx)?;
+    let scopes = res_scopes(tgt.scope.as_deref(), ctx)?;
     if !show && tty() {
         return Ok(browse_packs(tgt, &scopes, ctx));
     }
@@ -267,8 +225,8 @@ fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
             match i {
                 0 | 1 => {
                     let s = ObjectArgs::of(mgr, src, &disp(dir));
-                    let c =
-                        change(&s, (true, i == 1, false), ctx).unwrap_or_else(|e| app::stop(&e))?;
+                    let c = change(&s, (true, i == 1, false, false), ctx)
+                        .unwrap_or_else(|e| app::stop(&e))?;
                     operation::return_if_needed(c == ExitCode::SUCCESS)?;
                     return Ok(Flow::Reload);
                 }
@@ -312,54 +270,6 @@ fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
     )?;
     Ok(ExitCode::SUCCESS)
 }
-fn configure_cap(target: &ObjectArgs, pack: bool, agent: SkillAgent, ctx: Ctx<'_>) -> Res<Io> {
-    let home = dispatch::home()?;
-    let id = target
-        .id
-        .as_deref()
-        .ok_or_else(|| i18n::t("cap_skills.err_need_target"))?;
-    let cdir = invocation::codex_skills_dir(&home.path);
-    let ccan = cdir.canonicalize().ok();
-    let is_cx = |s: &str| {
-        let d = Path::new(s);
-        d == cdir
-            || d == home.path.join(".codex/skills")
-            || (ccan.is_some() && d.canonicalize().ok() == ccan)
-    };
-    let scopes = if !pack && target.scope.as_deref().is_some_and(is_cx) {
-        Vec::new()
-    } else {
-        res_scopes(target.scope.as_deref(), ctx)?
-    };
-    let owned = if pack {
-        ok_or(source_id(id), i18n::t("cap_skills.err_pack_source_format"))?;
-        let (groups, _) = pack_groups(&scopes, target.manager.as_deref(), Some(id))?;
-        ok_or(
-            groups.len() == 1,
-            i18n::t("cap_skills.err_pack_missing_or_ambiguous"),
-        )?;
-        groups.into_values().next().unwrap_or_default()
-    } else {
-        ok_or(
-            !id.is_empty() && !id.contains('/'),
-            i18n::t("cap_skills.err_need_skill_name"),
-        )?;
-        let all = inventory(&scopes, &home.path, target.manager.as_deref()).0;
-        let hits: Vec<_> = all
-            .into_iter()
-            .filter(|r| r.matches(target, &scopes))
-            .collect();
-        ok_or(
-            hits.len() == 1,
-            i18n::t("cap_skills.err_skill_missing_or_ambiguous"),
-        )?;
-        hits
-    };
-    let refs: Vec<_> = owned.iter().collect();
-    let lines = invocation::guidance(Some(agent), &refs, &home.path)?;
-    let pr = lines.iter().try_for_each(|l| dispatch::print(l));
-    Ok(pr.map(|()| ExitCode::SUCCESS))
-}
 pub(super) fn observed(sc: &Scope, mgr: &'static str) -> Res<Vec<Skill>> {
     if mgr == GH {
         return gh_inventory(&launch(GH, sc, None)?, sc);
@@ -390,8 +300,13 @@ pub(super) fn vercel_lock_path(sc: &Scope) -> Res<(PathBuf, PathBuf)> {
     let lock = sc.0.path.join(".agents/.skill-lock.json");
     Ok((sc.0.path.clone(), lock))
 }
-fn install_cap(tgt: &ObjectArgs, s: Opt<'_>, ms: &[String], fl: Flags, ctx: Ctx<'_>) -> Res<Io> {
-    let (all, pv, pack) = fl;
+pub(super) fn install_cap(
+    tgt: &ObjectArgs,
+    s: Opt<'_>,
+    ms: &[String],
+    (all, pv, pack): (bool, bool, bool),
+    ctx: Ctx<'_>,
+) -> Res<Io> {
     let prompted;
     let id = match tgt.id.as_deref() {
         Some(v) => v,
@@ -513,7 +428,11 @@ fn check_vercel_unique(sc: &Scope, rows: &[Skill]) -> Res {
     }
     Ok(())
 }
-pub(super) fn change(target: &ObjectArgs, (pack, rm, pv): Flags, ctx: Ctx<'_>) -> Res<Io> {
+pub(super) fn change(
+    target: &ObjectArgs,
+    (pack, rm, pv, all_ag): ChangeFlags,
+    ctx: Ctx<'_>,
+) -> Res<Io> {
     let id = target
         .id
         .as_deref()
@@ -573,7 +492,7 @@ pub(super) fn change(target: &ObjectArgs, (pack, rm, pv): Flags, ctx: Ctx<'_>) -
     match (*mgr, rm) {
         (VERCEL, false) => vercel_update(sc, first, id, (pack, pv)),
         (GH, true) => Err(i18n::t("cap_skills.err_gh_no_uninstall").into()),
-        _ => edit_group(sc, mgr, first, id, (pack, rm, pv)),
+        _ => edit_group(sc, mgr, first, id, (pack, rm, pv, all_ag)),
     }
 }
 fn vercel_update(sc: &Scope, rows: &[Skill], id: &str, (pack, pv): (bool, bool)) -> Res<Io> {
@@ -665,8 +584,8 @@ fn select_edit(sc: &Scope, rows: &[Skill], id: &str, (pack, rm): (bool, bool)) -
     )?;
     Ok(sel)
 }
-fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Flags) -> Res<Io> {
-    let (pack, rm, pv) = fl;
+fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: ChangeFlags) -> Res<Io> {
+    let (pack, rm, pv, all_ag) = fl;
     let npx = rm.then(|| Npx::open(&sc.2.path)).transpose()?;
     let gh = (!rm).then(|| launch(GH, sc, None)).transpose()?;
     let cur_sel = || {
@@ -683,18 +602,21 @@ fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Flags)
     let mut args: Vec<String> = base.iter().map(|&s| s.into()).collect();
     args.extend_from_slice(&names);
     if rm {
-        args.extend(["--agent".into(), "codex".into()]);
+        let agent = if all_ag { "*" } else { "codex" };
+        args.extend(["--agent".into(), agent.into()]);
         args.extend(sc.3.is_none().then(|| "--global".into()));
     } else {
         args.extend(["--dir".into(), disp(&sc.1)]);
     }
     let key = ObjectKey::new(mgr, id, &sc.1.to_string_lossy());
     let joined_names = names.join(i18n::t("cap_skills.list_sep"));
+    let imp_key = if rm && all_ag {
+        "cap_skills.impact_selected_skills_all_agents"
+    } else {
+        "cap_skills.impact_selected_skills"
+    };
     let (imp, proj) = (
-        i18n::tf(
-            "cap_skills.impact_selected_skills",
-            &[("names", &joined_names)],
-        ),
+        i18n::tf(imp_key, &[("names", &joined_names)]),
         sc.3.is_some(),
     );
     let op = match (&npx, &gh) {
@@ -710,6 +632,7 @@ fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Flags)
         ),
         _ => return Err(i18n::t("cap_skills.err_executor_uninit").into()),
     };
+    let still_present = Cell::new(false);
     let read = || {
         if rm {
             let (base, lock) = vercel_lock_path(sc)?;
@@ -722,6 +645,7 @@ fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Flags)
                     ok_or(gone, i18n::t("cap_skills.err_native_record_remains"))?;
                 }
             }
+            still_present.set(!rem.is_empty());
             let msg = if rem.is_empty() {
                 i18n::t("cap_skills.all_removed").into()
             } else {
@@ -749,5 +673,41 @@ fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Flags)
             i18n::t("cap_skills.err_changed_after_preview"),
         )
     };
-    Ok(op.exec(pv, check, read))
+    let res = op.exec(pv, check, read);
+    Ok(res.map(|code| {
+        if !pv && rm {
+            finish_remove(sc, &names, all_ag, still_present.get(), code)
+        } else {
+            code
+        }
+    }))
+}
+fn finish_remove(
+    sc: &Scope,
+    names: &[String],
+    all_ag: bool,
+    still_present: bool,
+    code: ExitCode,
+) -> ExitCode {
+    if still_present {
+        if !all_ag {
+            let _ = operation::warning(i18n::t("cap_skills.hint_still_present_all_agents"));
+        }
+        return if code == ExitCode::SUCCESS {
+            ExitCode::FAILURE
+        } else {
+            code
+        };
+    }
+    if code == ExitCode::SUCCESS {
+        let claude_sk = sc.0.path.join(".claude/skills");
+        let has_dangling = names.iter().any(|n| {
+            let p = claude_sk.join(n);
+            p.symlink_metadata().is_ok_and(|m| m.is_symlink()) && p.metadata().is_err()
+        });
+        if has_dangling {
+            let _ = operation::warning(i18n::t("cap_skills.hint_dangling_symlinks"));
+        }
+    }
+    code
 }

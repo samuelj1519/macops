@@ -152,7 +152,7 @@ fn native_pack_scripts_pass_only_explicit_targets_and_keep_the_native_status() -
             "--yes",
         ],
     ] {
-        let mut args = vec!["cap", "pack", "native"];
+        let mut args = vec!["pack", "native"];
         args.extend_from_slice(options);
         let output = fix.mo(&args)?;
         let out = text(&output);
@@ -190,7 +190,7 @@ fn native_pack_scripts_pass_only_explicit_targets_and_keep_the_native_status() -
         (&["remove", "--", "--all"], 1),
         (&["remove", "--global", "--agent", "codex", "--yes"], 1),
     ] {
-        let mut args = vec!["cap", "pack", "native"];
+        let mut args = vec!["pack", "native"];
         args.extend_from_slice(options);
         let output = fix.mo(&args)?;
         assert_eq!(
@@ -201,7 +201,6 @@ fn native_pack_scripts_pass_only_explicit_targets_and_keep_the_native_status() -
         );
     }
     let preview = fix.mo(&[
-        "cap",
         "pack",
         "native",
         "update",
@@ -213,7 +212,7 @@ fn native_pack_scripts_pass_only_explicit_targets_and_keep_the_native_status() -
     assert!(text(&preview).contains("update --source owner/pack"));
     fix.skill("demo")?;
     fix.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
-    let preview = fix.mo(&["cap", "pack", "upgrade", "owner/pack", "--preview"])?;
+    let preview = fix.mo(&["pack", "upgrade", "owner/pack", "--preview"])?;
     assert!(preview.status.success(), "{}", text(&preview));
     assert!(text(&preview).contains("update --global --source owner/pack"));
     assert_eq!(fs::read_to_string(log)?, launched);
@@ -282,7 +281,6 @@ fn native_pack_tty_preserves_the_remaining_choices_and_waits_for_explicit_handof
 fn pinned_vercel_install_and_pack_remove_use_one_shared_native_command() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let install = [
-        "cap",
         "skill",
         "install",
         "demo",
@@ -323,11 +321,10 @@ fn pinned_vercel_install_and_pack_remove_use_one_shared_native_command() -> io::
             .windows("change observed".len())
             .any(|part| part == "change observed".as_bytes())
     );
-    let show = fixture.mo(&["cap", "pack", "show", "owner/pack", "--scope", "user"])?;
+    let show = fixture.mo(&["pack", "show", "owner/pack", "--scope", "user"])?;
     assert!(show.status.success(), "{}", text(&show));
     assert!(text(&show).contains("demo · skills · source owner/pack"));
     let skill = fixture.mo(&[
-        "cap",
         "skill",
         "list",
         "demo",
@@ -338,13 +335,13 @@ fn pinned_vercel_install_and_pack_remove_use_one_shared_native_command() -> io::
     ])?;
     assert!(skill.status.success(), "{}", text(&skill));
     assert!(text(&skill).contains("demo · skills · source owner/pack"));
-    let update = fixture.mo(&["cap", "pack", "upgrade", "owner/pack", "--scope", "user"])?;
+    let update = fixture.mo(&["pack", "upgrade", "owner/pack", "--scope", "user"])?;
     assert_eq!(update.status.code(), Some(1));
     assert!(text(&update).contains("update --global --source owner/pack"));
-    let retain = fixture.mo(&["cap", "skill", "uninstall", "demo", "--scope", "user"])?;
-    assert!(retain.status.success(), "{}", text(&retain));
+    let retain = fixture.mo(&["skill", "uninstall", "demo", "--scope", "user"])?;
+    assert!(!retain.status.success(), "{}", text(&retain));
     assert!(
-        text(&retain).contains("Still present · demo"),
+        text(&retain).contains("Still present · demo") && text(&retain).contains("--all-agents"),
         "{}",
         text(&retain)
     );
@@ -352,7 +349,7 @@ fn pinned_vercel_install_and_pack_remove_use_one_shared_native_command() -> io::
     fixture.skill("keep")?;
     fixture.skill("other")?;
     fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":"owner/pack"},"keep":{"source":"owner/keep"}}}"#)?;
-    let remove = fixture.mo(&["cap", "pack", "uninstall", "owner/pack", "--scope", "user"])?;
+    let remove = fixture.mo(&["pack", "uninstall", "owner/pack", "--scope", "user"])?;
     assert!(remove.status.success(), "{}", text(&remove));
     assert!(text(&remove).contains("All removed"), "{}", text(&remove));
     assert!(
@@ -408,7 +405,6 @@ esac
 "#,
     )?;
     let args = [
-        "cap",
         "pack",
         "upgrade",
         "owner/pack",
@@ -446,10 +442,10 @@ fn ambiguous_vercel_lock_and_headless_install_without_members_start_no_process()
     fixture.lock(
         r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"Demo":{"source":"owner/keep"}}}"#,
     )?;
-    let remove = fixture.mo(&["cap", "pack", "uninstall", "owner/pack", "--scope", "user"])?;
+    let remove = fixture.mo(&["pack", "uninstall", "owner/pack", "--scope", "user"])?;
     assert_eq!(remove.status.code(), Some(1));
     assert!(text(&remove).contains("Vercel native name may match another skill"));
-    let install = fixture.mo(&["cap", "pack", "install", "owner/pack", "--scope", "user"])?;
+    let install = fixture.mo(&["pack", "install", "owner/pack", "--scope", "user"])?;
     assert_eq!(install.status.code(), Some(1));
     assert!(text(&install).contains("Non-interactive install"));
     assert!(!fixture.home().join("npx.log").exists());
@@ -459,12 +455,11 @@ fn ambiguous_vercel_lock_and_headless_install_without_members_start_no_process()
 #[test]
 fn pack_preview_selects_shared_scope_and_recognizes_project_lock() -> io::Result<()> {
     let fixture = Fixture::new()?;
-    let preview = fixture.mo(&["cap", "pack", "install", "owner/pack", "--preview"])?;
+    let preview = fixture.mo(&["pack", "install", "owner/pack", "--preview"])?;
     assert!(preview.status.success(), "{}", text(&preview));
     assert!(text(&preview).contains("--package=skills@1.10.1 -- /usr/bin/env -C"));
     assert!(text(&preview).contains("skills add owner/pack --agent codex --global"));
     let all = fixture.mo(&[
-        "cap",
         "pack",
         "install",
         "owner/pack",
@@ -497,7 +492,6 @@ fn pack_preview_selects_shared_scope_and_recognizes_project_lock() -> io::Result
     let install = fixture.mo(&[
         "--project-dir",
         project,
-        "cap",
         "pack",
         "install",
         "owner/pack",
@@ -509,7 +503,6 @@ fn pack_preview_selects_shared_scope_and_recognizes_project_lock() -> io::Result
     let update = fixture.mo(&[
         "--project-dir",
         project,
-        "cap",
         "pack",
         "upgrade",
         "owner/pack",
@@ -521,7 +514,6 @@ fn pack_preview_selects_shared_scope_and_recognizes_project_lock() -> io::Result
     let remove = fixture.mo(&[
         "--project-dir",
         project,
-        "cap",
         "pack",
         "uninstall",
         "owner/pack",
@@ -553,19 +545,11 @@ fn local_pack_actions_exclude_a_distinct_source_nested_under_the_selected_source
     let parent = parent
         .to_str()
         .ok_or_else(|| io::Error::other("fixture path"))?;
-    let show = fixture.mo(&["cap", "pack", "show", parent, "--scope", "user"])?;
+    let show = fixture.mo(&["pack", "show", parent, "--scope", "user"])?;
     assert!(show.status.success(), "{}", text(&show));
     assert!(text(&show).contains("demo · skills"));
     assert!(!text(&show).contains("other · skills"));
-    let remove = fixture.mo(&[
-        "cap",
-        "pack",
-        "uninstall",
-        parent,
-        "--scope",
-        "user",
-        "--preview",
-    ])?;
+    let remove = fixture.mo(&["pack", "uninstall", parent, "--scope", "user", "--preview"])?;
     assert!(remove.status.success(), "{}", text(&remove));
     assert!(text(&remove).contains("remove demo --agent codex --global"));
     assert!(!text(&remove).contains("remove demo other"));
@@ -577,42 +561,22 @@ fn local_pack_actions_exclude_a_distinct_source_nested_under_the_selected_source
 fn pack_discovery_explains_absence_invalid_selectors_and_missing_npx() -> io::Result<()> {
     let fixture = Fixture::new()?;
     for (args, diagnostic) in [
-        (&["cap", "pack", "show"][..], "OWNER/REPO"),
+        (&["pack", "show"][..], "OWNER/REPO"),
+        (&["skill", "show", "owner/pack"][..], "Search by skill name"),
+        (&["pack", "list", "plain-name"][..], "OWNER/REPO"),
+        (&["pack", "list", "--manager", "brew"][..], "gh-skill"),
+        (&["skill", "install", "demo"][..], "requires --source"),
         (
-            &["cap", "skill", "show", "owner/pack"][..],
-            "Search by skill name",
-        ),
-        (&["cap", "pack", "list", "plain-name"][..], "OWNER/REPO"),
-        (
-            &["cap", "pack", "list", "--manager", "brew"][..],
-            "gh-skill",
-        ),
-        (
-            &[
-                "cap",
-                "pack",
-                "install",
-                "owner/pack",
-                "--source",
-                "other/pack",
-            ][..],
-            "positional argument",
-        ),
-        (
-            &["cap", "skill", "install", "demo"][..],
-            "requires --source",
-        ),
-        (
-            &["cap", "skill", "install", "owner/pack"][..],
+            &["skill", "install", "owner/pack"][..],
             "Single-skill install requires a skill name",
         ),
-        (&["cap", "pack", "upgrade"][..], "Specify a target"),
+        (&["pack", "upgrade"][..], "Specify a target"),
         (
-            &["cap", "skill", "uninstall", "owner/pack"][..],
+            &["skill", "uninstall", "owner/pack"][..],
             "Invalid target identifier",
         ),
         (
-            &["cap", "pack", "upgrade", "owner/missing"][..],
+            &["pack", "upgrade", "owner/missing"][..],
             "Installed target owner/missing not found",
         ),
     ] {
@@ -625,8 +589,12 @@ fn pack_discovery_explains_absence_invalid_selectors_and_missing_npx() -> io::Re
         );
     }
 
+    // `pack install` no longer accepts `--source` (removed in 7-domain CLI cleanup -> exit 2)
+    let bad_src = fixture.mo(&["pack", "install", "owner/pack", "--source", "other/pack"])?;
+    assert_eq!(bad_src.status.code(), Some(2), "{}", text(&bad_src));
+
     fixture.lock("invalid native lock")?;
-    let unavailable = fixture.mo(&["cap", "pack", "show", "owner/pack", "--manager", "skills"])?;
+    let unavailable = fixture.mo(&["pack", "show", "owner/pack", "--manager", "skills"])?;
     assert_eq!(unavailable.status.code(), Some(1));
     assert!(
         text(&unavailable).contains("Vercel skills lock"),
@@ -635,7 +603,7 @@ fn pack_discovery_explains_absence_invalid_selectors_and_missing_npx() -> io::Re
     );
     fs::remove_file(fixture.home().join(".agents/.skill-lock.json"))?;
     fs::remove_file(fixture.0.join("bin/npx"))?;
-    let no_npx = fixture.mo(&["cap", "pack", "install", "owner/pack", "--preview"])?;
+    let no_npx = fixture.mo(&["pack", "install", "owner/pack", "--preview"])?;
     assert_eq!(no_npx.status.code(), Some(1));
     assert!(text(&no_npx).contains("npx not found"));
     assert!(!fixture.home().join("npx.log").exists());
@@ -665,18 +633,11 @@ fn shared_and_project_pack_targets_require_a_scope_in_scripts() -> io::Result<()
     let project = project
         .to_str()
         .ok_or_else(|| io::Error::other("test fixture path"))?;
-    let list = fixture.mo(&["--project-dir", project, "cap", "pack", "list"])?;
+    let list = fixture.mo(&["--project-dir", project, "pack", "list"])?;
     assert!(list.status.success(), "{}", text(&list));
     assert!(text(&list).contains(&format!("{project}/.agents/skills")));
     assert!(text(&list).contains(&format!("{}/.agents/skills", fixture.home().display())));
-    let ambiguous = fixture.mo(&[
-        "--project-dir",
-        project,
-        "cap",
-        "pack",
-        "uninstall",
-        "owner/pack",
-    ])?;
+    let ambiguous = fixture.mo(&["--project-dir", project, "pack", "uninstall", "owner/pack"])?;
     assert_eq!(ambiguous.status.code(), Some(1));
     assert!(
         text(&ambiguous).contains("multiple scopes or managers"),
@@ -719,7 +680,6 @@ fn repo_local_node_modules_bin_is_stripped_from_npx_path_even_under_repo_tmpdir(
     .map_err(io::Error::other)?;
     let output = fixture
         .command(&[
-            "cap",
             "skill",
             "install",
             "demo",
@@ -764,7 +724,6 @@ esac
         .to_str()
         .ok_or_else(|| io::Error::other("fixture path"))?;
     let output = fixture.mo(&[
-        "cap",
         "pack",
         "install",
         source,
@@ -792,7 +751,6 @@ fn ce_d1_vercel_sanitize_name_blocks_symlink_escape_at_actual_destination() -> i
     symlink(&outside, fixture.home().join(".agents/skills/foo-bar"))?;
 
     let out = fixture.mo(&[
-        "cap",
         "skill",
         "install",
         "foo--bar",
@@ -828,7 +786,6 @@ fn ce_d4_xdg_state_home_equal_home_checks_actual_vercel_lock_path() -> io::Resul
 
     let blocked = fixture
         .command(&[
-            "cap",
             "skill",
             "install",
             "demo",
@@ -861,15 +818,7 @@ fn ce_d4_xdg_state_home_equal_home_checks_actual_vercel_lock_path() -> io::Resul
         r#"{"version":3,"skills":{"demo":{"source":"owner/xdg-pack"}}}"#,
     )?;
     let listed = fixture
-        .command(&[
-            "cap",
-            "pack",
-            "list",
-            "--manager",
-            "skills",
-            "--scope",
-            "user",
-        ])?
+        .command(&["pack", "list", "--manager", "skills", "--scope", "user"])?
         .env("XDG_STATE_HOME", fixture.home())
         .output()?;
     assert!(listed.status.success(), "{}", text(&listed));
@@ -885,7 +834,7 @@ fn ce_d4_xdg_state_home_equal_home_checks_actual_vercel_lock_path() -> io::Resul
 fn ce_d5_mixed_case_and_tree_sources_deduplicate_into_single_pack() -> io::Result<()> {
     // Regression for CE-D5 (audit CE-D4): lock entries from `Owner/Pack` and
     // `https://github.com/owner/pack/tree/main/skills/other` must normalize to the same
-    // canonical `owner/pack` group in `pack list`, `pack show`, and `pack configure`.
+    // canonical `owner/pack` group in `pack list`, `pack show`, and `pack uninstall --preview`.
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     fixture.skill("other")?;
@@ -893,7 +842,7 @@ fn ce_d5_mixed_case_and_tree_sources_deduplicate_into_single_pack() -> io::Resul
         r#"{"version":3,"skills":{"demo":{"source":"Owner/Pack"},"other":{"source":"https://github.com/owner/pack/tree/main/skills/other"}}}"#,
     )?;
 
-    let show = fixture.mo(&["cap", "pack", "show", "owner/pack", "--scope", "user"])?;
+    let show = fixture.mo(&["pack", "show", "owner/pack", "--scope", "user"])?;
     assert!(show.status.success(), "{}", text(&show));
     let show_out = text(&show);
     assert!(
@@ -901,29 +850,25 @@ fn ce_d5_mixed_case_and_tree_sources_deduplicate_into_single_pack() -> io::Resul
         "mixed-case and /tree/ sources must group together (CE-D5):\n{show_out}"
     );
 
-    let cfg = fixture.mo(&[
-        "cap",
+    let rm_pv = fixture.mo(&[
         "pack",
-        "configure",
+        "uninstall",
         "owner/pack",
         "--manager",
         "skills",
         "--scope",
         "user",
-        "--agent",
-        "codex",
-        "--disable",
         "--preview",
     ])?;
     assert!(
-        cfg.status.success(),
-        "pack configure must not fail with false ambiguity on mixed-case/tree sources:\n{}",
-        text(&cfg)
+        rm_pv.status.success(),
+        "pack uninstall --preview must not fail with false ambiguity on mixed-case/tree sources:\n{}",
+        text(&rm_pv)
     );
-    let cfg_out = text(&cfg);
+    let rm_out = text(&rm_pv);
     assert!(
-        cfg_out.contains("demo") && cfg_out.contains("other"),
-        "{cfg_out}"
+        rm_out.contains("demo") && rm_out.contains("other"),
+        "{rm_out}"
     );
     Ok(())
 }
@@ -954,7 +899,6 @@ esac
         .to_str()
         .ok_or_else(|| io::Error::other("source path"))?;
     let preview = fixture.mo(&[
-        "cap",
         "pack",
         "install",
         src_str,
@@ -1000,7 +944,7 @@ if pid == 0:
     if "LLVM_PROFILE_FILE" in os.environ:
         env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
     os.chdir(env["HOME"])
-    os.execve(program, [program, "cap", "pack", "list", "--manager", "skills"], env)
+    os.execve(program, [program, "pack", "list", "--manager", "skills"], env)
 try:
     fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 180, 0, 0))
     seen = bytearray()
@@ -1067,7 +1011,6 @@ fn skill_profiles_json_ignored_and_codex_same_name_does_not_block_or_warn() -> i
 
     // Install into user shared root must succeed without being blocked by `~/.codex/skills/demo` or `skill-profiles.json`
     let preview = fixture.mo(&[
-        "cap",
         "skill",
         "install",
         "demo",
@@ -1090,7 +1033,6 @@ fn skill_profiles_json_ignored_and_codex_same_name_does_not_block_or_warn() -> i
 
     // Installing writes into `~/.agents/skills/demo` and leaves `~/.codex/skills/demo` intact
     let install = fixture.mo(&[
-        "cap",
         "skill",
         "install",
         "demo",
@@ -1108,9 +1050,8 @@ fn skill_profiles_json_ignored_and_codex_same_name_does_not_block_or_warn() -> i
     );
     assert!(fixture.home().join(".codex/skills/demo/SKILL.md").is_file());
 
-    // Skill detail shows both records cleanly, excludes self from "其他同名记录", and lists shared discovery hosts
+    // Skill detail shows both records cleanly, excludes self from same-name records, and lists shared discovery hosts
     let show = fixture.mo(&[
-        "cap",
         "skill",
         "show",
         "demo",
@@ -1149,7 +1090,6 @@ fn skill_git_worktree_bare_repo_spoofing_and_symlink_escape_boundaries() -> io::
     );
     let bare_out = fixture
         .command(&[
-            "cap",
             "skill",
             "install",
             "one",
@@ -1179,7 +1119,6 @@ fn skill_git_worktree_bare_repo_spoofing_and_symlink_escape_boundaries() -> io::
     );
     let spoof = fixture
         .command(&[
-            "cap",
             "skill",
             "install",
             "one",
@@ -1205,7 +1144,6 @@ fn skill_git_worktree_bare_repo_spoofing_and_symlink_escape_boundaries() -> io::
     symlink(&outside, repo.join(".agents/skills"))?;
     let linked = fixture
         .command(&[
-            "cap",
             "skill",
             "install",
             "one",
@@ -1225,29 +1163,25 @@ fn skill_git_worktree_bare_repo_spoofing_and_symlink_escape_boundaries() -> io::
     );
     assert!(fs::read_dir(&outside)?.next().is_none());
 
-    // 4. Both `--manager gh-skill` AND `--manager skills` work for `mo cap pack catalog`
-    for mgr in ["gh-skill", "skills"] {
-        let cat = fixture.mo(&["cap", "pack", "catalog", "owner/pack", "--manager", mgr])?;
-        assert!(
-            cat.status.success(),
-            "catalog --manager {mgr}: {}",
-            text(&cat)
-        );
-        assert!(
-            text(&cat).contains("one"),
-            "catalog --manager {mgr}: {}",
-            text(&cat)
-        );
+    // 4. Default `--manager skills`, explicit `--manager gh-skill`, and `--manager skills` work for `mo pack catalog`
+    for args in [
+        &["pack", "catalog", "owner/pack"][..],
+        &["pack", "catalog", "owner/pack", "--manager", "gh-skill"][..],
+        &["pack", "catalog", "owner/pack", "--manager", "skills"][..],
+    ] {
+        let cat = fixture.mo(args)?;
+        assert!(cat.status.success(), "{args:?}: {}", text(&cat));
+        assert!(text(&cat).contains("one"), "{args:?}: {}", text(&cat));
     }
     Ok(())
 }
 
 #[test]
-fn configure_preview_shows_readonly_six_agent_matrix_and_config_edit_guidance() -> io::Result<()> {
-    // Spec migration (Phase 0 decision #4): `skill_invocation` was narrowed from interactive
-    // 6-Agent write-plan/chezmoi-editor delivery to read-only 6-Agent matrix discovery +
-    // `mo config edit <path> / mo config apply <path> --preview` guidance (also verifies CE-A1:
-    // `CODEX_HOME`, `GROK_HOME`, `~/.codex/skills`, and symlinked skill dirs).
+fn skill_show_displays_readonly_six_agent_guidance_and_retired_configure_exits_2() -> io::Result<()>
+{
+    // Spec migration (clean-break 7-domain CLI): `mo skill configure` / `mo pack configure` /
+    // `mo pack doctor` were retired; read-only 6-Agent status + `mo config edit` / `mo config apply`
+    // guidance now live directly inside `mo skill show`.
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     fixture.skill("other")?;
@@ -1257,20 +1191,15 @@ fn configure_preview_shows_readonly_six_agent_matrix_and_config_edit_guidance() 
     let before_demo = fs::read(fixture.home().join(".agents/skills/demo/SKILL.md"))?;
     let before_other = fs::read(fixture.home().join(".agents/skills/other/SKILL.md"))?;
 
-    // 1. Single-skill configure shows 6-Agent symbol matrix + Codex config edit guidance
+    // 1. Single-skill show displays all 6 agents + native config edit/apply guidance
     let single = fixture.mo(&[
-        "cap",
         "skill",
-        "configure",
+        "show",
         "demo",
         "--manager",
         "skills",
         "--scope",
         "user",
-        "--agent",
-        "codex",
-        "--disable",
-        "--preview",
     ])?;
     assert!(single.status.success(), "{}", text(&single));
     let out = text(&single);
@@ -1282,8 +1211,9 @@ fn configure_preview_shows_readonly_six_agent_matrix_and_config_edit_guidance() 
         "MiMo",
         "ZCode",
         "demo",
-        "Legend:",
         ".codex/config.toml",
+        ".grok/config.toml",
+        ".zcode/cli/config.json",
         "mo config edit",
         "mo config apply",
     ] {
@@ -1291,52 +1221,15 @@ fn configure_preview_shows_readonly_six_agent_matrix_and_config_edit_guidance() 
     }
     assert!(!out.contains("other"), "{out}");
 
-    // 2. Whole-pack configure includes all pack members and ZCode config guidance
-    let pack = fixture.mo(&[
-        "cap",
-        "pack",
-        "configure",
-        "owner/pack",
-        "--manager",
-        "skills",
-        "--scope",
-        "user",
-        "--agent",
-        "zcode",
-        "--disable",
-        "--preview",
-    ])?;
-    assert!(pack.status.success(), "{}", text(&pack));
-    let out = text(&pack);
-    assert!(
-        out.contains("demo")
-            && out.contains("other")
-            && out.contains(".zcode/cli/config.json")
-            && out.contains("mo config edit"),
-        "{out}"
-    );
-
-    // 3. Frontmatter-only agent (Kimi) returns read-only frontmatter note without writing
-    let readonly = fixture.mo(&[
-        "cap",
-        "skill",
-        "configure",
-        "demo",
-        "--manager",
-        "skills",
-        "--scope",
-        "user",
-        "--agent",
-        "kimi",
-        "--disable",
-        "--preview",
-    ])?;
-    assert!(readonly.status.success(), "{}", text(&readonly));
-    assert!(
-        text(&readonly).contains("Read-only frontmatter"),
-        "{}",
-        text(&readonly)
-    );
+    // 2. Retired `skill configure`, `pack configure`, and `pack doctor` fail cleanly at CLI parsing (exit 2)
+    for retired in [
+        &["skill", "configure", "demo"][..],
+        &["pack", "configure", "owner/pack"][..],
+        &["pack", "doctor"][..],
+    ] {
+        let rej = fixture.mo(retired)?;
+        assert_eq!(rej.status.code(), Some(2), "{retired:?}:\n{}", text(&rej));
+    }
 
     // Zero writes occurred anywhere
     assert!(!fixture.home().join(".codex/config.toml").exists());
@@ -1354,9 +1247,10 @@ fn configure_preview_shows_readonly_six_agent_matrix_and_config_edit_guidance() 
 }
 
 #[test]
-fn ce_a1_configure_honors_codex_home_grok_home_private_skills_and_symlinks() -> io::Result<()> {
-    // Regression for CE-A1: custom `CODEX_HOME`, `GROK_HOME`, private `~/.codex/skills` scope,
-    // and symlinked skill directories are accepted in read-only `configure` guidance.
+fn ce_a1_skill_show_honors_codex_home_grok_home_private_skills_and_symlinks() -> io::Result<()> {
+    // Regression for CE-A1 (migrated from retired `configure` to `mo skill show`):
+    // custom `CODEX_HOME`, `GROK_HOME`, private `~/.codex/skills` scope, and symlinked skill
+    // directories are honored in read-only `mo skill show` guidance.
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
@@ -1370,57 +1264,47 @@ fn ce_a1_configure_honors_codex_home_grok_home_private_skills_and_symlinks() -> 
     symlink(&real_priv, custom_codex.join("skills/priv"))?;
 
     let codex_scope = custom_codex.join("skills").display().to_string();
-    let priv_cfg = fixture
+    let priv_show = fixture
         .command(&[
-            "cap",
             "skill",
-            "configure",
+            "show",
             "priv",
             "--manager",
             "codex",
             "--scope",
             &codex_scope,
-            "--agent",
-            "codex",
-            "--disable",
-            "--preview",
         ])?
         .env("CODEX_HOME", &custom_codex)
         .output()?;
     assert!(
-        priv_cfg.status.success(),
+        priv_show.status.success(),
         "private CODEX_HOME/skills symlinked skill must be accepted (CE-A1):\n{}",
-        text(&priv_cfg)
+        text(&priv_show)
     );
-    let priv_out = text(&priv_cfg);
+    let priv_out = text(&priv_show);
     assert!(
         priv_out.contains(&custom_codex.join("config.toml").display().to_string())
             && priv_out.contains("mo config edit"),
         "{priv_out}"
     );
 
-    let grok_cfg = fixture
+    let grok_show = fixture
         .command(&[
-            "cap",
-            "pack",
-            "configure",
-            "owner/pack",
+            "skill",
+            "show",
+            "demo",
             "--manager",
             "skills",
             "--scope",
             "user",
-            "--agent",
-            "grok",
-            "--disable",
-            "--preview",
         ])?
         .env("GROK_HOME", &custom_grok)
         .output()?;
-    assert!(grok_cfg.status.success(), "{}", text(&grok_cfg));
+    assert!(grok_show.status.success(), "{}", text(&grok_show));
     assert!(
-        text(&grok_cfg).contains(&custom_grok.join("config.toml").display().to_string()),
+        text(&grok_show).contains(&custom_grok.join("config.toml").display().to_string()),
         "{}",
-        text(&grok_cfg)
+        text(&grok_show)
     );
     Ok(())
 }
@@ -1428,18 +1312,17 @@ fn ce_a1_configure_honors_codex_home_grok_home_private_skills_and_symlinks() -> 
 #[test]
 fn malformed_configs_and_frontmatter_stay_unverified_without_crashing() -> io::Result<()> {
     // Spec migration (Phase 0 decision #4): read-only `skill_invocation` surfaces invalid
-    // TOML/JSON/frontmatter as `?` / `待核验` rather than failing read-only discovery.
+    // TOML/JSON/frontmatter as unverified rather than failing read-only discovery.
     let fixture = Fixture::new()?;
     let skill = fixture.home().join(".agents/skills/demo");
     fs::create_dir_all(&skill)?;
     fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
 
-    // 1. Invalid Codex TOML shows `?` / `TOML 待核验`
+    // 1. Invalid Codex TOML shows `TOML unverified`
     fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\n")?;
     fs::create_dir_all(fixture.home().join(".codex"))?;
     fs::write(fixture.home().join(".codex/config.toml"), "[[broken toml")?;
     let show_bad_toml = fixture.mo(&[
-        "cap",
         "skill",
         "show",
         "demo",
@@ -1461,7 +1344,6 @@ fn malformed_configs_and_frontmatter_stay_unverified_without_crashing() -> io::R
         "---\nname: demo\ndisable-model-invocation: true\ndisable-model-invocation: false\n---\n",
     )?;
     let duplicate = fixture.mo(&[
-        "cap",
         "skill",
         "show",
         "demo",
@@ -1479,7 +1361,6 @@ fn malformed_configs_and_frontmatter_stay_unverified_without_crashing() -> io::R
 
     fs::write(skill.join("SKILL.md"), "---\nnot-a-mapping\n---\n")?;
     let malformed = fixture.mo(&[
-        "cap",
         "skill",
         "show",
         "demo",
@@ -1514,28 +1395,7 @@ fn zcode_global_switch_and_path_override_are_distinct() -> io::Result<()> {
             manifest.display()
         ),
     )?;
-    let preview = fixture.mo(&[
-        "cap",
-        "pack",
-        "configure",
-        "owner/pack",
-        "--manager",
-        "skills",
-        "--scope",
-        "user",
-        "--agent",
-        "zcode",
-        "--enable",
-        "--preview",
-    ])?;
-    assert!(preview.status.success(), "{}", text(&preview));
-    let out = text(&preview);
-    assert!(
-        out.contains("OFF") && out.contains("OFF global-off") && out.contains("mo config edit"),
-        "ZCode global skills.enabled=false must show OFF (global-off):\n{out}"
-    );
     let show = fixture.mo(&[
-        "cap",
         "skill",
         "show",
         "demo",
@@ -1545,10 +1405,12 @@ fn zcode_global_switch_and_path_override_are_distinct() -> io::Result<()> {
         "user",
     ])?;
     assert!(show.status.success(), "{}", text(&show));
+    let out = text(&show);
     assert!(
-        text(&show).contains("ZCode · globally disabled"),
-        "{}",
-        text(&show)
+        out.contains("ZCode · globally disabled")
+            && out.contains(".zcode/cli/config.json")
+            && out.contains("mo config edit"),
+        "{out}"
     );
     Ok(())
 }
@@ -1556,7 +1418,7 @@ fn zcode_global_switch_and_path_override_are_distinct() -> io::Result<()> {
 #[test]
 fn skill_show_reports_six_agent_config_states_and_paths() -> io::Result<()> {
     // Spec migration (Phase 0 decision #4): verifies read-only 6-Agent config/frontmatter
-    // observation lines in `mo cap skill show`.
+    // observation lines in `mo skill show`.
     let fixture = Fixture::new()?;
     let skill = fixture.home().join(".agents/skills/demo");
     fs::create_dir_all(&skill)?;
@@ -1588,7 +1450,6 @@ fn skill_show_reports_six_agent_config_states_and_paths() -> io::Result<()> {
     )?;
 
     let show = fixture.mo(&[
-        "cap",
         "skill",
         "show",
         "demo",
@@ -1613,32 +1474,24 @@ fn skill_show_reports_six_agent_config_states_and_paths() -> io::Result<()> {
 }
 
 #[test]
-fn skill_drift_compares_claude_overrides_and_distinguishes_symlink_vs_physical_copy()
--> io::Result<()> {
+fn skill_show_reports_official_claude_overrides_and_dangling_symlinks() -> io::Result<()> {
+    // Migrated from multi-profile drift: checks official `~/.claude` symlink, `skillOverrides`,
+    // dangling symlink diagnosis, and Codex same-name discovery.
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     let shared = fixture.home().join(".agents/skills/demo");
 
-    // Codex symlink to shared appears as same-name record; Claude kimi symlink shows `→` + `on`; Claude mi physical copy + `off`
     fs::create_dir_all(fixture.home().join(".codex/skills"))?;
     symlink(&shared, fixture.home().join(".codex/skills/demo"))?;
-    let kimi = fixture.home().join(".claude-kimi");
-    let mi = fixture.home().join(".claude-mi");
-    fs::create_dir_all(kimi.join("skills"))?;
-    fs::create_dir_all(mi.join("skills/demo"))?;
-    symlink(&shared, kimi.join("skills/demo"))?;
-    fs::write(mi.join("skills/demo/SKILL.md"), "---\nname: demo\n---\n")?;
+    let claude = fixture.home().join(".claude");
+    fs::create_dir_all(claude.join("skills"))?;
+    symlink(&shared, claude.join("skills/demo"))?;
     fs::write(
-        kimi.join("settings.json"),
-        r#"{"skillOverrides":{"demo":"on"}}"#,
-    )?;
-    fs::write(
-        mi.join("settings.json"),
+        claude.join("settings.json"),
         r#"{"skillOverrides":{"demo":"off"}}"#,
     )?;
 
     let show = fixture.mo(&[
-        "cap",
         "skill",
         "show",
         "demo",
@@ -1649,21 +1502,170 @@ fn skill_drift_compares_claude_overrides_and_distinguishes_symlink_vs_physical_c
     ])?;
     assert!(show.status.success(), "{}", text(&show));
     let out = text(&show);
-    assert!(
-        out.contains("claude-kimi") && out.contains("claude-mi"),
-        "{out}"
-    );
+    assert!(out.contains(".claude"), "{out}");
     assert!(
         out.contains("Same name · demo · codex"),
         "codex same-name skill should be listed:\n{out}"
     );
+    assert!(out.contains('→') && out.contains("off"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn regressions_issues_1a_and_2a_all_agents_and_retired_configure() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.skill("demo")?;
+    fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+
+    let all_pv = fixture.mo(&[
+        "skill",
+        "uninstall",
+        "demo",
+        "--scope",
+        "user",
+        "--all-agents",
+        "--preview",
+    ])?;
+    assert!(all_pv.status.success(), "{}", text(&all_pv));
     assert!(
-        out.contains('→') && out.contains("drift · skillOverrides"),
-        "{out}"
+        text(&all_pv).contains("--agent '*'"),
+        "expected --agent '*' in --all-agents preview:\n{}",
+        text(&all_pv)
+    );
+
+    for bad_args in [
+        &["skill", "configure", "demo", "--agent", "grok", "--disable"][..],
+        &["skill", "configure", "demo", "--agent", "grok", "--enable"][..],
+        &["skill", "configure", "demo", "--scope", "user"][..],
+        &["skill", "configure", "demo", "--host", "claude"][..],
+    ] {
+        let rej = fixture.mo(bad_args)?;
+        assert_eq!(rej.status.code(), Some(2), "{bad_args:?}:\n{}", text(&rej));
+    }
+    let show = fixture.mo(&["skill", "show", "demo", "--scope", "user"])?;
+    assert!(show.status.success(), "{}", text(&show));
+    assert!(
+        text(&show).contains(".codex/config.toml") && text(&show).contains(".grok/config.toml"),
+        "{}",
+        text(&show)
+    );
+    Ok(())
+}
+
+#[test]
+fn regressions_issues_3_4_5_6a_doctor_native_errors_silent_empty_agy_mode() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+
+    // Issue #5a: inside a git repo without `.agents/skills`, `mo skill list` emits ZERO stderr noise
+    // even when `gh` returns `stat ...: no such file or directory` for missing dirs.
+    let fake_gh = fixture.0.join("bin/gh");
+    fs::write(
+        &fake_gh,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    */.agents/skills) [ -d \"$a\" ] || { printf 'stat %s: no such file or directory\\n' \"$a\" >&2; exit 1; } ;;\n  esac\ndone\nprintf '[]\\n'\n",
+    )?;
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o700))?;
+    let repo = fixture.0.join("empty-repo");
+    fs::create_dir_all(&repo)?;
+    let st = Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()?;
+    assert!(st.success());
+    let list_empty = fixture
+        .command(&["skill", "list"])?
+        .current_dir(&repo)
+        .output()?;
+    assert!(list_empty.status.success(), "{}", text(&list_empty));
+    let se = String::from_utf8_lossy(&list_empty.stderr);
+    assert!(
+        se.trim().is_empty(),
+        "empty project .agents/skills must not emit gh-skill stderr noise:\n{se}"
+    );
+
+    // Issue #5b + #6a: `agy` recognizes `disable-model-invocation: true`, `MiMo` does NOT misclassify `false`,
+    // and `mo skill list --json` includes `Mode` with `--mode auto|manual` filtering.
+    let manual_dir = fixture.home().join(".agents/skills/manual-skill");
+    let auto_dir = fixture.home().join(".agents/skills/auto-skill");
+    fs::create_dir_all(&manual_dir)?;
+    fs::create_dir_all(&auto_dir)?;
+    fs::write(
+        manual_dir.join("SKILL.md"),
+        "---\nname: manual-skill\ndisable-model-invocation: true\n---\nbody\n",
+    )?;
+    fs::write(
+        auto_dir.join("SKILL.md"),
+        "---\nname: auto-skill\ndisable-model-invocation: false\nhidden: false\n---\nbody\n",
+    )?;
+    let show_manual = fixture.mo(&["skill", "show", "manual-skill", "--scope", "user"])?;
+    assert!(show_manual.status.success(), "{}", text(&show_manual));
+    assert!(
+        text(&show_manual).contains("agy · restricted invocation"),
+        "agy must recognize disable-model-invocation: true:\n{}",
+        text(&show_manual)
+    );
+    let show_auto = fixture.mo(&["skill", "show", "auto-skill", "--scope", "user"])?;
+    assert!(show_auto.status.success(), "{}", text(&show_auto));
+    assert!(
+        text(&show_auto).contains("MiMo · auto + manual"),
+        "MiMo must NOT misclassify disable-model-invocation: false / hidden: false:\n{}",
+        text(&show_auto)
+    );
+
+    let list_json = fixture.mo(&["skill", "list", "--json"])?;
+    assert!(list_json.status.success(), "{}", text(&list_json));
+    let j = String::from_utf8_lossy(&list_json.stdout);
+    assert!(
+        j.contains("\"Mode\":\"manual\"") && j.contains("\"Mode\":\"auto\""),
+        "skill list --json must include Mode:\n{j}"
+    );
+    let only_manual = fixture.mo(&["skill", "list", "--mode", "manual", "--json"])?;
+    assert!(only_manual.status.success(), "{}", text(&only_manual));
+    let jm = String::from_utf8_lossy(&only_manual.stdout);
+    assert!(
+        jm.contains("manual-skill") && !jm.contains("auto-skill"),
+        "--mode manual filter mismatch:\n{jm}"
+    );
+
+    // Issue #4: `mo pack native remove demo --global --yes` reports missing `--agent <HOST>` (not `scope`)
+    let nat_err = fixture.mo(&["pack", "native", "remove", "demo", "--global", "--yes"])?;
+    assert!(!nat_err.status.success());
+    let ne = text(&nat_err);
+    assert!(
+        ne.contains("--agent <HOST>")
+            && ne.contains("--agent '*'")
+            && !ne.contains("target and scope"),
+        "pack native remove error must name exact missing flag:\n{ne}"
+    );
+
+    // Issue #3: `mo skill doctor` detects and `--fix` cleans dangling symlinks in `~/.claude/skills`
+    // while keeping valid symlinks untouched.
+    let claude_skills = fixture.home().join(".claude/skills");
+    fs::create_dir_all(&claude_skills)?;
+    let dangling = claude_skills.join("stale-skill");
+    let valid = claude_skills.join("auto-skill");
+    symlink(fixture.home().join(".agents/skills/missing"), &dangling)?;
+    symlink(&auto_dir, &valid)?;
+
+    let doc_json = fixture.mo(&["skill", "doctor", "--json"])?;
+    assert!(doc_json.status.success(), "{}", text(&doc_json));
+    let dj = String::from_utf8_lossy(&doc_json.stdout);
+    assert!(
+        dj.contains("stale-skill") && !dj.contains("auto-skill"),
+        "doctor must list only dangling symlinks:\n{dj}"
+    );
+    let doc_pv = fixture.mo(&["skill", "doctor", "--fix", "--preview"])?;
+    assert!(doc_pv.status.success(), "{}", text(&doc_pv));
+    assert!(dangling.symlink_metadata().is_ok());
+
+    let doc_fix = fixture.mo(&["skill", "doctor", "--fix"])?;
+    assert!(doc_fix.status.success(), "{}", text(&doc_fix));
+    assert!(
+        dangling.symlink_metadata().is_err(),
+        "dangling symlink must be removed"
     );
     assert!(
-        out.contains("off"),
-        "drift comparison should show off override:\n{out}"
+        valid.symlink_metadata().is_ok(),
+        "valid symlink must remain untouched"
     );
     Ok(())
 }

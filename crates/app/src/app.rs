@@ -1,15 +1,17 @@
 //! App listing, selection, detail view, preview, and native handoff.
 
-use crate::claude_plugin::Context;
 use crate::cli::{self, AppCommand as AC, ObjectArgs};
 use crate::i18n::{t, tf};
-use crate::mise::{self, Class, Install, MiseError, Request, World, claude::ID};
+use crate::mise::{
+    self, Class, Install, MiseError, Request, World, claude as claude_install, claude::ID,
+};
 use crate::native_app::{self, Action, Inventory, Snapshot, execution::Launch};
 use crate::object::{ObjectKey, Selector};
+use crate::plugin::{Context, claude as claude_plugin};
 use crate::terminal::operation::{self as op, OutputFormat};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::{self as ui, PanelLine};
-use crate::{agent, claude_install, claude_ranges::Ranges, dispatch, output};
+use crate::{agent, dispatch, output};
 use std::{env, fs, io, io::Write as _, path::Path, process::ExitCode, sync::Arc};
 
 pub(crate) use crate::util::exit_code;
@@ -319,9 +321,6 @@ fn print_notices(v: &View) -> io::Result<()> {
     if let Some(Err(e)) = &v.2 {
         claude_err(e)?;
     }
-    if matches!(v.2, Some(Err(_) | Ok(None))) {
-        Ranges::discover().print()?;
-    }
     if let Some(e) = &v.0.2 {
         let msg = tf("app.notice.mise", &[("msg", &claude_install::reason(e))]);
         let _ = stop(&msg);
@@ -498,13 +497,12 @@ fn open_claude(ctx: Context<'_>, tty: bool) -> IoCode {
         return agent::show_application(spec, true, ctx);
     }
     let facts = mise::open(None).and_then(|x| x.claude());
-    let ranges = Ranges::discover();
     match &facts {
         Ok(f) => claude_install::print(f.as_ref())?,
         Err(e) => claude_err(e)?,
     }
-    ranges.print()?;
-    let fail = facts.is_err() && ranges.rows.is_empty();
+    let has_claude = claude_plugin::config_dir(None).is_ok_and(|d| d.is_dir());
+    let fail = facts.is_err() && !has_claude;
     Ok([ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(fail)])
 }
 fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
@@ -552,8 +550,10 @@ fn print_world(w: &World, items: &[Item]) -> IoCode {
         {
             writeln!(io::stdout(), "{} · {}", r.0.scope, r.note())?;
         }
-        if matches!(item, Item::Claude(_)) {
-            Ranges::discover().print()?;
+        if matches!(item, Item::Claude(_))
+            && let Ok(dir) = claude_plugin::config_dir(None)
+        {
+            let _ = dispatch::print(&claude_plugin::label(&dir));
         }
     }
     Ok(ExitCode::SUCCESS)

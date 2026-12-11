@@ -28,7 +28,7 @@ def interact(args, steps, code=0):
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 110, 0, 0))
     saved = termios.tcgetattr(slave)
     proc = subprocess.Popen(
-        [program, "cap", "pack", *args], cwd=root / "home", env=env,
+        [program, "--lang", "zh", "pack", *args], cwd=root / "home", env=env,
         stdin=slave, stdout=slave, stderr=slave,
     )
     trace = bytearray()
@@ -56,7 +56,7 @@ def interact(args, steps, code=0):
         os.close(master)
 
 
-source_prompt = "能力包来源（例如"
+source_prompt = "能力包来源"
 native_prompt = "Native fixture prompt"
 handoff = [("╭─ 升级方式", None)]
 interact(["upgrade", "owner/pack"], handoff + [("\r\n╰ ", b"\x1b")])
@@ -71,7 +71,7 @@ def change_selected_pack():
     return b"\r"
 
 
-interact(["upgrade", "owner/pack"], handoff + [("\r\n╰ ", change_selected_pack), ("所选安装记录已变化", None)], 1)
+interact(["upgrade", "owner/pack"], handoff + [("\r\n╰ ", change_selected_pack), ("安装记录已变化", None)], 1)
 lock.write_bytes(original)
 interact(["native", "update"], [(native_prompt, b"cancel\n")])
 interact(["native", "update", "--source", "owner/pack"], [(native_prompt, b"cancel\n")])

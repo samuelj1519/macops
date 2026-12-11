@@ -1,8 +1,10 @@
-use crate::cli::{CapCommand, CapSkillTarget, NativePack, ObjectArgs};
+//! Vercel Skills CLI (`npx skills@1.10.1`), frontmatter parser, lockfile reader, and source matchers.
+
+use crate::cli::NativePack;
 use crate::dispatch::{self, Identity, Operation};
 use crate::native_app::execution::{Launch, Workspace, environment};
-use crate::terminal::{picker, presentation::tty};
-use crate::{cap_skills, help, i18n, object::ObjectKey, util, util::ok_or};
+use crate::terminal::presentation::tty;
+use crate::{i18n, object::ObjectKey, util, util::ok_or};
 use serde_json::Value;
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -14,27 +16,6 @@ pub(crate) type Member = (String, String);
 type Res<T = ()> = Result<T, String>;
 type Io = io::Result<ExitCode>;
 
-pub(crate) fn run(c: Option<&CapCommand>, caller: Option<&str>, proj: Option<&str>) -> Io {
-    match c {
-        Some(CapCommand::Skill(s)) => cap_skills::run(s.c.as_ref(), false, caller, proj),
-        Some(CapCommand::Pack(p)) => cap_skills::run_pack(p.c.as_ref(), caller, proj),
-        None if tty() => {
-            let opts = [
-                vec![i18n::t("cap.entry_skill").into()],
-                vec![i18n::t("cap.entry_pack").into()],
-            ];
-            let hdr = [i18n::t("cap.col_entry")];
-            while let Some(i) = picker::choose_one(&hdr, &opts, i18n::t("cap.title"), 0)? {
-                let _ = cap_skills::run(None, i == 1, caller, proj)?;
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        None => help::show(&["cap".into()]),
-    }
-}
-pub(crate) fn selector(t: &CapSkillTarget) -> ObjectArgs {
-    t.selector.with_target(t.target.as_deref())
-}
 pub(crate) fn ask_source(inter: bool) -> io::Result<Option<String>> {
     if !inter {
         let msg = i18n::t("cap.err_need_pack_source");
@@ -175,7 +156,7 @@ pub(crate) fn skill_name(text: &str) -> Option<String> {
         .filter(|n| dispatch::scalar(n))
 }
 pub(crate) fn names(text: &str, mgr: &str) -> Res<Vec<Member>> {
-    let items: Vec<_> = if mgr == crate::skill::GH {
+    let items: Vec<_> = if mgr == super::GH {
         text.lines()
             .filter_map(|l| l.split_once('\t').map(|(n, _)| n))
             .collect()
@@ -299,20 +280,45 @@ fn push_native(args: &mut Vec<String>, flag: Option<&str>, vals: &[String], msg:
     }
     Ok(())
 }
+fn check_native_ready(inter: bool, yes: bool, mut missing: Vec<&'static str>) -> Res {
+    if !inter && !yes {
+        missing.push("--yes");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let joined = missing.join(", ");
+    let key = if missing.contains(&"--agent <HOST>") {
+        "cap.err_non_tty_missing_with_agent_hint"
+    } else {
+        "cap.err_non_tty_missing"
+    };
+    Err(i18n::tf(key, &[("missing", &joined)]))
+}
+fn add_native_opts(
+    args: &mut Vec<String>,
+    g: bool,
+    ag: &[String],
+    miss: &mut Vec<&'static str>,
+) -> Res {
+    push_native(args, Some("--agent"), ag, i18n::t("cap.err_invalid_agent"))?;
+    if g {
+        args.push("--global".into());
+    } else {
+        miss.push("--global");
+    }
+    if ag.is_empty() {
+        miss.push("--agent <HOST>");
+    }
+    Ok(())
+}
 pub(crate) fn run_native(
     cmd: &NativePack,
     pv: bool,
     (cal, proj): (Option<&str>, Option<&str>),
 ) -> Res<Io> {
-    let (inter, mut args) = (tty(), Vec::<String>::new());
-    let add_opts = |args: &mut Vec<String>, g: bool, ag: &[String]| -> Res<bool> {
-        push_native(args, Some("--agent"), ag, i18n::t("cap.err_invalid_agent"))?;
-        if g {
-            args.push("--global".into());
-        }
-        Ok(g && !ag.is_empty())
-    };
-    let (target, yes, ok) = match cmd {
+    let (inter, mut args, mut miss) = (tty(), Vec::<String>::new(), Vec::new());
+    let (target, yes) = match cmd {
         NativePack::Add {
             source,
             skill,
@@ -333,8 +339,11 @@ pub(crate) fn run_native(
                 skill,
                 i18n::t("cap.err_invalid_arg"),
             )?;
-            let ok = add_opts(&mut args, o.global, &o.agent)? && !skill.is_empty();
-            (src, o.yes, ok)
+            if skill.is_empty() {
+                miss.push("--skill <SKILL>");
+            }
+            add_native_opts(&mut args, o.global, &o.agent, &mut miss)?;
+            (src, o.yes)
         }
         NativePack::Update {
             source,
@@ -346,15 +355,19 @@ pub(crate) fn run_native(
             if let Some(v) = source {
                 ok_or(native_value(v), i18n::t("cap.err_invalid_source"))?;
                 args.extend(["--source".into(), v.clone()]);
+            } else {
+                miss.push("--source <SOURCE>");
             }
             if *global || *p {
                 args.push(["--project", "--global"][usize::from(*global)].into());
+            } else {
+                miss.push("--global / --project");
             }
             let lbl = source
                 .as_deref()
                 .unwrap_or_else(|| i18n::t("cap.installed_skills"))
                 .into();
-            (lbl, *yes, source.is_some() && (*global || *p))
+            (lbl, *yes)
         }
         NativePack::Remove {
             targets,
@@ -363,16 +376,18 @@ pub(crate) fn run_native(
             args.push("remove".into());
             push_native(&mut args, None, targets, i18n::t("cap.err_invalid_arg"))?;
             let lbl = if targets.is_empty() {
+                miss.push("<TARGET>");
                 i18n::t("cap.skills_label").into()
             } else {
                 targets.join(i18n::t("cap.list_sep"))
             };
-            let ok = add_opts(&mut args, o.global, &o.agent)? && !targets.is_empty();
-            (lbl, o.yes, ok)
+            add_native_opts(&mut args, o.global, &o.agent, &mut miss)?;
+            (lbl, o.yes)
         }
     };
-    let ready = pv || [inter, ok][usize::from(yes)];
-    ok_or(ready, i18n::t("cap.err_non_tty_target_scope"))?;
+    if !pv && (!inter || yes) {
+        check_native_ready(inter, yes, miss)?;
+    }
     if yes {
         args.push("--yes".into());
     }

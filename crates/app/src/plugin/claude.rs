@@ -1,23 +1,44 @@
-//! Claude Code plugin and marketplace adapter. Read-only queries read native JSON directly; writes delegate to `claude plugin`.
+//! Official Claude Code (`~/.claude`) plugin and marketplace adapter.
+//! Read-only queries read native JSON directly without invoking `mise` or `claude`; writes delegate to `claude plugin`.
 
-use crate::cap::read_json;
-use crate::claude_ranges::{Range, Ranges};
+use super::Context;
+use super::market::{self, Action as MarketAction, Market as Mkt};
 use crate::dispatch::{self, Identity, Operation};
 use crate::i18n::{t, tf};
-use crate::marketplace::{self, Action as MarketAction, Market as Mkt};
+use crate::mise::{self, claude as claude_install};
 use crate::native_app::execution::{Launch, Workspace, environment};
-use crate::util::{self, canon_or, jarr, jbool, jstr, ok_or};
-use crate::{app, claude_install, mise, object::ObjectKey};
+use crate::skill::vercel::read_json;
+use crate::util::{self, canon_or, disp, jarr, jbool, jstr, ok_or};
+use crate::{app, object::ObjectKey};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::{collections::BTreeMap, io, process::ExitCode};
+use std::{collections::BTreeMap, fs, io, process::ExitCode};
 
 pub(crate) const MANAGER: &str = "claude-plugin";
-pub(crate) type Context<'a> = (Option<&'a str>, Option<&'a str>);
+pub(crate) const DEFAULT_NAME: &str = "claude";
 pub(crate) type PluginList = (Vec<Plugin>, Option<PathBuf>);
 type Res<T = ()> = Result<T, String>;
 type Io = io::Result<ExitCode>;
 type Facts = (Res<Option<Value>>, Res<Option<Market>>);
+
+pub(crate) fn config_dir(scope: Option<&str>) -> Res<PathBuf> {
+    let def = dispatch::home()?.path.join(".claude");
+    let Some(s) = scope else {
+        return Ok(def);
+    };
+    let p = Path::new(s);
+    let ok = matches!(s, "claude" | "default" | "user")
+        || p == def
+        || (def.exists() && p.canonicalize().ok() == def.canonicalize().ok());
+    ok_or(ok, t("claude_plugin.err.official_dir_only"))?;
+    Ok(def)
+}
+pub(crate) fn label(dir: &Path) -> String {
+    format!("{DEFAULT_NAME} · {}", dir.display())
+}
+pub(crate) fn settings_path(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plugin {
@@ -27,7 +48,7 @@ pub(crate) struct Plugin {
     pub(crate) candidate: bool,
 }
 impl Plugin {
-    pub(crate) fn label(&self, range: &Range) -> String {
+    pub(crate) fn label(&self, dir: &Path) -> String {
         let st = if self.candidate {
             t("claude_plugin.state.candidate")
         } else if self.enabled {
@@ -35,7 +56,7 @@ impl Plugin {
         } else {
             t("claude_plugin.state.disabled")
         };
-        format!("{} · {} · {} · {st}", range.label(), self.id, self.scope)
+        format!("{} · {} · {} · {st}", label(dir), self.id, self.scope)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,19 +89,35 @@ pub(crate) struct Market {
 }
 struct Target(Identity, Identity, Launch, Option<PathBuf>);
 impl Target {
-    fn open(range: &Range, cwd: Identity, fb: bool) -> Res<Self> {
+    fn open(dir: &Path, cwd: Identity, fb: bool) -> Res<Self> {
         let err = |e| claude_install::reason(&e);
         let s = mise::open(None).map_err(err)?;
-        let (prog, read_from) = match s.claude().map_err(err)?.and_then(|i| i.4) {
-            Some(p) => (p, None),
-            None if fb => {
+        let (prog, read_from) = match s.claude() {
+            Ok(Some(i)) => match i.4 {
+                Some(p) => (p, None),
+                None if fb => {
+                    let p = s.installed_claude_program().map_err(err)?;
+                    let path = p.path.clone();
+                    (p, Some(path))
+                }
+                None => return Err(t("claude_plugin.err.no_global_claude").into()),
+            },
+            Ok(None) if fb => {
                 let p = s.installed_claude_program().map_err(err)?;
                 let path = p.path.clone();
                 (p, Some(path))
             }
-            None => return Err(t("claude_plugin.err.no_global_claude").into()),
+            Ok(None) => return Err(t("claude_plugin.err.no_global_claude").into()),
+            Err(e) => {
+                if let Ok(p) = s.installed_claude_program() {
+                    let path = fb.then(|| p.path.clone());
+                    (p, path)
+                } else {
+                    return Err(err(e));
+                }
+            }
         };
-        let range = Identity::directory(&range.dir)?;
+        let range = Identity::directory(dir)?;
         let mut env = environment(&cwd.path)?;
         let val = range.path.as_os_str().to_owned();
         env.insert("CLAUDE_CONFIG_DIR".into(), val);
@@ -113,45 +150,50 @@ impl Target {
             .ok_or_else(|| t("claude_plugin.err.list_not_array").into())
     }
     fn selected(&self, layer: &str, id: &str) -> Res<Option<Value>> {
-        let mut hit = None;
-        for r in self.installed(layer)? {
-            if jstr(&r, "id") != Some(id) || jstr(&r, "scope") != Some(layer) {
-                continue;
-            }
-            if layer != "user"
-                && Path::new(
-                    jstr(&r, "projectPath")
-                        .ok_or_else(|| t("claude_plugin.err.missing_worktree"))?,
-                ) != self.1.path
-            {
-                continue;
-            }
-            let ok = hit.is_none() && jbool(&r, "enabled").is_some();
-            ok_or(ok, t("claude_plugin.err.ambiguous_state"))?;
-            hit = Some(r);
-        }
-        Ok(hit)
+        select_plugin(&self.installed(layer)?, &self.1.path, layer, id)
     }
     fn market(&self, name: &str) -> Res<Option<Market>> {
-        let mut hit = None;
-        for r in self.markets()? {
-            if jstr(&r, "name") == Some(name) {
-                ok_or(hit.is_none(), t("claude_plugin.err.duplicate_market"))?;
-                hit = Some(r);
-            }
-        }
-        Ok(hit.map(|record| {
-            let registered = jstr(&record, "installLocation")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute());
-            let actual = registered.as_ref().and_then(|p| p.canonicalize().ok());
-            Market {
-                record,
-                registered,
-                actual,
-            }
-        }))
+        select_market(&self.markets()?, name)
     }
+}
+fn select_plugin(rows: &[Value], cwd: &Path, layer: &str, id: &str) -> Res<Option<Value>> {
+    let mut hit = None;
+    for r in rows {
+        if jstr(r, "id") != Some(id) || jstr(r, "scope") != Some(layer) {
+            continue;
+        }
+        if layer != "user"
+            && Path::new(
+                jstr(r, "projectPath").ok_or_else(|| t("claude_plugin.err.missing_worktree"))?,
+            ) != cwd
+        {
+            continue;
+        }
+        let ok = hit.is_none() && jbool(r, "enabled").is_some();
+        ok_or(ok, t("claude_plugin.err.ambiguous_state"))?;
+        hit = Some(r.clone());
+    }
+    Ok(hit)
+}
+fn select_market(rows: &[Value], name: &str) -> Res<Option<Market>> {
+    let mut hit = None;
+    for r in rows {
+        if jstr(r, "name") == Some(name) {
+            ok_or(hit.is_none(), t("claude_plugin.err.duplicate_market"))?;
+            hit = Some(r.clone());
+        }
+    }
+    Ok(hit.map(|record| {
+        let registered = jstr(&record, "installLocation")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let actual = registered.as_ref().and_then(|p| p.canonicalize().ok());
+        Market {
+            record,
+            registered,
+            actual,
+        }
+    }))
 }
 fn check_paths(range: &Path, cwd: &Path, layer: &str) -> Res {
     for n in ["settings.json", "plugins"] {
@@ -231,18 +273,23 @@ fn read_markets(range: &Path) -> Res<Option<Vec<Value>>> {
     }
     Ok(Some(rows))
 }
-fn other_profile_market(actual: &Path, range: &Range) -> bool {
-    let own = canon_or(range.dir.clone());
-    let mut dirs: Vec<_> = Ranges::discover()
-        .rows
-        .into_iter()
-        .map(|r| canon_or(r.dir))
-        .collect();
-    if let Ok(home) = util::home_dir() {
-        dirs.push(home.join(".claude"));
-    }
-    dirs.into_iter()
-        .any(|o| o != own && actual.starts_with(o.join("plugins/marketplaces")))
+fn market_row(r: &Value) -> Res<Mkt> {
+    let name = jstr(r, "name")
+        .ok_or_else(|| t("claude_plugin.err.market_missing_name"))?
+        .into();
+    let kind = jstr(r, "source")
+        .unwrap_or_else(|| t("claude_plugin.market.native_source"))
+        .into();
+    let ks = ["repo", "url", "path", "package"];
+    let source = ks.into_iter().find_map(|k| jstr(r, k)).map(str::to_owned);
+    let loc = jstr(r, "installLocation").map(PathBuf::from);
+    let root = loc.filter(|p| p.is_absolute()).map(canon_or);
+    Ok(Mkt {
+        name,
+        kind,
+        source,
+        root,
+    })
 }
 fn layer_cwd(layer: &str, ctx: Context<'_>) -> Res<Identity> {
     let cwd = dispatch::cwd(ctx.0, ctx.1)?;
@@ -255,16 +302,23 @@ fn layer_cwd(layer: &str, ctx: Context<'_>) -> Res<Identity> {
 pub(crate) fn project_root(ctx: Context<'_>) -> Res<PathBuf> {
     Ok(layer_cwd("project", ctx)?.path)
 }
-pub(crate) fn list(range: &Range, ctx: Context<'_>) -> Res<PluginList> {
-    let t = Target::open(range, dispatch::cwd(ctx.0, ctx.1)?, true)?;
+pub(crate) fn list(dir: &Path, ctx: Context<'_>) -> Res<PluginList> {
+    let cwd = dispatch::cwd(ctx.0, ctx.1)?;
+    let dir_id = Identity::directory(dir)?;
+    check_paths(&dir_id.path, &cwd.path, "user")?;
+    if let Some(raw) = read_installed(&dir_id.path)? {
+        return Ok((parse_values(&raw, None)?, None));
+    }
+    let t = Target::open(&dir_id.path, cwd, true)?;
     Ok((parse_values(&t.installed("user")?, None)?, t.3))
 }
-pub(crate) fn scoped_list(range: &Range, ctx: Context<'_>, layer: &str) -> Res<PluginList> {
+pub(crate) fn scoped_list(dir: &Path, ctx: Context<'_>, layer: &str) -> Res<PluginList> {
     let cwd = layer_cwd(layer, ctx)?;
-    let target = Target::open(range, cwd.clone(), true)?;
-    let (inst, avail) = if let Some(inst) = read_installed(&target.0.path)? {
+    let dir_id = Identity::directory(dir)?;
+    check_paths(&dir_id.path, &cwd.path, layer)?;
+    let (inst, avail, ro) = if let Some(inst) = read_installed(&dir_id.path)? {
         let mut ids = Vec::new();
-        for m in read_markets(&target.0.path)?.unwrap_or_default() {
+        for m in read_markets(&dir_id.path)?.unwrap_or_default() {
             let (Some(mn), Some(loc)) = (jstr(&m, "name"), jstr(&m, "installLocation")) else {
                 continue;
             };
@@ -276,8 +330,9 @@ pub(crate) fn scoped_list(range: &Range, ctx: Context<'_>, layer: &str) -> Res<P
             let mk = |x: &Value| jstr(x, "name").map(|n| format!("{n}@{mn}"));
             ids.extend(ps.iter().filter_map(mk));
         }
-        (inst, ids)
+        (inst, ids, None)
     } else {
+        let target = Target::open(&dir_id.path, cwd.clone(), true)?;
         let d = target.cli_json(&["plugin", "list", "--json", "--available"])?;
         let inst = jarr(&d, "installed")
             .ok_or_else(|| t("claude_plugin.err.installed_list_unverified"))?
@@ -285,7 +340,7 @@ pub(crate) fn scoped_list(range: &Range, ctx: Context<'_>, layer: &str) -> Res<P
         let av = jarr(&d, "available")
             .ok_or_else(|| t("claude_plugin.err.available_list_unverified"))?;
         let id = |i: &Value| jstr(i, "pluginId").map(str::to_owned);
-        (inst, av.iter().filter_map(id).collect())
+        (inst, av.iter().filter_map(id).collect(), target.3)
     };
     let mut rows = parse_values(&inst, Some((layer, &cwd.path)))?;
     for id in avail {
@@ -298,43 +353,61 @@ pub(crate) fn scoped_list(range: &Range, ctx: Context<'_>, layer: &str) -> Res<P
             });
         }
     }
-    Ok((rows, target.3))
+    Ok((rows, ro))
 }
-pub(crate) fn plugin_facts(r: &Range, ctx: Context<'_>, lay: &str, id: &str) -> Facts {
-    match layer_cwd(lay, ctx).and_then(|cwd| Target::open(r, cwd, false)) {
-        Ok(t) => (
-            t.selected(lay, id),
-            t.market(id.split_once('@').map_or("", |(_, m)| m)),
-        ),
+pub(crate) fn list_markets(dir: &Path) -> Res<Vec<Mkt>> {
+    let dir_id = Identity::directory(dir)?;
+    check_paths(&dir_id.path, &dir_id.path, "user")?;
+    if let Some(raw) = read_markets(&dir_id.path)? {
+        return raw.iter().map(market_row).collect();
+    }
+    let scratch = Workspace::open()?;
+    let cwd = Identity::directory(&scratch.scratch_dir("claude-marketplace")?)?;
+    let target = Target::open(&dir_id.path, cwd, true)?;
+    target.markets()?.iter().map(market_row).collect()
+}
+pub(crate) fn plugin_facts(dir: &Path, ctx: Context<'_>, lay: &str, id: &str) -> Facts {
+    let cwd = match layer_cwd(lay, ctx) {
+        Ok(c) => c,
+        Err(e) => return (Err(e.clone()), Err(e)),
+    };
+    let dir_id = match Identity::directory(dir) {
+        Ok(d) => d,
+        Err(e) => return (Err(e.clone()), Err(e)),
+    };
+    if let Err(e) = check_paths(&dir_id.path, &cwd.path, lay) {
+        return (Err(e.clone()), Err(e));
+    }
+    let mname = id.split_once('@').map_or("", |(_, m)| m);
+    let fast_p = read_installed(&dir_id.path).transpose();
+    let fast_m = read_markets(&dir_id.path).transpose();
+    if let (Some(pr), Some(mr)) = (&fast_p, &fast_m) {
+        let p = pr
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|rs| select_plugin(rs, &cwd.path, lay, id));
+        let m = mr
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|rs| select_market(rs, mname));
+        return (p, m);
+    }
+    match Target::open(&dir_id.path, cwd, true) {
+        Ok(t) => (t.selected(lay, id), t.market(mname)),
         Err(e) => (Err(e.clone()), Err(e)),
     }
 }
-pub(crate) fn marketplace(range: &Range, act: MarketAction<'_>, pv: bool, ctx: Context<'_>) -> Io {
+pub(crate) fn marketplace(dir: &Path, act: MarketAction<'_>, pv: bool, ctx: Context<'_>) -> Io {
     let run = || -> Res<Io> {
+        if matches!(act, MarketAction::List) {
+            let rows = list_markets(dir)?;
+            return Ok(market::list_markets(DEFAULT_NAME, dir, &rows));
+        }
+        let dir_id = Identity::directory(dir)?;
         let scratch = Workspace::open()?;
-        let dir = Identity::directory(&scratch.scratch_dir("claude-marketplace")?)?;
-        let target = Target::open(range, dir, matches!(act, MarketAction::List))?;
-        let inv = || -> Res<Vec<Mkt>> {
-            let one = |r: &Value| {
-                let name = jstr(r, "name")
-                    .ok_or_else(|| t("claude_plugin.err.market_missing_name"))?
-                    .into();
-                let kind = jstr(r, "source")
-                    .unwrap_or_else(|| t("claude_plugin.market.native_source"))
-                    .into();
-                let ks = ["repo", "url", "path", "package"];
-                let source = ks.into_iter().find_map(|k| jstr(r, k)).map(str::to_owned);
-                let loc = jstr(r, "installLocation").map(PathBuf::from);
-                let root = loc.filter(|p| p.is_absolute()).map(canon_or);
-                Ok(Mkt {
-                    name,
-                    kind,
-                    source,
-                    root,
-                })
-            };
-            target.markets()?.iter().map(one).collect()
-        };
+        let cwd = Identity::directory(&scratch.scratch_dir("claude-marketplace")?)?;
+        let target = Target::open(&dir_id.path, cwd, false)?;
+        let inv = || -> Res<Vec<Mkt>> { target.markets()?.iter().map(market_row).collect() };
         let notes = match act {
             MarketAction::Remove(_) => t("claude_plugin.market.note_remove"),
             MarketAction::Refresh(_) => t("claude_plugin.market.note_refresh"),
@@ -344,12 +417,7 @@ pub(crate) fn marketplace(range: &Range, act: MarketAction<'_>, pv: bool, ctx: C
             ok_or(
                 m.kind != "claudeai",
                 t("claude_plugin.err.account_market_manage"),
-            )?;
-            let other = m
-                .root
-                .as_deref()
-                .is_some_and(|r| other_profile_market(r, range));
-            ok_or(!other, t("claude_plugin.err.market_other_profile_period"))
+            )
         };
         let tgt = (
             true,
@@ -357,11 +425,11 @@ pub(crate) fn marketplace(range: &Range, act: MarketAction<'_>, pv: bool, ctx: C
             target.1.path.as_path(),
             &target.2,
         );
-        marketplace::exec(tgt, act, pv, ctx, notes, inv, valid)
+        market::exec(tgt, act, pv, ctx, notes, inv, valid)
     };
-    run().unwrap_or_else(|r| app::stop(&format!("{} · {r}", range.label())))
+    run().unwrap_or_else(|r| app::stop(&format!("{} · {r}", label(dir))))
 }
-fn check_market(target: &Target, range: &Range, mname: &str) -> Res<PathBuf> {
+fn check_market(target: &Target, mname: &str) -> Res<PathBuf> {
     let m = target
         .market(mname)?
         .ok_or_else(|| t("claude_plugin.err.market_not_registered"))?;
@@ -371,22 +439,33 @@ fn check_market(target: &Target, range: &Range, mname: &str) -> Res<PathBuf> {
         .actual
         .as_ref()
         .ok_or_else(|| t("claude_plugin.err.market_location_unverified"))?;
-    let same = !other_profile_market(actual, range);
-    ok_or(same, t("claude_plugin.err.market_other_profile"))?;
     Ok(actual.clone())
 }
-pub(crate) fn write(r: &Range, lay: &str, id: &str, act: Action, ctx: Context<'_>, pv: bool) -> Io {
+pub(crate) fn write(
+    dir: &Path,
+    lay: &str,
+    id: &str,
+    act: Action,
+    ctx: Context<'_>,
+    pv: bool,
+) -> Io {
     let run = || -> Res<Io> {
         let ok_id = valid_id(id) && !id.ends_with("@builtin");
         let (_, mname) = id
             .split_once('@')
             .filter(|_| ok_id)
             .ok_or_else(|| t("claude_plugin.err.expect_name_at_market"))?;
-        let tgt = Target::open(r, layer_cwd(lay, ctx)?, false)?;
+        let tgt = Target::open(dir, layer_cwd(lay, ctx)?, false)?;
         let (base, settings) = match lay {
-            "user" => (&r.dir, r.settings_path()),
-            "project" => (&tgt.1.path, tgt.1.path.join(".claude/settings.json")),
-            _ => (&tgt.1.path, tgt.1.path.join(".claude/settings.local.json")),
+            "user" => (dir, settings_path(dir)),
+            "project" => (
+                tgt.1.path.as_path(),
+                tgt.1.path.join(".claude/settings.json"),
+            ),
+            _ => (
+                tgt.1.path.as_path(),
+                tgt.1.path.join(".claude/settings.local.json"),
+            ),
         };
         let on_of = |row: Option<&Value>| -> Res<Option<bool>> {
             if lay == "user" {
@@ -404,12 +483,12 @@ pub(crate) fn write(r: &Range, lay: &str, id: &str, act: Action, ctx: Context<'_
             Action::Uninstall | Action::Update => before.is_some(),
         };
         ok_or(ok, t("claude_plugin.err.state_action_mismatch"))?;
-        let mkt = check_market(&tgt, r, mname)?;
-        let sc = format!("{} · {lay} · {}", r.dir.display(), tgt.1.path.display());
+        let mkt = check_market(&tgt, mname)?;
+        let sc = format!("{} · {lay} · {}", dir.display(), tgt.1.path.display());
         let key = ObjectKey::new(MANAGER, id, &sc);
         let args = ["plugin", act.verb(), "--scope", lay, id].map(str::to_owned);
         let (rl, md, sd) = (
-            r.label(),
+            label(dir),
             mkt.display().to_string(),
             settings.display().to_string(),
         );
@@ -421,8 +500,8 @@ pub(crate) fn write(r: &Range, lay: &str, id: &str, act: Action, ctx: Context<'_
         let head = (act.title(), &key, imp.as_str());
         let op = Operation::new(head, (&tgt.2, &tgt.1.path, &args), (lay != "user", env));
         let verify = || {
-            check_paths(&r.dir, &tgt.1.path, lay)?;
-            let same = check_market(&tgt, r, mname)? == mkt && tgt.selected(lay, id)? == before;
+            check_paths(dir, &tgt.1.path, lay)?;
+            let same = check_market(&tgt, mname)? == mkt && tgt.selected(lay, id)? == before;
             ok_or(same, t("claude_plugin.err.market_or_state_changed"))
         };
         let read = || {
@@ -453,10 +532,10 @@ pub(crate) fn write(r: &Range, lay: &str, id: &str, act: Action, ctx: Context<'_
             );
             Ok((chg, facts))
         };
-        let drift = |_| crate::claude_drift::plugin(r, lay, id, ctx);
-        Ok(op.run(pv, verify, read, drift))
+        let detail = |_| print_detail(dir, lay, id, ctx);
+        Ok(op.run(pv, verify, read, detail))
     };
-    run().unwrap_or_else(|e| app::stop(&format!("{} · {e}", r.label())))
+    run().unwrap_or_else(|e| app::stop(&format!("{} · {e}", label(dir))))
 }
 pub(crate) fn valid_id(id: &str) -> bool {
     let ok = |(n, m)| dispatch::scalar(n) && dispatch::scalar(m);
@@ -501,4 +580,145 @@ fn parse_values(items: &[Value], filter: Option<(&str, &Path)>) -> Res<Vec<Plugi
         }
     }
     Ok(out)
+}
+type OptB = Option<bool>;
+struct DetailRow(String, OptB, OptB, String, String, Vec<String>);
+pub(crate) struct PluginReport(DetailRow);
+impl PluginReport {
+    pub(crate) fn status_rows(&self) -> Vec<Vec<String>> {
+        let r = &self.0;
+        vec![vec![DEFAULT_NAME.into(), yn(r.1).into(), yn(r.2).into()]]
+    }
+    pub(crate) fn evidence(&self) -> Vec<String> {
+        let r = &self.0;
+        let mut out = vec![
+            String::new(),
+            r.0.clone(),
+            tf("claude_drift.evidence.settings_file", &[("path", &r.3)]),
+            tf("claude_drift.evidence.market_location", &[("path", &r.4)]),
+        ];
+        out.extend(r.5.iter().cloned());
+        out
+    }
+}
+fn yn(v: Option<bool>) -> &'static str {
+    match v {
+        None => t("claude_drift.unverified"),
+        Some(false) => t("claude_drift.no"),
+        Some(true) => t("claude_drift.yes"),
+    }
+}
+pub(crate) fn print_detail(dir: &Path, layer: &str, id: &str, ctx: Context<'_>) -> io::Result<()> {
+    let r = detail_report(dir, layer, id, ctx).0;
+    let line = tf(
+        "claude_drift.plugin_line",
+        &[
+            ("label", &r.0),
+            ("layer", layer),
+            ("id", id),
+            ("installed", yn(r.1)),
+            ("enabled", yn(r.2)),
+            ("settings", &r.3),
+            ("market", &r.4),
+        ],
+    );
+    dispatch::print(&line)?;
+    r.5.iter().try_for_each(|ev| dispatch::print(ev))
+}
+pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -> PluginReport {
+    let prj = project_root(ctx).ok();
+    let (plug, mkt) = plugin_facts(dir, ctx, lay, id);
+    let mp = detail_market_path(&mkt, dir);
+    let sf_p = match lay {
+        "user" => Some(settings_path(dir)),
+        "project" => prj.as_ref().map(|p| p.join(".claude/settings.json")),
+        _ => prj.as_ref().map(|p| p.join(".claude/settings.local.json")),
+    };
+    let enabled = sf_p.as_ref().and_then(
+        |file| match crate::skill::invocation::read_claude_settings(file) {
+            Ok(None) => Some(false),
+            Ok(Some(v)) => {
+                let map = |o: &Value| {
+                    o.as_object()
+                        .and_then(|m| m.get(id).map_or(Some(false), Value::as_bool))
+                };
+                v.get("enabledPlugins").map_or(Some(false), map)
+            }
+            Err(_) => None,
+        },
+    );
+    let mut ev = Vec::new();
+    if let Err(err) = &plug {
+        ev.push(tf(
+            "claude_drift.plugin_readback_unverified",
+            &[("err", err)],
+        ));
+    }
+    let lbl = label(dir);
+    if let Ok(Some(val)) = &plug {
+        let unk = t("claude_drift.unverified");
+        let (ver, loc) = (
+            val["version"].as_str().unwrap_or(unk),
+            val["installPath"].as_str().unwrap_or(unk),
+        );
+        ev.push(tf(
+            "claude_drift.installed_record",
+            &[("version", ver), ("loc", loc)],
+        ));
+        let (inst, cdir) = (Path::new(loc), canon_or(dir.to_path_buf()));
+        let ok = inst.starts_with(cdir.join("plugins"))
+            && dispatch::path_chain(&cdir, inst).is_ok()
+            && Identity::directory(inst).is_ok();
+        if !ok {
+            ev.push(t("claude_drift.member_location_unverified").into());
+        } else if Identity::directory(&inst.join("skills")).is_ok() {
+            let host = id.split_once('@').map_or("", |(h, _)| h);
+            for e in fs::read_dir(inst.join("skills"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let sk = e.path().join("SKILL.md");
+                if sk.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && Identity::at(&sk).is_ok()
+                    && let Ok(mem) = e.file_name().into_string()
+                {
+                    let sk_disp = sk.display().to_string();
+                    ev.push(tf(
+                        "claude_drift.plugin_skill_line",
+                        &[
+                            ("label", &lbl),
+                            ("layer", lay),
+                            ("host", host),
+                            ("member", &mem),
+                            ("path", &sk_disp),
+                        ],
+                    ));
+                }
+            }
+        }
+    }
+    let (sf, ins) = (
+        sf_p.as_deref()
+            .map_or_else(|| t("claude_drift.unverified").into(), disp),
+        plug.as_ref().ok().map(Option::is_some),
+    );
+    PluginReport(DetailRow(lbl, ins, enabled, sf, mp, ev))
+}
+fn detail_market_path(mkt: &Result<Option<Market>, String>, owner: &Path) -> String {
+    let row = match mkt {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return t("claude_drift.market.no_record").into(),
+        Err(why) => return format!("{} · {why}", t("claude_drift.unverified")),
+    };
+    let (Some(reg), Some(act)) = (&row.registered, &row.actual) else {
+        return t("claude_drift.market.checkout_unverified").into();
+    };
+    let od = canon_or(owner.to_path_buf());
+    let st = if act.starts_with(od.join("plugins/marketplaces")) {
+        t("claude_drift.market.own_status")
+    } else {
+        t("claude_drift.market.external")
+    };
+    format!("{} → {} · {st}", reg.display(), act.display())
 }

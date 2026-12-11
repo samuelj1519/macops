@@ -23,13 +23,7 @@ pub(crate) struct Sub<T: Subcommand> {
 #[derive(Debug, Parser)]
 #[command(name = "macops", bin_name = "mo", version)]
 pub(crate) struct Cli {
-    #[arg(
-        long,
-        global = true,
-        value_name = "DIR",
-        help = "Original caller directory"
-    )]
-    #[arg(allow_hyphen_values = true)]
+    #[arg(long, global = true, hide = true, allow_hyphen_values = true)]
     pub(crate) caller_dir: Option<String>,
     #[arg(long, global = true, value_name = "DIR", help = "Project directory")]
     pub(crate) project_dir: Option<String>,
@@ -40,8 +34,13 @@ pub(crate) struct Cli {
         help = "Emit JSON output"
     )]
     pub(crate) json: bool,
-    #[arg(long, global = true, value_enum, value_name = "FORMAT")]
-    #[arg(help = "Output format")]
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "FORMAT",
+        help = "Output format"
+    )]
     pub(crate) format: Option<OutputFormat>,
     #[arg(
         long,
@@ -57,37 +56,22 @@ pub(crate) struct Cli {
 pub(crate) enum Section {
     /// Inspect and manage local CLI apps and runtimes
     App(Sub<AppCommand>),
-    /// Inspect and manage terminal agents and Claude Code profiles
+    /// Inspect and manage terminal agents and Claude Code
     Agent(Sub<AgentCommand>),
-    /// Inspect and manage individual skills (alias for `mo cap skill`)
-    Skill(Sub<CapSkills>),
-    /// Inspect and manage skill packs by source (alias for `mo cap pack`)
-    Pack(Sub<CapPacks>),
-    /// Inspect and manage terminal agent plugins (alias for `mo agent plugin`)
-    Plugin(Sub<AgentPlugins>),
-    /// Register, refresh, and remove plugin marketplaces (alias for `mo agent marketplace`)
-    Market(Sub<AgentMarkets>),
+    /// Inspect and manage individual skills
+    Skill(Sub<SkillCommand>),
+    /// Inspect and manage skill packs by source
+    Pack(Sub<PackCommand>),
+    /// Inspect and manage Claude Code and Codex plugins
+    Plugin(Sub<PluginCommand>),
+    /// Register, refresh, and remove plugin marketplaces
+    Market(Sub<MarketCommand>),
     /// Inspect and manage chezmoi-managed files by home path
     Config(Sub<ConfigCommand>),
-    /// Inspect and manage skills and skill packs
-    Cap(Sub<CapCommand>),
-    /// Show or configure display language
-    Lang(Sub<LangCommand>),
-    /// Show offline usage for any command
-    #[command(name = "tldr")]
-    Tldr {
-        #[arg(value_name = "COMMAND", num_args = 0..)]
-        path: Vec<String>,
-    },
-}
-#[derive(Debug, Subcommand)]
-pub(crate) enum LangCommand {
-    /// Show active language, source, and config path
-    Show,
-    /// Save default language to config (en or zh-CN)
-    Set {
-        #[arg(value_name = "LANG")]
-        lang: String,
+    /// Show or save display language (en or zh)
+    Lang {
+        #[arg(value_name = "LANG", help = "Language to save (en or zh)")]
+        value: Option<String>,
         #[arg(long, help = PREVIEW)]
         preview: bool,
     },
@@ -138,15 +122,110 @@ pub(crate) struct PreviewTarget {
     #[command(flatten)]
     pub(crate) args: TargetArgs,
 }
-#[derive(Debug, Subcommand)]
-pub(crate) enum CapCommand {
-    /// Inspect and manage individual skills
-    Skill(Sub<CapSkills>),
-    /// Inspect and manage skill packs by source
-    Pack(Sub<CapPacks>),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SkillMode {
+    Auto,
+    Manual,
 }
 #[derive(Debug, Subcommand)]
-pub(crate) enum CapPacks {
+pub(crate) enum SkillCommand {
+    /// List installed skills
+    #[command(visible_alias = "ls")]
+    List {
+        #[command(flatten)]
+        args: TargetArgs,
+        #[arg(long, value_enum, value_name = "MODE")]
+        mode: Option<SkillMode>,
+    },
+    /// Show details, host status, and config paths for a skill
+    Show(TargetArgs),
+    /// Install a single skill from a source
+    #[command(visible_alias = "add")]
+    Install {
+        #[command(flatten)]
+        write: PreviewTarget,
+        #[arg(long, value_name = "SOURCE")]
+        source: Option<String>,
+    },
+    /// Upgrade a skill installed via gh-skill
+    #[command(visible_alias = "update")]
+    Upgrade(PreviewTarget),
+    /// Uninstall a skill installed via skills
+    #[command(visible_aliases = ["rm", "remove"])]
+    Uninstall {
+        #[command(flatten)]
+        write: PreviewTarget,
+        #[arg(long)]
+        all_agents: bool,
+    },
+    /// Check and clean dangling skill symlinks
+    Doctor {
+        #[arg(long)]
+        fix: bool,
+        #[arg(long, help = PREVIEW)]
+        preview: bool,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PackHost {
+    #[value(alias = "claude-code")]
+    Claude,
+    #[value(alias = "antigravity-cli")]
+    Agy,
+    Continue,
+    Windsurf,
+}
+#[derive(Debug, Args)]
+pub(crate) struct PackTarget {
+    #[command(flatten)]
+    pub(crate) args: TargetArgs,
+    #[arg(long, value_enum, value_name = "HOST")]
+    pub(crate) host: Option<PackHost>,
+}
+#[derive(Debug, Args)]
+pub(crate) struct PackPreview {
+    #[command(flatten)]
+    pub(crate) target: PackTarget,
+    #[arg(long, help = PREVIEW)]
+    pub(crate) preview: bool,
+}
+#[derive(Debug, Subcommand)]
+pub(crate) enum PackCommand {
+    /// List installed skill packs
+    #[command(visible_alias = "ls")]
+    List(PackTarget),
+    /// Show details and members for a skill pack
+    Show(PackTarget),
+    /// List available members in a pack source
+    Catalog {
+        #[arg(value_name = "SOURCE")]
+        source: String,
+        #[arg(long, value_name = "MANAGER", default_value = "skills", value_parser = ["gh-skill", "skills"])]
+        manager: String,
+        #[arg(long, value_name = "SCOPE", default_value = "user")]
+        scope: String,
+    },
+    /// Install a skill pack or selected members
+    #[command(visible_alias = "add")]
+    Install {
+        #[command(flatten)]
+        pack: PackPreview,
+        #[arg(long, value_name = "SKILL", conflicts_with = "all_members")]
+        member: Vec<String>,
+        #[arg(long)]
+        all_members: bool,
+    },
+    /// Upgrade installed members of a skill pack
+    #[command(visible_alias = "update")]
+    Upgrade(PackPreview),
+    /// Uninstall installed members of a skill pack
+    #[command(visible_aliases = ["rm", "remove"])]
+    Uninstall {
+        #[command(flatten)]
+        pack: PackPreview,
+        #[arg(long, conflicts_with = "host")]
+        all_agents: bool,
+    },
     /// Run native Vercel Skills CLI (may affect multiple host directories)
     Native {
         #[arg(long, global = true, help = PREVIEW)]
@@ -154,17 +233,6 @@ pub(crate) enum CapPacks {
         #[command(subcommand)]
         command: NativePack,
     },
-    /// List available members in a pack source
-    Catalog {
-        #[arg(value_name = "SOURCE")]
-        source: String,
-        #[arg(long, value_name = "MANAGER", value_parser = ["gh-skill", "skills"])]
-        manager: String,
-        #[arg(long, value_name = "SCOPE", default_value = "user")]
-        scope: String,
-    },
-    #[command(flatten)]
-    Skills(CapSkills),
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum NativePack {
@@ -189,6 +257,7 @@ pub(crate) enum NativePack {
         yes: bool,
     },
     /// Remove installed skills
+    #[command(visible_alias = "rm")]
     Remove {
         #[arg(value_name = "TARGET")]
         targets: Vec<String>,
@@ -205,79 +274,20 @@ pub(crate) struct NativePackOptions {
     #[arg(long)]
     pub(crate) yes: bool,
 }
-#[derive(Debug, Args)]
-pub(crate) struct CapSkillTarget {
-    #[arg(value_name = "TARGET", conflicts_with = "id")]
-    pub(crate) target: Option<String>,
-    #[command(flatten)]
-    pub(crate) selector: ObjectArgs,
-    #[arg(long, value_enum, value_name = "HOST")]
-    pub(crate) host: Option<PackHost>,
-    #[arg(long, value_name = "PROFILE")]
-    pub(crate) profile: Option<String>,
-}
-#[derive(Debug, Args)]
-pub(crate) struct CapPreview {
-    #[command(flatten)]
-    pub(crate) target: CapSkillTarget,
-    #[arg(long, help = PREVIEW)]
-    pub(crate) preview: bool,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub(crate) enum PackHost {
-    #[value(alias = "claude-code")]
-    Claude,
-    #[value(alias = "antigravity-cli")]
-    Agy,
-    Continue,
-    Windsurf,
-}
-#[derive(Debug, Subcommand)]
-pub(crate) enum CapSkills {
-    /// List installed skills or skill packs
-    List(CapSkillTarget),
-    /// Show details and origin for a skill or pack
-    Show(CapSkillTarget),
-    /// Install a skill or selected members from a pack
-    Install {
-        #[command(flatten)]
-        cap: CapPreview,
-        #[arg(long, value_name = "SOURCE")]
-        source: Option<String>,
-        #[arg(long, value_name = "SKILL", conflicts_with = "all_members")]
-        member: Vec<String>,
-        #[arg(long)]
-        all_members: bool,
-    },
-    /// Show host skill configuration paths and editing guidance
-    Configure {
-        #[command(flatten)]
-        cap: CapPreview,
-        #[arg(long, value_enum, value_name = "HOST")]
-        agent: crate::skill::invocation::SkillAgent,
-        #[arg(long, conflicts_with = "disable", required_unless_present = "disable")]
-        enable: bool,
-        #[arg(long)]
-        disable: bool,
-    },
-    /// Upgrade selected skill or pack members
-    #[command(visible_alias = "update")]
-    Upgrade(CapPreview),
-    /// Uninstall selected skill or pack members
-    #[command(visible_alias = "remove")]
-    Uninstall(CapPreview),
-}
 #[derive(Debug, Subcommand)]
 pub(crate) enum AppCommand {
     /// List local apps across managers and mise Node requests
+    #[command(visible_alias = "ls")]
     List(TargetArgs),
     /// Show details for an app or mise Node request
     Show(TargetArgs),
     /// Pin the selected app to an exact version
     Pin(PreviewTarget),
     /// Install a package that is not yet installed
+    #[command(visible_alias = "add")]
     Install(PreviewTarget),
     /// Upgrade an installed package
+    #[command(visible_alias = "update")]
     Upgrade {
         #[arg(long, help = "Upgrade pnpm package to latest")]
         latest: bool,
@@ -287,99 +297,133 @@ pub(crate) enum AppCommand {
     /// Remove a configured mise request while keeping installed versions
     Unuse(PreviewTarget),
     /// Remove an installed package or version
+    #[command(visible_aliases = ["rm", "remove"])]
     Uninstall(PreviewTarget),
 }
 #[derive(Debug, Args)]
 pub(crate) struct NamedSel {
-    #[arg(value_name = "PROFILE")]
+    #[arg(value_name = "AGENT")]
     pub(crate) name: Option<String>,
     #[command(flatten)]
     pub(crate) selector: ObjectArgs,
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum AgentCommand {
-    /// List local terminal agents, versions, and Claude Code profiles
+    /// List local terminal agents and versions
+    #[command(visible_alias = "ls")]
     List,
-    /// Show details for a terminal agent or Claude Code profile
+    /// Show details for a terminal agent
     Show(NamedSel),
     /// Upgrade the selected terminal agent per global config
+    #[command(visible_alias = "update")]
     Upgrade(PreviewTarget),
     /// Uninstall one installed version of the selected terminal agent
+    #[command(visible_aliases = ["rm", "remove"])]
     Uninstall(PreviewTarget),
     /// Pin the selected terminal agent to an exact version
     Pin(PreviewTarget),
-    /// Inspect and manage plugins for the selected terminal agent
-    Plugin(Sub<AgentPlugins>),
-    /// Register, refresh, and remove plugin marketplaces for the selected agent
-    Marketplace(Sub<AgentMarkets>),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PluginHost {
+    Claude,
+    Codex,
 }
 #[derive(Debug, Args)]
 pub(crate) struct PluginTarget {
-    #[arg(long, value_name = "LAYER", help = LAYER)]
-    pub(crate) plugin_scope: Option<String>,
-    #[command(flatten)]
-    pub(crate) args: TargetArgs,
-}
-#[derive(Debug, Subcommand)]
-pub(crate) enum AgentPlugins {
-    /// List installed plugins for the selected terminal agent
-    List {
-        #[arg(long, value_name = "LAYER", help = LAYER)]
-        plugin_scope: Option<String>,
-        #[command(flatten)]
-        sel: NamedSel,
-    },
-    /// Show details and cross-profile comparison for a plugin
-    Show(PluginTarget),
-    /// Install a plugin
-    Install(PluginArgs),
-    /// Upgrade a plugin
-    #[command(visible_alias = "update")]
-    Upgrade(PluginArgs),
-    /// Uninstall a plugin
-    #[command(visible_alias = "remove")]
-    Uninstall(PluginArgs),
-    /// Enable a plugin
-    Enable(PluginArgs),
-    /// Disable a plugin
-    Disable(PluginArgs),
+    #[arg(value_name = "NAME@MARKET")]
+    pub(crate) id: String,
+    #[arg(long, value_enum, value_name = "HOST", default_value_t = PluginHost::Claude)]
+    pub(crate) host: PluginHost,
+    #[arg(long, value_name = "LAYER", default_value = "user", help = LAYER)]
+    pub(crate) layer: String,
+    #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+    pub(crate) scope: Option<String>,
 }
 #[derive(Debug, Args)]
-pub(crate) struct PluginArgs {
-    #[arg(long, help = PREVIEW)]
-    pub(crate) preview: bool,
+pub(crate) struct PluginWrite {
     #[command(flatten)]
     pub(crate) target: PluginTarget,
-}
-#[derive(Debug, Args)]
-pub(crate) struct MarketWrite {
-    #[command(flatten)]
-    pub(crate) selector: ObjectArgs,
     #[arg(long, help = PREVIEW)]
     pub(crate) preview: bool,
 }
 #[derive(Debug, Args)]
-pub(crate) struct NamedMarket {
-    #[arg(value_name = "MARKETPLACE")]
-    pub(crate) name: String,
-    #[command(flatten)]
-    pub(crate) write: MarketWrite,
+pub(crate) struct ClaudePluginWrite {
+    #[arg(value_name = "NAME@MARKET")]
+    pub(crate) id: String,
+    #[arg(long, value_name = "LAYER", default_value = "user", help = LAYER)]
+    pub(crate) layer: String,
+    #[arg(long, help = PREVIEW)]
+    pub(crate) preview: bool,
 }
 #[derive(Debug, Subcommand)]
-pub(crate) enum AgentMarkets {
-    /// List registered marketplaces
-    List(ObjectArgs),
+pub(crate) enum PluginCommand {
+    /// List installed plugins across Claude Code and Codex
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long, value_enum, value_name = "HOST")]
+        host: Option<PluginHost>,
+        #[arg(long, value_name = "LAYER", help = LAYER)]
+        layer: Option<String>,
+        #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+        scope: Option<String>,
+    },
+    /// Show details for a plugin
+    Show(PluginTarget),
+    /// Install a plugin
+    #[command(visible_alias = "add")]
+    Install(PluginWrite),
+    /// Upgrade a Claude Code plugin
+    #[command(visible_alias = "update")]
+    Upgrade(ClaudePluginWrite),
+    /// Uninstall a plugin
+    #[command(visible_aliases = ["rm", "remove"])]
+    Uninstall(PluginWrite),
+    /// Enable a Claude Code plugin
+    Enable(ClaudePluginWrite),
+    /// Disable a Claude Code plugin
+    Disable(ClaudePluginWrite),
+}
+#[derive(Debug, Args)]
+pub(crate) struct MarketScope {
+    #[arg(long, value_enum, value_name = "HOST")]
+    pub(crate) host: PluginHost,
+    #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+    pub(crate) scope: Option<String>,
+    #[arg(long, help = PREVIEW)]
+    pub(crate) preview: bool,
+}
+#[derive(Debug, Subcommand)]
+pub(crate) enum MarketCommand {
+    /// List registered plugin marketplaces across Claude Code and Codex
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long, value_enum, value_name = "HOST")]
+        host: Option<PluginHost>,
+        #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+        scope: Option<String>,
+    },
     /// Register a plugin marketplace
     Add {
         #[arg(value_name = "SOURCE")]
         source: String,
         #[command(flatten)]
-        write: MarketWrite,
+        target: MarketScope,
     },
     /// Refresh a registered marketplace
-    Refresh(NamedMarket),
+    Refresh {
+        #[arg(value_name = "MARKETPLACE")]
+        name: String,
+        #[command(flatten)]
+        target: MarketScope,
+    },
     /// Remove a registered marketplace
-    Remove(NamedMarket),
+    #[command(visible_alias = "rm")]
+    Remove {
+        #[arg(value_name = "MARKETPLACE")]
+        name: String,
+        #[command(flatten)]
+        target: MarketScope,
+    },
 }
 #[derive(Debug, Args)]
 pub(crate) struct PathArg {
@@ -396,6 +440,7 @@ pub(crate) struct PathWrite {
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
     /// List managed home paths and current drift
+    #[command(visible_alias = "ls")]
     List,
     /// Show details and diff for a managed home path
     Show(PathArg),

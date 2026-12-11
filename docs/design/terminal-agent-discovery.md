@@ -2,7 +2,7 @@ English | [简体中文](../zh-CN/design/terminal-agent-discovery.md)
 
 # Local Terminal Agent Discovery
 
-The `mo agent` top-level list shows terminal agents by application, and detail views display installed versions, entry paths, and host capabilities. Claude Code's detail view drills into its config directory list, where each directory holds one Claude Code profile's settings and plugins (for example `~/.claude-kimi`). Standalone Kimi and MiMo occupy their own application rows.
+The `mo agent` top-level list shows terminal agents by application, and detail views display installed versions, entry paths, and host capabilities. Claude Code's detail view opens its official `~/.claude` plugins, marketplaces, and `settings.json`. Standalone Kimi and MiMo occupy their own application rows.
 
 ## Detection Criteria
 
@@ -54,5 +54,5 @@ User entries are read-only: browsing and filtering never execute these binaries.
 
 - Kimi and MiMo with real installs, multiple versions, and mise shims: show actual versions without guessing that the shim points to latest.
 - ZCode with only a launcher script: show entry path with unknown version, never executing the script.
-- Standalone Kimi alongside `claude-kimi`: two distinct rows; `mo agent show claude-kimi` and legacy input `mo agent show kimi` resolve to the same Claude profile.
+- Standalone Kimi alongside official Claude Code: two distinct rows (`kimi` and `claude`). Custom `~/.claude-*` profiles are not managed by `mo`.
 - Adding, editing, or removing user entries before listing: malformed configs, collisions, out-of-bounds links, and unsupported actions trigger no launches or writes, while built-in entries remain queryable.

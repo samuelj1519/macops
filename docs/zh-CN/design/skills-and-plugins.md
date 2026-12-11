@@ -16,9 +16,9 @@
 
 技能安装走 `npx skills` 或 `gh skill`。会扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode，以及终端工具 dsh、Kimi、MiMo，它们都读这一份。mo 不维护 Cursor 桌面，不读取 `~/.cursor`。
 
-Claude Code（包括 `claude-kimi`、`claude-mi` 等配置范围）不扫描 `.agents`。各套 `CLAUDE_CONFIG_DIR` 下的 `skills/` 用链接或官方 `skillOverrides` 管理自动、仅手动（`user-invocable-only`）和关闭（`off`）。不要把 `skill-profiles.json` 当作控制面，也不要改 `.agents` 里的 `SKILL.md` 来开关调用方式：安装器更新或覆盖目录时，写在该文件里的字段通常会丢失。
+官方 Claude Code（`~/.claude`）不扫描 `.agents`。`~/.claude/skills/` 用链接或官方 `skillOverrides` 管理自动、仅手动（`user-invocable-only`）和关闭（`off`）；悬空软链可用 `mo skill doctor [--fix]` 诊断与清理（跳过 chezmoi 托管链接）。不要把 `skill-profiles.json` 当作控制面，也不要改 `.agents` 里的 `SKILL.md` 来开关调用方式：安装器更新或覆盖目录时，写在该文件里的字段通常会丢失。
 
-`mo pack install OWNER/REPO` 把成员选择交给 Vercel CLI，`--scope user` 固定用户级范围。仓库外默认使用用户共享根。定点项目安装须指定 `--scope project` 和成员，默认走 GitHub CLI。Vercel 卸载按原生记录锁定成员，仍被其他宿主使用的共享副本可能保留，以读回为准。
+`mo pack install OWNER/REPO` 把成员选择交给 Vercel CLI，`--scope user` 固定用户级范围。仓库外默认使用用户共享根。定点项目安装须指定 `--scope project` 和成员，默认走 GitHub CLI。`mo skill uninstall` / `mo pack uninstall` 默认传 `--agent codex`（传入 `--all-agents` 可改传 `--agent '*'`），并在写后回读发现仍存在时以非零退出码 fail-closed。
 
 `mo skill upgrade` 用 `gh skill update` 更新 GitHub CLI 安装的技能；`mo pack upgrade` 更新同一来源的已装成员。对 Vercel 安装，普通入口显示来源、范围和宿主影响，终端中可选择交给 Vercel，脚本可显式使用 `mo pack native update`。
 
@@ -42,7 +42,7 @@ Claude Code（包括 `claude-kimi`、`claude-mi` 等配置范围）不扫描 `.a
 | --- | --- |
 | Codex | `config.toml` 中的技能配置 |
 | Grok、agy、Kimi、MiMo、ZCode | 各自的用户配置文件和技能 frontmatter 中的调用字段 |
-| Claude Code | 各套配置的 `settings.json` 中的 `skillOverrides` |
+| Claude Code | `~/.claude/settings.json` 中的 `skillOverrides` |
 
 原值不等于有效结果；无法排除全局规则、权限、同名覆盖或插件影响时标为「待核验」。各宿主的具体路径以 [内置技能宿主声明](../../../crates/app/catalog/agents.json) 为准，并尊重 `CODEX_HOME` 等原生环境变量。
 
@@ -50,32 +50,32 @@ Claude Code（包括 `claude-kimi`、`claude-mi` 等配置范围）不扫描 `.a
 
 ### 宿主能力包
 
-`mo pack` 可先选「指定宿主」，直达命令用 `--host`，Claude 配置用 `--profile`。预览显示实际技能目录，原生界面继续处理安装、审计和确认。
+`mo pack` 可先选「指定宿主」，直达命令用 `--host <claude|agy|continue|windsurf>`。预览显示实际技能目录，原生界面继续处理安装、审计和确认。
 
 | 宿主 | 用户级技能目录 |
 | --- | --- |
-| `claude` | 所选 Claude 配置的 `skills/` |
+| `claude` | 官方 `~/.claude/skills` |
 | `agy` | `~/.gemini/config/skills`，供 Antigravity CLI 与桌面版使用 |
 | `continue` | `~/.continue/skills` |
 | `windsurf` | `~/.codeium/windsurf/skills` |
 
-例如 `mo pack install mattpocock/skills --profile claude-kimi --preview`。`install` 用 Vercel CLI 从来源复制整包。`upgrade` 从同一来源刷新整包，覆盖现有成员并添加新成员，保留上游已移除的本地成员。Vercel 按宿主保存安装记录，位于该配置目录的 `.local/state/skills/.skill-lock.json`；记录中没有来源的技能，可用一次显式安装加入管理。
+例如 `mo pack install mattpocock/skills --host claude --preview`。`install` 用 Vercel CLI 从来源复制整包。`upgrade` 从同一来源刷新整包，覆盖现有成员并添加新成员，保留上游已移除的本地成员。Vercel 按宿主保存安装记录，位于该宿主目录的 `.local/state/skills/.skill-lock.json`；记录中没有来源的技能，可用一次显式安装加入管理。
 
 `uninstall` 选择记录中属于该包的确切成员。存在同名共享技能时停止，因为原生清理也可能触及共享副本。原生工具可能在移除私有文件后仍保留来源记录；列表同时核对实际文件和目录的创建时间，同名目录在记录更新后重建时，先显式安装整包确认来源，再刷新或卸载。
 
 ## 插件
 
-插件对象按「管理器 + 原生标识 + 范围」区分。`claude plugin` 还要带上配置目录和 `user`、`project`、`local` 层。project 和 local 只在当前目录是真正仓库时提供；在家目录请求 project 层直接报错。市场路径只登记在该套自己的 `plugins/marketplaces/`，不指向另一套 Claude 的目录。
+插件对象按「管理器 + 原生标识 + 范围」区分。`claude plugin` 固定面向官方 `~/.claude` 目录，并显式指定 `user`、`project` 或 `local` 层（`--layer`）。project 和 local 只在当前目录是真正仓库时提供；在家目录请求 project 层直接报错。市场路径登记在 `~/.claude/plugins/marketplaces/` 内。
 
-`mo plugin` 列出、安装、卸载、启用或停用所选 Agent 的插件；`mo market` 登记（`add`）、刷新（`refresh`）或移除（`remove`）该 Agent 的市场。Claude 用 `--manager claude-plugin` 和配置目录，Codex 用 `--manager codex-plugin`。登记同名市场可能替换已登记来源；移除市场可能连带卸载其插件，预览显示可读回的已安装插件。Codex 的刷新适用于已登记的 Git 市场。
+`mo plugin` 列出、安装、卸载、启用或停用插件；`mo market` 登记（`add`）、刷新（`refresh`）或移除（`remove`）市场。`mo plugin ls` 与 `mo market ls` 默认并发聚合 Claude Code（`~/.claude`）与 Codex（`~/.codex`），也可传 `--host claude` 或 `--host codex` 限定单一宿主。只读查询直接读取 `~/.claude/plugins/*.json` 与 `~/.codex/config.toml` `[plugins.*]` 及缓存目录，不调用 `mise`。登记同名市场可能替换已登记来源；移除市场可能连带卸载其插件，预览显示可读回的已安装插件。Codex 的刷新适用于已登记的 Git 市场。
 
-装完只在下一步确实适用时提示，例如「Codex 还需安装对应插件」，不自动连做。不把语言服务或 MCP 做成跨配置的统一开关；同一工作区不要同时启用多套 Claude 中的同类语言服务或同一本地 MCP，这是使用规则，不由 mo 协调。
+装完只在下一步确实适用时提示，例如「Codex 还需安装对应插件」，不自动连做。
 
-## 只读对照
+## 只读检查
 
-技能和插件详情固定提供只读对照，用符号矩阵呈现（见 [技能与插件对照](interaction.md#技能与插件对照)）。对照至少包括：技能出现在哪些目录、是否同名、各套 Claude 是否漂移、市场路径是否指错。
+`mo skill show` 与 `mo plugin show` 提供只读的宿主状态与来源核查（见 [技能与插件检查](interaction.md#技能与插件检查)）。技能详情展示 6 个共享发现宿主（Codex、Grok、agy、Kimi、MiMo、ZCode）的状态、原生配置路径与可复制的 `mo config edit` / `mo config apply --preview` 指引，同时检查官方 `~/.claude` 的 `skillOverrides` 与软链状态。`mo skill ls` 包含 `Mode` 列（`auto` / `manual`）并支持 `--mode auto|manual` 过滤。
 
-按同一成员或同一完整插件 ID、同一作用层逐套列出「已安装」「已启用」「`skillOverrides` 原值与出处」「市场的实际本地路径」。`skillOverrides` 原值区分未配置、`on`、`name-only`、`user-invocable-only` 和 `off`，只展示原值，不计算有效结果。某套不可读时保留该列和诊断。项目层的启用声明可能与同仓库的另一套配置共享，单有声明不能证明本套已下载插件。从 Claude 详情查询时只读该套的设置、插件和技能位置，不沿链接枚举共享技能目录。[Claude 技能调用设置](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings)
+`skillOverrides` 原值区分未配置、`on`、`name-only`、`user-invocable-only` 和 `off`，只展示原值，不计算有效结果。查询 Claude 详情时只读 `~/.claude` 下的设置、插件和技能位置，不沿链接枚举共享技能目录。[Claude 技能调用设置](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings)
 
 Codex 对同名技能不合并，选择列表里可同时出现；Grok 按目录优先级去重。只读状态标明来源，不把「一定读某一目录」写成产品保证。
 

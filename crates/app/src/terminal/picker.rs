@@ -191,11 +191,6 @@ pub(crate) fn choose_one(hdr: Hdr<'_>, rows: &[Row], prompt: &str, init: usize) 
 pub(crate) fn choose_row(hdr: Hdr<'_>, rows: &[Row], prompt: &str) -> Opt {
     choose_one(hdr, rows, prompt, 0)
 }
-pub(crate) fn choose_named_row(hdr: Hdr<'_>, rows: &[Row], prompt: &str) -> Opt {
-    let f = |r: &Row| r.first().map(|s| ui::width(&sanitize(s, false)));
-    let min = [rows.iter().filter_map(f).max().unwrap_or(0)];
-    pick_table(hdr, rows, Spec(prompt, &[], &[], false, false), 0, &min)
-}
 pub(crate) fn dock(notes: &[String], actions: &[ActionItem], prompt: &str) -> Opt {
     let pick = |acts: &[ActionItem]| -> Opt {
         let fmt = |a: &ActionItem| {

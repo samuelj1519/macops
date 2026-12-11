@@ -41,7 +41,7 @@ Read `ROOT/*/SKILL.md` frontmatter; `gh` writes source metadata into skill files
 | ZCode 0.17.3 | `skills` path mapping and `enable` in `~/.zcode/cli/config.json`; never run `zcode skills list` |
 | Claude Code | `skillOverrides` across settings layers; see next section |
 
-Hosts that scan `~/.agents/skills`: Codex, Grok, agy, ZCode, dsh, Kimi, and MiMo. Claude Code (including `claude-kimi` and `claude-mi`) does not scan it. `mo` never reads `~/.cursor`.
+Hosts that scan `~/.agents/skills`: Codex, Grok, agy, ZCode, dsh, Kimi, and MiMo. Official Claude Code (`~/.claude`) does not scan it. `mo` never reads `~/.cursor`.
 
 ### Claude Plugins
 
