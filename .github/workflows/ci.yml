@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
-      - uses: taiki-e/install-action@v2.90.3
+      - uses: taiki-e/install-action@v2.90.16
         with:
           tool: just@1
       - uses: Swatinem/rust-cache@v2.9.3
@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
-      - uses: taiki-e/install-action@v2.90.3
+      - uses: taiki-e/install-action@v2.90.16
         with:
           tool: cargo-deny@0.20.2
       - uses: Swatinem/rust-cache@v2.9.3
