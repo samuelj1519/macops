@@ -1979,3 +1979,73 @@ fn prop_builtin_agent_catalog_rejects_traversal_and_collisions() {
         );
     }
 }
+
+// ===========================================================================
+// 18. Agent Launcher Shim Filtering (Regression: uninstalled agent shims)
+// ===========================================================================
+
+#[test]
+fn prop_agent_launcher_skips_shims_and_resolves_first_real_executable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new("prop-launcher");
+    let root = tmp.path();
+    let mut rng = Rng::from_salt(1801);
+    let shim_kinds = ["shims", "cmux-cli-shims"];
+    let prefixes = ["alpha", "beta", "gamma", "nested/dir"];
+
+    for case in 0..48 {
+        let case_dir = root.join(format!("c{case}"));
+        let shim_count = 1 + rng.range(3);
+        let real_count = rng.range(3);
+        let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+
+        for i in 0..shim_count {
+            let kind = *rng.pick(&shim_kinds);
+            let sub = if rng.bool() {
+                format!("{kind}/sub-{i}")
+            } else {
+                kind.to_owned()
+            };
+            let dir = case_dir.join(format!("s{i}/{sub}"));
+            fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("claude");
+            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            if rng.bool() {
+                // Also test a normal dir containing a symlink pointing into the shim dir
+                let alias_dir = case_dir.join(format!("alias-{i}/bin"));
+                fs::create_dir_all(&alias_dir).unwrap();
+                symlink(&bin, alias_dir.join("claude")).unwrap();
+                entries.push((alias_dir, false));
+            }
+            entries.push((dir, false));
+        }
+
+        for i in 0..real_count {
+            let dir = case_dir.join(format!("r{i}/{}/bin", rng.pick(&prefixes)));
+            fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("claude");
+            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            entries.push((dir, true));
+        }
+
+        // Fisher-Yates shuffle to randomize relative ordering of shims vs real dirs
+        for i in (1..entries.len()).rev() {
+            let j = rng.range(i + 1);
+            entries.swap(i, j);
+        }
+
+        let joined = env::join_paths(entries.iter().map(|(d, _)| d)).unwrap();
+        let expected = entries
+            .iter()
+            .find(|(_, is_real)| *is_real)
+            .map(|(d, _)| d.join("claude"));
+        let actual = mise::agents::launcher_in(&joined, "claude");
+        assert_eq!(
+            actual, expected,
+            "case {case}: launcher_in mismatch for entries={entries:?}"
+        );
+    }
+}

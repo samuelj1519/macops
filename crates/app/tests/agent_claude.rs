@@ -207,3 +207,61 @@ fn claude_entries_never_scan_shared_agents_skills_and_reject_home_git_project_sc
         "home .git plugin scope refusal must trigger zero writes"
     );
 }
+
+#[test]
+fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
+    let env = TestEnv::new("agent-claude-uninstalled-shims");
+    env.write("home/.claude/settings.json", r#"{"enabledPlugins":{}}"#);
+
+    // Seed mise/shims, cmux-cli-shims, and a regular bin symlink pointing into cmux-cli-shims
+    let mise_shim = env.write_exec("mise/shims/claude", "#!/bin/sh\nexit 0\n");
+    let cmux_shim = env.write_exec(
+        "cmux/cmux-cli-shims/SESSION-123/claude",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let link_dir = env.root.join("linked-bin");
+    fs::create_dir_all(&link_dir).unwrap();
+    symlink(&cmux_shim, link_dir.join("claude")).unwrap();
+
+    let shim_path = format!(
+        "{}:{}:{}:/usr/bin:/bin",
+        cmux_shim.parent().unwrap().display(),
+        mise_shim.parent().unwrap().display(),
+        link_dir.display(),
+    );
+
+    // With only shims + ~/.claude config dir (and no mise/real binary), Claude Code must NOT be listed
+    let listed = env
+        .mo()
+        .env("PATH", &shim_path)
+        .args(["agent", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{}", text(&listed));
+    assert_eq!(
+        stdout(&listed).trim(),
+        "[]",
+        "uninstalled Claude Code must not appear due to shims or ~/.claude:\n{}",
+        stdout(&listed)
+    );
+
+    // When a real executable exists later in PATH, launcher must skip shims and resolve the real binary
+    let real_bin = env.write_exec("real/bin/claude", "#!/bin/sh\nexit 0\n");
+    let full_path = format!("{shim_path}:{}", real_bin.parent().unwrap().display());
+    let with_real = env
+        .mo()
+        .env("PATH", &full_path)
+        .args(["agent", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(with_real.status.success(), "{}", text(&with_real));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&with_real)).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected exactly Claude Code row: {rows}");
+    assert_eq!(arr[0]["Terminal Agent"], "Claude Code");
+    assert_eq!(
+        arr[0]["Source"],
+        real_bin.display().to_string(),
+        "must resolve real executable instead of shims: {rows}"
+    );
+}

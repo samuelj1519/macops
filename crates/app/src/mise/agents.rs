@@ -58,13 +58,24 @@ pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs,
     }
     Ok(out)
 }
-pub(crate) fn launcher(exe: &str) -> Option<PathBuf> {
-    let raw = env::var_os("PATH")?;
-    let exec = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0);
-    env::split_paths(&raw)
-        .filter(|d| d.is_absolute())
+const SHIM_DIRS: &[&str] = &["shims", "cmux-cli-shims"];
+
+fn is_shim_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| SHIM_DIRS.iter().any(|s| c.as_os_str() == *s))
+}
+pub(crate) fn launcher_in(raw: &OsStr, exe: &str) -> Option<PathBuf> {
+    let exec = |p: &PathBuf| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+            && p.canonicalize().is_ok_and(|c| !is_shim_path(&c))
+    };
+    env::split_paths(raw)
+        .filter(|d| d.is_absolute() && !is_shim_path(d))
         .map(|d| d.join(exe))
         .find(exec)
+}
+pub(crate) fn launcher(exe: &str) -> Option<PathBuf> {
+    launcher_in(&env::var_os("PATH")?, exe)
 }
 fn scan_one(p: &Path, version: String, exe: &str) -> Option<Installed> {
     if !valid_version(&version)

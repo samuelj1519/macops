@@ -99,12 +99,7 @@ fn tool_cells(tool: &Tool<'_>) -> [String; 4] {
     let (ver, st) = if let Some(a) = vs.iter().find(|v| Some(&v.1.path) == res.as_ref()) {
         (a.0.clone(), t("agent.status.active"))
     } else if vs.is_empty() {
-        let tag = if ln.is_some() {
-            t("agent.status.entry_visible")
-        } else {
-            t("agent.status.config_visible")
-        };
-        ("—".into(), tag)
+        ("—".into(), t("agent.status.entry_visible"))
     } else {
         let all: Vec<_> = vs.iter().map(|r| r.0.as_str()).collect();
         (all.join(t("agent.list_sep")), t("agent.status.installed"))
@@ -125,14 +120,13 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
             let inv = mise::open(None).and_then(|x| x.agent_inventory(&u_agents));
             (c.and_then(|j| j.join().ok()), inv)
         });
-        let has_claude_dir = claude_plugin::config_dir(None).is_ok_and(|d| d.is_dir());
         let mut tools: Vec<Tool<'_>> = Vec::new();
         let empty = inst::Inventory::new();
         let inv = inv_res.as_ref().unwrap_or(&empty);
         let mut push = |name, exe, id: Opt<'_>, sp| {
             let vs = id.and_then(|k| inv.get(k)).map_or_default(Vec::as_slice);
             let ln = inst::launcher(exe);
-            if !vs.is_empty() || ln.is_some() || (id == Some(ID) && has_claude_dir) {
+            if !vs.is_empty() || ln.is_some() {
                 tools.push((name, exe, sp, vs, ln));
             }
         };
