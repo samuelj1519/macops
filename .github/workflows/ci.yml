@@ -48,23 +48,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-              BASE="$(git rev-parse HEAD^1)"
-            else
-              BASE="$PR_BASE"
-            fi
-            if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-              echo "test-guard: unable to resolve PR base commit: ${BASE}" >&2
-              exit 1
-            fi
-          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-            BASE="$PUSH_BEFORE"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            BASE="$(git rev-parse HEAD~1)"
+            python3 -B tools/check_test_guard.py --pr-base "$PR_BASE"
           else
-            exit 0
+            python3 -B tools/check_test_guard.py --push-before "$PUSH_BEFORE"
           fi
-          python3 -B tools/check_test_guard.py --base "$BASE" --head HEAD
 
   audit:
     runs-on: ubuntu-latest

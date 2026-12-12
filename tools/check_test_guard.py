@@ -267,16 +267,34 @@ def check_diff(
     return violations, checked
 
 
+def ci_ranges(root: Path, before: str | None, pr_base: str | None) -> list[tuple[str, str]]:
+    """Use the event's exact base. A newly created main has no previous tip."""
+    if before == "0" * 40:
+        if _git(root, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+            raise ValueError("full history unavailable for initial push")
+        history = _git(root, "rev-list", "--first-parent", "--reverse", "HEAD").stdout.splitlines()
+        print(f"test-guard: initial snapshot {history[0]}, {len(history) - 1} transitions")
+        return list(zip(history, history[1:]))
+    base = pr_base if before is None else before
+    if not base or not re.fullmatch(r"[0-9a-f]{40}", base) or _git(
+        root, "cat-file", "-e", f"{base}^{{commit}}", check=False
+    ).returncode:
+        raise ValueError(f"event base unavailable: {base!r}")
+    return [(base, "HEAD")]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--base", help="Base git ref/commit to compare against")
     mode.add_argument("--staged", action="store_true", help="Check staged changes against HEAD")
+    mode.add_argument("--push-before", help="Previous main SHA from the push event")
+    mode.add_argument("--pr-base", help="Base SHA from the pull request event")
     parser.add_argument("--head", help="Optional head git ref/commit (valid with --base)")
     parser.add_argument("--allow-file", type=Path, help="Optional newline-separated allowlist path")
     args = parser.parse_args(argv)
-    if args.staged and args.head:
-        parser.error("--head cannot be combined with --staged")
+    if args.head and not args.base:
+        parser.error("--head requires --base")
 
     root = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").stdout.strip())
     allow_file = args.allow_file
@@ -285,16 +303,24 @@ def main(argv: list[str] | None = None) -> int:
         if default_allow.is_file():
             allow_file = default_allow
 
-    violations, checked = check_diff(
-        root,
-        base=args.base,
-        head=args.head,
-        staged=args.staged,
-        allow_file=allow_file,
-    )
-    if violations:
+    ranges = [(args.base, args.head)]
+    if args.push_before is not None or args.pr_base is not None:
+        try:
+            ranges = ci_ranges(root, args.push_before, args.pr_base)
+        except ValueError as exc:
+            print(f"test-guard: {exc}", file=sys.stderr)
+            return 1
+    checked = 0
+    failed = False
+    for base, head in ranges:
+        violations, count = check_diff(
+            root, base=base, head=head, staged=args.staged, allow_file=allow_file,
+        )
+        checked += count
         for item in violations:
-            print(item, file=sys.stderr)
+            print(f"{base or 'HEAD'}..{head or 'local'}: {item}", file=sys.stderr)
+            failed = True
+    if failed:
         return 1
 
     print(f"test-guard ok: {checked} guarded test file(s) checked, 0 violations")

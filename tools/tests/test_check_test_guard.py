@@ -41,6 +41,41 @@ def _init_repo(root: Path) -> None:
 
 
 class CheckTestGuardTests(unittest.TestCase):
+    def test_ci_checks_entire_push_and_does_not_guess_missing_bases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            guard = Path(__file__).resolve().parents[1] / "check_test_guard.py"
+            def run(*options):
+                return subprocess.run(
+                    [sys.executable, "-B", str(guard), *options],
+                    cwd=root, capture_output=True, text=True,
+                )
+
+            initial = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            zero = "0" * 40
+            first = run("--push-before", zero)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn("initial", first.stdout)
+            test_file = root / "crates/app/tests/cli.rs"
+            test_file.write_text("#[test]\nfn one() { assert!(true); }\n", encoding="utf-8")
+            _git(root, "commit", "-qam", "weaken")
+            (root / "README.md").write_text("docs\n", encoding="utf-8")
+            _git(root, "add", "README.md")
+            _git(root, "commit", "-qm", "docs")
+            for mode, base in [("--push-before", initial), ("--pr-base", initial), ("--push-before", zero)]:
+                result = run(mode, base)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("test count decreased", result.stderr)
+            for mode in ["--push-before", "--pr-base"]:
+                for missing in ["f" * 40, ""]:
+                    failed = run(mode, missing)
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
+                    self.assertIn("unavailable", failed.stderr)
+            parent = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=root, text=True).strip()
+            for mode in ["--push-before", "--pr-base"]:
+                self.assertEqual(run(mode, parent).returncode, 0)
+
     def test_recognizes_rust_and_python_test_paths(self):
         self.assertEqual(is_guarded_test_path("crates/app/tests/cli.rs"), "rust")
         self.assertEqual(is_guarded_test_path("crates/app/tests/unit/i18n.rs"), "rust")
