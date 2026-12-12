@@ -1485,13 +1485,45 @@ rc = p.wait(timeout=3); os.close(m); sys.stdout.buffer.write(buf); sys.exit(rc)
 
 #[test]
 fn round4_mutation1_claude_cli_fallback_locks_project_row_in_user_tui() {
+    let (out, written) = fallback_project_row("repo", "proj@mkt").unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        !written,
+        "Mutation 1: project row in CLI-fallback user TUI must remain read-only:\n{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn prop_fallback_project_row_stays_read_only_next_to_same_user_id() {
+    check_prop(
+        "ambiguous fallback in user dock",
+        1026,
+        4,
+        |r| (r.range(2048), r.range(1024)),
+        |(n, m)| {
+            let id = format!("plug-{n}@mkt");
+            let (out, written) =
+                fallback_project_row(&format!("repo {m}"), &id).map_err(|e| e.to_string())?;
+            if !out.status.success() || written || !stdout(&out).contains(&id) {
+                return Err(text(&out));
+            }
+            Ok(())
+        },
+    );
+}
+
+fn fallback_project_row(
+    repo_name: &str,
+    id: &str,
+) -> std::io::Result<(std::process::Output, bool)> {
     let env = TestEnv::new("plug-r4-m1");
     let claude_dir = env.home.join(".claude");
-    let repo = env.root.join("repo");
+    let repo = env.root.join(repo_name);
     init_git_repo(&repo);
     let (data_dir, cfg_dir, _, claude_log) = seed_fake_mise_claude(&env);
     let claude_mkt = claude_dir.join("plugins/marketplaces/mkt");
-    fs::create_dir_all(claude_mkt.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(claude_mkt.join(".claude-plugin"))?;
     fs::write(
         claude_dir.join("plugins/known_marketplaces.json"),
         format!(
@@ -1499,13 +1531,11 @@ fn round4_mutation1_claude_cli_fallback_locks_project_row_in_user_tui() {
             claude_mkt.display(),
             claude_mkt.display()
         ),
-    )
-    .unwrap();
+    )?;
     fs::write(
         claude_dir.join("settings.json"),
-        r#"{"enabledPlugins":{"proj@mkt":true}}"#,
-    )
-    .unwrap();
+        json!({"enabledPlugins":{id:true}}).to_string(),
+    )?;
     let claude_bin = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
     fs::write(
         &claude_bin,
@@ -1514,7 +1544,7 @@ fn round4_mutation1_claude_cli_fallback_locks_project_row_in_user_tui() {
 case "$*" in
   *"--available"*) exit 21 ;;
   *"plugin list --json"*)
-    printf '[{{"id":"proj@mkt","scope":"project","projectPath":"{p}","enabled":true}},{{"id":"proj@mkt","scope":"user","enabled":true}}]\n'
+    printf '[{{"id":"{id}","scope":"project","projectPath":"{p}","enabled":true}},{{"id":"{id}","scope":"user","enabled":true}}]\n'
     exit 0 ;;
   *) printf '%s\n' "$*" >> '{log}'; exit 0 ;;
 esac
@@ -1522,32 +1552,20 @@ esac
             p = repo.display(),
             log = claude_log.display(),
         ),
-    )
-    .unwrap();
+    )?;
     let path = format!("{}:/usr/bin:/bin", env.bin.display());
     let out = Command::new("python3")
-        .args([
-            "-c",
-            R3_CLAUDE_PTY_PY,
-            env!("CARGO_BIN_EXE_macops"),
-            repo.to_str().unwrap(),
-            env.home.to_str().unwrap(),
-            &path,
-            data_dir.to_str().unwrap(),
-            cfg_dir.to_str().unwrap(),
-            "plugin",
-            "ls",
-            "--host",
-            "claude",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(
-        !claude_log.exists(),
-        "Mutation 1: project row in CLI-fallback user TUI must remain read-only:\n{}",
-        text(&out)
-    );
+        .arg("-c")
+        .arg(R3_CLAUDE_PTY_PY.replace("proj@mkt", id))
+        .arg(env!("CARGO_BIN_EXE_macops"))
+        .arg(&repo)
+        .arg(&env.home)
+        .arg(path)
+        .arg(data_dir)
+        .arg(cfg_dir)
+        .args(["plugin", "ls", "--host", "claude"])
+        .output()?;
+    Ok((out, claude_log.exists()))
 }
 
 #[test]

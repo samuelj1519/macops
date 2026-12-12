@@ -3282,6 +3282,31 @@ fn check_project_evidence(
     name: &str,
     run: impl Fn(&[&str]) -> io::Result<Output>,
 ) -> io::Result<()> {
+    let listed = run(&["skill", "ls", "--scope", "project", "--json"])?;
+    let rows: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
+    let scope = rows[0]["Scope"].as_str().unwrap_or("");
+    let channel = rows[0]["Channel"].as_str().unwrap_or("");
+    check_run(
+        &listed,
+        0,
+        Path::new(scope) == root.join(".agents/skills") && channel == "skills",
+    )?;
+    let detail = run(&[
+        "skill",
+        "show",
+        name,
+        "--scope",
+        scope,
+        "--manager",
+        channel,
+        "--json",
+    ])?;
+    let row: serde_json::Value = serde_json::from_slice(&detail.stdout)?;
+    check_run(
+        &detail,
+        0,
+        row["scope"] == scope && row["name"] == name && row["manager"] == channel,
+    )?;
     let dir = root.join(".agents/skills").join(name);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
     let blocked = run(&["skill", "uninstall", name]);

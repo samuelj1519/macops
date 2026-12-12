@@ -1431,6 +1431,24 @@ case "$*" in *" ls "*) echo '[]';; *) echo "$*" >> "$HOME/log"; exit 71;; esac
             );
             let path = format!("{}:{base}", env.bin.display());
             let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+            let cellar = brew.join("Cellar");
+            let scoped = run(&[
+                "app",
+                "upgrade",
+                "--id",
+                exe,
+                "--scope",
+                cellar.to_str().unwrap(),
+                "--json",
+            ]);
+            let scoped_doc: Value =
+                serde_json::from_slice(&scoped.stdout).map_err(|_| text(&scoped))?;
+            if !scoped.status.success()
+                || scoped_doc["manager"] != "homebrew"
+                || scoped_doc["scope"] != json!(cellar)
+            {
+                return Err(text(&scoped));
+            }
             let amb = run(&["app", "uninstall", "--id", exe]);
             if amb.status.code() != Some(3) || stderr(&amb).matches(&key).count() != 1 {
                 return Err(text(&amb));
@@ -1560,6 +1578,22 @@ fn prop_install_readback_matches_selected_tap_or_exact_version() {
                     return Err(format!(
                         "{manager} {id} expected {expected}, got {log:?} {out:?}"
                     ));
+                }
+                if manager == "pnpm" {
+                    let key = format!("团队{patch}");
+                    env.write("xdg/config/pnpm/config.yaml", &format!("{key}: abc\n"));
+                    let listed = env
+                        .mo()
+                        .env("PATH", &path)
+                        .args(["app", "ls", "--manager", "pnpm"])
+                        .output()
+                        .unwrap();
+                    if listed.status.code().is_none()
+                        || !stderr(&listed).contains(&key)
+                        || fs::read_to_string(env.home.join("log")).unwrap_or_default() != log
+                    {
+                        return Err(text(&listed));
+                    }
                 }
                 Ok(())
             },
@@ -1871,6 +1905,41 @@ fn prop_global_unuse_never_requires_or_targets_a_project() {
                     return Err(format!("preview {prefix:?} {out:?}"));
                 }
             }
+            let link = env.work.join("mise.toml");
+            let unused = global.with_file_name("never-loaded.toml");
+            fs::rename(&link, &unused).unwrap();
+            symlink(&unused, &link).unwrap();
+            fs::write(&global, "[tools]\nnode='1'\n").unwrap();
+            env.write_exec(
+                "bin/mise",
+                r#"#!/bin/sh
+case "$*" in
+ *"config ls --json"*)
+    case "$*" in *"--cd $PROJECT "*) echo project >> "$HOME/views"; source="$PROJECT/mise.toml";;
+    *) echo global >> "$HOME/views"; source="$XDG_CONFIG_HOME/mise/config.toml";; esac
+    printf '[{"path":"%s","tools":["node"],"override":false}]\n' "$source";;
+ *" ls "*) echo '[]';;
+ *) echo "$*" >> "$HOME/writes";;
+esac
+"#,
+            );
+            let denied = env
+                .mo()
+                .env("PROJECT", &env.work)
+                .arg("--project-dir")
+                .arg(&env.work)
+                .args(&args[..8])
+                .output()
+                .unwrap();
+            let views = fs::read_to_string(env.home.join("views")).unwrap_or_default();
+            if denied.status.code() != Some(4)
+                || !views.contains("global")
+                || !views.contains("project")
+                || env.home.join("writes").exists()
+                || fs::read_to_string(unused).unwrap_or_default() != contents
+            {
+                return Err(format!("{views:?} {denied:?}"));
+            }
             Ok(())
         },
     );
@@ -1940,6 +2009,170 @@ fn prop_exact_native_id_and_manager_filter_precede_agent_alias_choices() {
                 || fs::read_to_string(marker).as_deref().ok() != Some("node\n")
             {
                 return Err(text(&out));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_single_node_installation_requires_exact_id_and_scope_roundtrips() {
+    check_prop(
+        "sole Node version",
+        0xD006,
+        5,
+        |r| (r.range(20), r.range(999)),
+        |&(n, k)| {
+            let env = TestEnv::new("only-node");
+            let (data, log) = seed_fake_mise_node_and_codex(&env);
+            let version = format!("{}.1.{k}", 10 + n);
+            let id = format!("node@{version}");
+            let root = data.join("installs/node");
+            let target = root.join(&version);
+            fs::rename(root.join("22.14.0"), &target).unwrap();
+            let request = env.root.join("xdg/config/mise/config.toml");
+            for (args, code) in [(vec!["--id", "node"], 4), (vec![&id], 2)] {
+                let out = env
+                    .mo()
+                    .args(["app", "uninstall", "--manager", "mise"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                if out.status.code() != Some(code) || log.exists() {
+                    return Err(text(&out));
+                }
+            }
+            for lang in ["zh", "en"] {
+                let list = env.run(&["--lang", lang, "app", "ls", "--manager", "mise", "--json"]);
+                let rows: Vec<serde_json::Value> =
+                    serde_json::from_slice(&list.stdout).map_err(|_| text(&list))?;
+                for (key, scope, verb) in [
+                    (id.as_str(), &target, "uninstall"),
+                    ("node@22", &request, "unuse"),
+                ] {
+                    let row = rows
+                        .iter()
+                        .find(|r| r["ID"] == key)
+                        .ok_or_else(|| text(&list))?;
+                    if row["Scope"] != serde_json::json!(scope) || row["Manager"] != "mise" {
+                        return Err(row.to_string());
+                    }
+                    let out = env.run(&[
+                        "app",
+                        verb,
+                        "--manager",
+                        "mise",
+                        "--scope",
+                        scope.to_str().unwrap(),
+                        "--id",
+                        key,
+                        "--json",
+                    ]);
+                    let doc: serde_json::Value =
+                        serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                    if !out.status.success()
+                        || doc["scope"] != row["Scope"]
+                        || doc["id"] != key
+                        || log.exists()
+                    {
+                        return Err(text(&out));
+                    }
+                }
+            }
+            let (brew, _, marker, base) = seed_brew_and_node_stubs(&env);
+            seed_formula(&brew, "homebrew/core", "node", &version);
+            let external = env.root.join("linked");
+            fs::rename(&target, &external).unwrap();
+            symlink(&external, &target).unwrap();
+            let out = env
+                .mo()
+                .env("PATH", format!("{}:{base}", env.bin.display()))
+                .args(["app", "uninstall", "--id", "node"])
+                .output()
+                .unwrap();
+            if out.status.code() != Some(3)
+                || !stderr(&out).contains(&id)
+                || marker.exists()
+                || log.exists()
+            {
+                return Err(text(&out));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_standalone_agent_lists_and_readback_survive_sibling_changes() {
+    check_prop(
+        "standalone agent",
+        0xD417,
+        5,
+        |r| (r.range(999), r.bool()),
+        |&(patch, dsh)| {
+            let env = TestEnv::new("standalone");
+            let (exe, id, dir) = if dsh {
+                ("dsh", "npm:@deepseek-ai/dsh", "npm-deepseek-ai-dsh")
+            } else {
+                ("codex", "aqua:openai/codex", "aqua-openai-codex")
+            };
+            let v = format!("2.0.{patch}");
+            let key = format!("{id}@{v}");
+            let root = format!("xdg/data/mise/installs/{dir}");
+            let bin = env.write_exec(&format!("{root}/{v}/bin/{exe}"), "#!/bin/sh\nexit 77\n");
+            let other = env.root.join(root).join(format!("3.0.{patch}/bin/{exe}"));
+            env.write("xdg/config/mo/agents.json",r#"{"schema_version":1,"agents":[{"name":"Test","executable":"example","mise_id":"user:test"}]}"#);
+            env.write_exec(
+                "bin/mise",
+                r#"#!/bin/sh
+case "$*" in
+ *" ls "*) echo '[]';;
+ *" uninstall "*) echo "$5" >> "$HOME/log"; case "$MODE" in
+ sibling) mkdir -p "$(dirname "$OTHER")"; cp "$BIN" "$OTHER";;
+ chmod) chmod 644 "$BIN";;
+ link) ln "$BIN" "$HOME/extra";;
+ esac;;
+ *) exit 90;;
+esac
+"#,
+            );
+            let list = env.run(&["agent", "ls", "--json"]);
+            if !list.status.success() || !stdout(&list).contains(&v) || stderr(&list).is_empty() {
+                return Err(text(&list));
+            }
+            for filter in [["--manager", "mise"], ["--id", id]] {
+                let out = env.run(&["app", "ls", filter[0], filter[1], "--json"]);
+                let rows: Vec<serde_json::Value> =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                if !out.status.success() || rows.len() != 1 || rows[0]["ID"] != key {
+                    return Err(text(&out));
+                }
+            }
+            let mut expected = String::new();
+            for (mode, domain, code) in [
+                ("sibling", "agent", 0),
+                ("chmod", "app", 5),
+                ("link", "agent", 5),
+            ] {
+                let out = env
+                    .mo()
+                    .env("MODE", mode)
+                    .env("BIN", &bin)
+                    .env("OTHER", &other)
+                    .args([domain, "uninstall", "--id", &key])
+                    .output()
+                    .unwrap();
+                expected.push_str(&key);
+                expected.push('\n');
+                if out.status.code() != Some(code)
+                    || !other.exists()
+                    || !bin.exists()
+                    || text(&out).contains("no change observed") != (code == 0)
+                    || fs::read_to_string(env.home.join("log")).unwrap_or_default() != expected
+                {
+                    return Err(format!("{mode} {out:?}"));
+                }
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
             }
             Ok(())
         },
