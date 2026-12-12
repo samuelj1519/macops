@@ -364,7 +364,7 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
     let mut scope = String::new();
     for &n in plan.environment.iter().filter(|n| **n != "PATH") {
         if let Some(v) = plan.launch.env.get(OsStr::new(n)) {
-            let _ = write!(scope, "{n}={} ", util::quote(&v.to_string_lossy()));
+            let _ = write!(scope, "{n}={} ", util::shell_arg(&v.to_string_lossy()));
         }
     }
     let cmd = format!("{scope}{}", util::command_line(&plan.launch.program, &argv));

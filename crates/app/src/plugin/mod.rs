@@ -362,7 +362,7 @@ pub(crate) fn browse_claude(dir: &Path, layer: Opt<'_>, ctx: Context<'_>) -> IoC
                 let tog = [claude::Action::Enable, claude::Action::Disable][usize::from(p.enabled)];
                 acts.extend([tog, claude::Action::Update, claude::Action::Uninstall]);
             }
-            let (qd, qid) = (util::quote(&util::disp(dir)), util::quote(&p.id));
+            let (qd, qid) = (util::shell_arg(&util::disp(dir)), util::shell_arg(&p.id));
             for &a in &acts {
                 let cmd = format!(
                     "CLAUDE_CONFIG_DIR={qd} claude plugin {} --scope {target} {qid}",

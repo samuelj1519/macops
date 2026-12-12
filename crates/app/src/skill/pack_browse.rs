@@ -47,13 +47,13 @@ pub(super) fn vercel_update(
     ok_t(native_value(src), "cap_skills.err_invalid_source")?;
     args.extend([flag.into(), "--source".into(), src.into()]);
     if !pv && !tty() {
-        let q = util::quote(&sc.2.path.to_string_lossy());
+        let q = util::shell_arg(&sc.2.path.to_string_lossy());
         let cwd = if proj {
             format!("cd -- {q} && ")
         } else {
             String::new()
         };
-        let qa: Vec<_> = args.iter().map(|a| util::quote(a)).collect();
+        let qa: Vec<_> = args.iter().map(|a| util::shell_arg(a)).collect();
         let note = help::vercel_update_scope();
         let msg = tf1("cap_skills.vercel_update_not_started", "note", note);
         let cmd = format!("{cwd}npx {VERCEL_PACKAGE} {}", qa.join(" "));
@@ -293,8 +293,8 @@ fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
         let (cnt, w) = (ms.len().to_string(), presentation::table_width());
         let meta = crate::i18n::tf2("cap_skills.pack_meta", "manager", mgr, "count", &cnt);
         let notes = presentation::aligned_members(&disp(dir), &meta, &pairs, w);
-        let qm: Vec<_> = ms.iter().map(|r| util::quote(&r.0)).collect();
-        let (qsrc, qdir) = (util::quote(src), util::quote(&disp(dir)));
+        let qm: Vec<_> = ms.iter().map(|r| util::shell_arg(&r.0)).collect();
+        let (qsrc, qdir) = (util::shell_arg(src), util::shell_arg(&disp(dir)));
         let (is_u, joined) = (*dir == home.join(".agents/skills"), qm.join(" "));
         let up_cmd = if *mgr == GH {
             format!("gh skill update {joined} --dir {qdir}")

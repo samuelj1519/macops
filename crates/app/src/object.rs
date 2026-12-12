@@ -1,5 +1,5 @@
 //! Shared object key across all entry points (config, app, and plugin); no entry-specific keys.
-use crate::util::quote;
+use crate::util::shell_arg;
 use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub(crate) struct ObjectKey {
@@ -13,7 +13,11 @@ impl ObjectKey {
         Self { manager, id, scope }
     }
     pub(crate) fn flags(&self) -> String {
-        let (m, i, s) = (quote(&self.manager), quote(&self.id), quote(&self.scope));
+        let (m, i, s) = (
+            shell_arg(&self.manager),
+            shell_arg(&self.id),
+            shell_arg(&self.scope),
+        );
         format!("--manager {m} --id {i} --scope {s}")
     }
 }

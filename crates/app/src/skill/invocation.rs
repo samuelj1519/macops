@@ -3,7 +3,7 @@ use super::Skill;
 use super::vercel::read_frontmatter;
 use crate::i18n::{t, tf, tf1, tf2};
 use crate::plugin::claude::{self as claude_plugin, DEFAULT_NAME};
-use crate::util::{self, disp, quote};
+use crate::util::{self, disp, shell_arg};
 use crate::{dispatch, terminal::presentation};
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
@@ -58,7 +58,7 @@ pub(crate) fn frontmatter_mode(skill_dir: &Path) -> &'static str {
     ["auto", "manual"][usize::from(MANUAL_KEYS.split(' ').any(eq))]
 }
 fn cfg_cmd(p: &Path) -> String {
-    let q = quote(&disp(p));
+    let q = shell_arg(&disp(p));
     format!("mo config edit {q} / mo config apply {q} --preview")
 }
 pub(crate) fn lines(row: &Skill, home: &Path) -> Vec<String> {

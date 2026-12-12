@@ -1174,3 +1174,160 @@ esac
         "{out}"
     );
 }
+
+#[test]
+fn failed_queries_do_not_write_native_fragments_to_json() {
+    let env = TestEnv::new("config-json");
+    env.write_exec(
+        "bin/chezmoi",
+        r#"#!/bin/sh
+case "$*" in *" apply "*) echo write >> "$HOME/log";; esac
+printf 'catalog partial'
+echo 'read failed' >&2
+exit 17
+"#,
+    );
+    for args in [&["ls"][..], &["show", "~/.demo"], &["apply", "~/.demo"]] {
+        for fmt in [&["--json"][..], &["--format", "json"]] {
+            let out = env
+                .mo()
+                .arg("config")
+                .args(args)
+                .args(fmt)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(17), "{}", text(&out));
+            assert!(out.stdout.is_empty(), "{}", text(&out));
+            assert!(
+                stderr(&out).contains("catalog partial") && stderr(&out).contains("read failed")
+            );
+        }
+    }
+    assert!(!env.home.join("log").exists());
+    let plain = env.run(&["config", "ls"]);
+    assert_eq!(plain.status.code(), Some(17));
+    assert_eq!(stdout(&plain), "catalog partial");
+    assert!(stderr(&plain).contains("read failed"));
+}
+
+#[test]
+fn final_printed_command_roundtrips_the_same_argv_as_json_and_handoff() {
+    let env = TestEnv::new("config-quote");
+    env.write("source/input", "chosen");
+    env.write_exec(
+        "bin/chezmoi",
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+ *" apply "*) printf '%s\0' "$@" >> "$HOME/log";;
+ *" source-path -- "*) echo "$HOME/../source/input";;
+ *" source-path "*) echo "$HOME/../source";;
+ *" target-path "*) echo "$HOME";;
+ *" managed --include=files "*) printf '%s\0' "$FILE";;
+ *" managed --include=dirs "*|*" status "*) ;;
+ *) echo "Unexpected $*" >&2; exit 93;;
+esac
+"#,
+    );
+    let log = env.home.join("log");
+    for name in [
+        "demo\tfile",
+        r"demo\tfile",
+        "demo\nfile",
+        r"demo\nfile",
+        "a\u{202e}b",
+        "-quoted 'tab\t中e\u{301}",
+        "trailing ' ",
+    ] {
+        let file = env.home.join(name);
+        let path = file.to_str().unwrap();
+        let run = |mode: &[&str]| {
+            env.mo()
+                .env("FILE", path)
+                .args(["config", "apply", path])
+                .args(mode)
+                .output()
+                .unwrap()
+        };
+        let pv = run(&["--preview"]);
+        assert!(pv.status.success(), "{}", text(&pv));
+        let rendered = stdout(&pv);
+        let cmd = rendered
+            .lines()
+            .find(|l| l.starts_with("chezmoi "))
+            .unwrap();
+        assert!(!cmd.contains(['\t', '\r', '\u{202e}']));
+        let json = run(&["--json"]);
+        let doc: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let argv = doc["argv"].as_array().unwrap();
+        assert_eq!(argv.last().unwrap(), path);
+        let bytes: Vec<_> = argv[1..]
+            .iter()
+            .flat_map(|v| v.as_str().unwrap().bytes().chain([0]))
+            .collect();
+        assert!(!log.exists());
+        for (shell, flags) in [
+            ("/bin/zsh", &["-f"][..]),
+            ("/bin/bash", &["--noprofile", "--norc"][..]),
+        ] {
+            let out = Command::new(shell)
+                .env_clear()
+                .env("PATH", &env.bin)
+                .env("HOME", &env.home)
+                .args(flags)
+                .arg("-c")
+                .arg(cmd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{shell} {cmd} {}", text(&out));
+            assert_eq!(fs::read(&log).unwrap(), bytes, "{shell} {cmd}");
+            fs::remove_file(&log).unwrap();
+        }
+        let out = run(&[]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(fs::read(&log).unwrap(), bytes);
+        fs::remove_file(&log).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "native"]
+fn native_chezmoi_copied_preview_applies_only_the_selected_control_character_path() {
+    let chezmoi = find_native_tool("chezmoi");
+    for (a, b) in [("demo\tfile", r"demo\tfile"), ("demo\nfile", r"demo\nfile")] {
+        let env = TestEnv::new("config-native-quote");
+        let src = env.root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join(a), "chosen\n").unwrap();
+        fs::write(src.join(b), "neighbor\n").unwrap();
+        symlink(&chezmoi, env.bin.join("chezmoi")).unwrap();
+        env.write(
+            "xdg/config/chezmoi/chezmoi.toml",
+            &format!("sourceDir = \"{}\"\n", src.display()),
+        );
+        let file = env.home.join(a);
+        let pv = env.run(&["config", "apply", file.to_str().unwrap(), "--preview"]);
+        assert!(pv.status.success(), "{}", text(&pv));
+        assert!(!file.exists() && !env.home.join(b).exists());
+        let rendered = stdout(&pv);
+        let cmd = rendered
+            .lines()
+            .find(|l| l.starts_with("chezmoi "))
+            .unwrap();
+        let mut sh = Command::new("/bin/zsh");
+        sh.env_clear();
+        for (k, v) in env.mo().get_envs() {
+            if let Some(v) = v {
+                sh.env(k, v);
+            }
+        }
+        let out = sh
+            .current_dir(&env.home)
+            .args(["-f", "-c", cmd])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "chosen\n");
+        assert!(!env.home.join(b).exists());
+    }
+}

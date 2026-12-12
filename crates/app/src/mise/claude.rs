@@ -251,7 +251,7 @@ pub(crate) fn run(action: Action<'_>, sel: &ObjectArgs, preview: bool) -> io::Re
         && !diff.is_empty()
     {
         let cfg = &plan.0.1;
-        let mo = format!("mo config re-add {}", util::quote(&util::disp(cfg)));
+        let mo = format!("mo config re-add {}", util::shell_arg(&util::disp(cfg)));
         let nat = chezmoi::preview_line(&chezmoi::write_args("re-add", Path::new(&key.scope), cfg));
         let text = || {
             let line = tf2("claude_install.hint.readd_line", "mo", &mo, "nat", &nat);

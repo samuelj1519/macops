@@ -396,8 +396,8 @@ fn view_inter(cx: &Codex, id: Option<&str>, cols: [&str; 4], mkt_title: &str) ->
             (cols[3], mn.clone()),
             (t("codex_plugin.field.source"), disp(&p.4)),
         ];
-        let (home, qid) = (disp(&cx.0.path), util::quote(&p.0));
-        let (qh, verb) = (util::quote(&home), ["add", "remove"][usize::from(p.1)]);
+        let (home, qid) = (disp(&cx.0.path), util::shell_arg(&p.0));
+        let (qh, verb) = (util::shell_arg(&home), ["add", "remove"][usize::from(p.1)]);
         let cmd = format!("CODEX_HOME={qh} codex plugin {verb} {qid}");
         let lbl = [t("codex_plugin.ui.install"), t("codex_plugin.ui.remove")][usize::from(p.1)];
         let act = ActionItem::new(lbl)
@@ -557,8 +557,11 @@ pub(crate) fn hint(source: &Path, members: &[&str]) -> io::Result<()> {
             && !p.1
             && shown.insert(p.0.clone())
         {
-            let home = util::quote(&disp(&cx.0.path));
-            let (id, prog) = (util::quote(&p.0), util::quote(&disp(&launch.program)));
+            let home = util::shell_arg(&disp(&cx.0.path));
+            let (id, prog) = (
+                util::shell_arg(&p.0),
+                util::shell_arg(&disp(&launch.program)),
+            );
             let mo = format!("mo plugin install {id} --host codex --scope {home}");
             let nat = format!("CODEX_HOME={home} {prog} plugin add {id}");
             operation::suggestion(t("codex_plugin.hint.title"), None, &mo, &nat, || {

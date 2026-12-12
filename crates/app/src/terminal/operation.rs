@@ -173,6 +173,15 @@ pub(crate) fn end_native_view() -> Res {
     }
 }
 pub(crate) fn query_output(tool: &str, out: &std::process::Output) -> Res {
+    if crate::cli::output_format() == OutputFormat::Json {
+        for raw in [&out.stdout, &out.stderr]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+        {
+            warning(String::from_utf8_lossy(raw).trim_end())?;
+        }
+        return Ok(());
+    }
     let last = out.stderr.last().or_else(|| out.stdout.last());
     if last.is_some() {
         let lbl = tf1("op.native_query_output", "tool", tool);

@@ -122,8 +122,8 @@ impl Skill {
     pub(super) fn line(&self) -> String {
         let ver = [&self.3, t("skill.unverified")][usize::from(self.3.is_empty())];
         let (qn, qr, path) = (
-            util::quote(&self.0),
-            util::quote(&disp(&self.5)),
+            util::shell_arg(&self.0),
+            util::shell_arg(&disp(&self.5)),
             disp(&self.4),
         );
         let vs = [
@@ -370,7 +370,7 @@ pub(super) fn open_skill(row: &Skill, home: &Path, ctx: Ctx<'_>) -> io::Result<p
     let wr = matches!(row.1, GH | VERCEL) && row.2 != t("skill.unverified");
     let mut acts = Vec::new();
     if wr {
-        let (qn, qr) = (util::quote(&row.0), util::quote(&disp(&row.5)));
+        let (qn, qr) = (util::shell_arg(&row.0), util::shell_arg(&disp(&row.5)));
         let act = if row.1 == GH {
             let cmd = format!("gh skill update {qn} --dir {qr}");
             ActionItem::new(t("skill.act_update")).key('u').preview(cmd)

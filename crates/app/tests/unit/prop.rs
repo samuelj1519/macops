@@ -2049,3 +2049,40 @@ fn prop_agent_launcher_skips_shims_and_resolves_first_real_executable() {
         );
     }
 }
+
+#[test]
+fn prop_printable_shell_args_restore_original_utf8_bytes() {
+    let alphabet: Vec<_> = "az01237= '\"$\\\t\n\r!\u{1b}\u{2069}中e\u{301}🐾"
+        .chars()
+        .collect();
+    check_prop(
+        "printed_args",
+        302,
+        48,
+        |r| r.string_from(&alphabet, 48),
+        |arg| {
+            let shown = util::shell_arg(arg);
+            if output::sanitize(&shown, false) != shown {
+                return Err(format!("terminal replaces bytes in {shown:?}"));
+            }
+            let script = format!("printf '%s' {shown}");
+            for (shell, opts) in [
+                ("/bin/zsh", &["-f"][..]),
+                ("/bin/bash", &["--noprofile", "--norc"][..]),
+            ] {
+                let out = std::process::Command::new(shell)
+                    .env_clear()
+                    .env("LC_ALL", "C")
+                    .args(opts)
+                    .arg("-c")
+                    .arg(&script)
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !out.status.success() || out.stdout != arg.as_bytes() {
+                    return Err(format!("{shell} {shown:?} -> {out:?}"));
+                }
+            }
+            Ok(())
+        },
+    );
+}

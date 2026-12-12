@@ -9,7 +9,7 @@ use crate::plugin::{Context, claude as cl_p};
 use crate::terminal::operation::{self as op, OutputFormat};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::{self as ui, PanelLine};
-use crate::util::{disp, quote};
+use crate::util::{disp, shell_arg};
 use crate::{agent, dispatch, output};
 use std::{env, fs, io, io::Write as _, path::Path, process::ExitCode, sync::Arc};
 const COLS: [&str; 6] = [
@@ -539,12 +539,12 @@ fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
     let up = Verb::Upgrade(false);
     match item {
         Item::Req(r) if r.note().is_empty() => {
-            let (p, v) = (quote(&disp(&r.4)), quote(&r.1));
+            let (p, v) = (shell_arg(&disp(&r.4)), shell_arg(&r.1));
             let c = format!("mise unuse --no-prune --path {p} node@{v}");
             vec![mk(Verb::Unuse, 'U', true, c)]
         }
         Item::Inst(i, true) if i.installed && uniq(&i.version) => {
-            let c = format!("mise uninstall node@{}", quote(&i.version));
+            let c = format!("mise uninstall node@{}", shell_arg(&i.version));
             vec![mk(Verb::Uninstall, 'x', true, c)]
         }
         Item::Nat(s, i) if s.listing_limit(*i).is_none() => {
@@ -554,8 +554,8 @@ fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
             vec![mk(up, 'u', false, u), mk(Verb::Uninstall, 'x', true, d)]
         }
         Item::Agent(sp, key, _) => {
-            let u = format!("mise upgrade --global {}", quote(&sp.id));
-            let d = format!("mise --no-config uninstall {}", quote(&key.id));
+            let u = format!("mise upgrade --global {}", shell_arg(&sp.id));
+            let d = format!("mise --no-config uninstall {}", shell_arg(&key.id));
             vec![mk(up, 'u', false, u), mk(Verb::Uninstall, 'x', true, d)]
         }
         _ => vec![],

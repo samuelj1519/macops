@@ -381,8 +381,8 @@ pub(super) fn browse() -> Io {
         let ml = tf1("hosted_pack.pack_meta", "count", &ms.len().to_string());
         let w = presentation::table_width();
         let notes = presentation::aligned_members(&disp(&sd), &ml, &pairs, w);
-        let (agent, qsrc) = (meta(host.0).1, crate::util::quote(src));
-        let qm: Vec<_> = ms.iter().map(|m| crate::util::quote(m)).collect();
+        let (agent, qsrc) = (meta(host.0).1, crate::util::shell_arg(src));
+        let qm: Vec<_> = ms.iter().map(|m| crate::util::shell_arg(m)).collect();
         let ref_cmd = format!("npx skills add {qsrc} --global --agent {agent} --skill '*' --copy");
         let rm_cmd = format!(
             "npx skills remove {} --global --agent {agent}",

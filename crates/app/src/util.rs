@@ -61,11 +61,24 @@ pub(crate) fn quote(arg: &str) -> String {
     let need = |c: char| c.is_whitespace() || c.is_control() || SPECIAL.contains(c);
     if arg.is_empty() {
         "''".into()
-    } else if arg.chars().any(need) {
+    } else if arg.starts_with('=') || arg.chars().any(need) {
         format!("'{}'", arg.replace('\'', r"'\''"))
     } else {
         arg.into()
     }
+}
+/// Keep terminal escaping from changing the bytes of a copied command.
+pub(crate) fn shell_arg(arg: &str) -> String {
+    use std::fmt::Write as _;
+    if !arg.chars().any(crate::output::escaped) {
+        return quote(arg);
+    }
+    let mut out = String::from("$'");
+    for byte in arg.bytes() {
+        let _ = write!(out, "\\{byte:03o}");
+    }
+    out.push('\'');
+    out
 }
 pub(crate) fn command_line(program: &Path, args: &[String]) -> String {
     let mut head = program.to_string_lossy().into_owned();
@@ -77,8 +90,8 @@ pub(crate) fn command_line(program: &Path, args: &[String]) -> String {
             head = name.to_string_lossy().into_owned();
         }
     }
-    let mut parts = vec![quote(&head)];
-    parts.extend(args.iter().map(|a| quote(a)));
+    let mut parts = vec![shell_arg(&head)];
+    parts.extend(args.iter().map(|a| shell_arg(a)));
     parts.join(" ")
 }
 pub(crate) fn source_key(raw: &str) -> Option<String> {

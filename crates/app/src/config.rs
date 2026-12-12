@@ -384,9 +384,10 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
 }
 fn suggest_apply(e: &Entry) -> io::Result<()> {
     let cmd = chezmoi::preview_line(&chezmoi::write_args("apply", e.scope(), &e.0));
-    let tgt =
-        e.1.strip_prefix("~/")
-            .map_or_else(|| util::quote(&e.1), |r| format!("~/{}", util::quote(r)));
+    let tgt = e.1.strip_prefix("~/").map_or_else(
+        || util::shell_arg(&e.1),
+        |r| format!("~/{}", util::shell_arg(r)),
+    );
     let mo = format!("mo config apply {tgt}");
     let plain = || {
         let m = crate::i18n::tf2("config.next.plain", "mo", &mo, "cmd", &cmd);

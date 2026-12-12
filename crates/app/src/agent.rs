@@ -303,7 +303,7 @@ fn application_detail(tool: &Tool<'_>, ctx: Context<'_>) -> io::Result<()> {
         .2
         .filter(|s| s.mise_directory.is_some() && !tool.3.is_empty());
     if let Some(s) = spec {
-        let qid = util::quote(&s.id);
+        let qid = util::shell_arg(&s.id);
         let up = format!("mise upgrade --global {qid}");
         let rm = format!("mise --no-config uninstall {qid}@<version>");
         add(3, act("agent.action.upgrade_global", 'u').preview(up));
@@ -374,7 +374,7 @@ fn detail(dir: &Path) -> io::Result<()> {
         claude_install::print(None)?;
     }
     if sp.is_file() {
-        let q = util::quote(&util::disp(&sp));
+        let q = util::shell_arg(&util::disp(&sp));
         dispatch::print(&tf1("agent.hint.config_show", "target", &q))?;
     }
     Ok(())
