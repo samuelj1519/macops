@@ -60,7 +60,8 @@ fn a_start_failure_never_calls_readback_and_preview_never_checks_or_launches()
         environment: &[],
         impact: "fixture",
     };
-    for (preview, code) in [(true, ExitCode::SUCCESS), (false, ExitCode::FAILURE)] {
+    // Spec migration: native start failure returns exit code 6 per interaction.md exit-code table.
+    for (preview, code) in [(true, ExitCode::SUCCESS), (false, ExitCode::from(6))] {
         let result = operation.run(
             preview,
             || {
@@ -411,12 +412,35 @@ fn operation_readback_retries_once_and_non_tty_sigint_waits_and_reads_back()
         },
         |_| Ok(()),
     )?;
-    let expected_sig = if <std::io::Stdin as std::io::IsTerminal>::is_terminal(&std::io::stdin()) {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::from(130)
-    };
-    assert_eq!(code, expected_sig);
+    // Spec migration: native SIGINT preserves exit code 130 per interaction.md exit-code table.
+    assert_eq!(code, ExitCode::from(130));
     assert_eq!(int_reads.get(), 1, "CE-F4: readback must run after SIGINT");
+
+    // #13 regression: valid Git config with non-ASCII UTF-8 section must not panic on byte slice.
+    assert!(!super::core_overrides(
+        "[diff \"中文\"]\n\tcommand = true\n"
+    ));
+    assert!(super::core_overrides(
+        "[includeIf \"gitdir:~/中文/\"]\n\tpath = x\n"
+    ));
+
+    // #7 regression: write exit 0 with twice-failing readback returns exit code 5.
+    let fail_reads = Cell::new(0);
+    let ok_args = ["-c".into(), "true".into()];
+    let ok_op = Operation::new(
+        ("写", &key, "fixture"),
+        (&launch, &cwd, &ok_args),
+        (false, &[]),
+    );
+    let rb_code = ok_op.exec(
+        false,
+        || Ok(()),
+        || {
+            fail_reads.set(fail_reads.get() + 1);
+            Err("permanent readback err".into())
+        },
+    )?;
+    assert_eq!(rb_code, ExitCode::from(5));
+    assert_eq!(fail_reads.get(), 2);
     Ok(())
 }

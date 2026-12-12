@@ -14,6 +14,9 @@ pub(crate) fn output_format() -> OutputFormat {
     [OutputFormat::Text, OutputFormat::Json, OutputFormat::Tsv]
         [FMT.load(Ordering::Relaxed).min(2) as usize]
 }
+pub(crate) fn preview_only(preview: bool) -> bool {
+    preview || output_format() == OutputFormat::Json
+}
 #[derive(Debug, Args)]
 pub(crate) struct Sub<T: Subcommand> {
     #[command(subcommand)]
@@ -76,7 +79,7 @@ pub(crate) enum Section {
         preview: bool,
     },
 }
-#[derive(Debug, Default, Clone, Args)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
 pub(crate) struct ObjectArgs {
     #[arg(long, value_name = "MANAGER", help = "Native tool manager")]
     pub(crate) manager: Option<String>,

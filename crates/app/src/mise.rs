@@ -273,7 +273,7 @@ impl Session {
             let ok = self.discover()?.2.iter().any(hit) && file_id(&p.2) == Some(id);
             return ok_or(ok, t("mise.err.source_changed"));
         }
-        let rows = self.installed_without_config();
+        let rows = self.installed_node_checked()?;
         let mut it = rows.iter().filter(|i| i.installed && i.version == p.3);
         let ok = matches!((it.next(), it.next()), (Some(i), None) if i.canonical == p.2);
         ok_or(ok, t("mise.err.install_changed"))
@@ -289,20 +289,40 @@ impl Session {
                 ))),
             };
         }
-        let (exp, rows) = (canon_or(p.2.clone()), self.installed_without_config());
+        match fs::symlink_metadata(&p.2) {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(unverified(tf(
+                    "mise.err.read_file",
+                    &[("path", &d(&p.2)), ("err", &e.to_string())],
+                )));
+            }
+        }
+        let (exp, rows) = (canon_or(p.2.clone()), self.installed_node_checked()?);
         Ok(!rows
             .iter()
             .any(|i| i.installed && i.version == p.3 && i.canonical == exp))
     }
-    pub(crate) fn installed_without_config(&self) -> Vec<Install> {
+    pub(crate) fn installed_node_checked(&self) -> Res<Vec<Install>> {
+        let dir = self.4.join("installs/node");
+        let rerr = |p: &Path, e: &io::Error| {
+            unverified(tf(
+                "mise.err.read_file",
+                &[("path", &d(p)), ("err", &e.to_string())],
+            ))
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(rerr(&dir, &e)),
+        };
         let mut rows = Vec::new();
-        for e in fs::read_dir(self.4.join("installs/node"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        for entry in entries {
+            let e = entry.map_err(|e| rerr(&dir, &e))?;
             let p = e.path();
-            if p.symlink_metadata().is_ok_and(|m| m.is_dir())
+            let meta = p.symlink_metadata().map_err(|err| rerr(&p, &err))?;
+            if meta.is_dir()
                 && let Ok(version) = e.file_name().into_string()
                 && valid_version(&version)
             {
@@ -317,7 +337,10 @@ impl Session {
             }
         }
         rows.sort_by(|a, b| a.version.cmp(&b.version));
-        rows
+        Ok(rows)
+    }
+    pub(crate) fn installed_without_config(&self) -> Vec<Install> {
+        self.installed_node_checked().unwrap_or_default()
     }
     fn config_ls(&self) -> Res<Vec<Listed>> {
         let val = self.json(&["config", "ls", "--json"])?;

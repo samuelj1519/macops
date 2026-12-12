@@ -112,36 +112,54 @@ fn positional_and_flag_plugin_targets_reject_outside_repo_project_layers() {
     let ordinary = env.root.join("not-a-repo");
     fs::create_dir_all(&ordinary).unwrap();
 
-    // Positional target syntax AND `--id` syntax both reject non-repo project/local layers
-    for args in [
-        &[
-            "plugin",
-            "install",
-            "demo@fixture",
-            "--host",
-            "claude",
-            "--layer",
-            "project",
-        ][..],
-        &[
-            "plugin",
-            "enable",
-            "demo@fixture",
-            "--host",
-            "claude",
-            "--layer",
-            "local",
-        ][..],
-        &[
-            "plugin",
-            "disable",
-            "--id",
-            "demo@fixture",
-            "--host",
-            "claude",
-            "--layer",
-            "project",
-        ][..],
+    // Invalid flag forms (clap exit 2) AND valid ClaudePluginWrite forms (non-repo worktree refusal)
+    // must both reject outside-repo project/local layers with zero native writes.
+    for (args, expect_worktree_err) in [
+        (
+            &[
+                "plugin",
+                "install",
+                "demo@fixture",
+                "--host",
+                "claude",
+                "--layer",
+                "project",
+            ][..],
+            true,
+        ),
+        (
+            &[
+                "plugin",
+                "enable",
+                "demo@fixture",
+                "--host",
+                "claude",
+                "--layer",
+                "local",
+            ][..],
+            false,
+        ),
+        (
+            &[
+                "plugin",
+                "disable",
+                "--id",
+                "demo@fixture",
+                "--host",
+                "claude",
+                "--layer",
+                "project",
+            ][..],
+            false,
+        ),
+        (
+            &["plugin", "enable", "demo@fixture", "--layer", "local"][..],
+            true,
+        ),
+        (
+            &["plugin", "disable", "demo@fixture", "--layer", "project"][..],
+            true,
+        ),
     ] {
         let out = env.run_in(&ordinary, args);
         assert!(
@@ -149,6 +167,14 @@ fn positional_and_flag_plugin_targets_reject_outside_repo_project_layers() {
             "non-repo {args:?} unexpectedly succeeded:\n{}",
             text(&out)
         );
+        if expect_worktree_err {
+            assert_ne!(
+                out.status.code(),
+                Some(2),
+                "expected worktree refusal, not clap arg error for {args:?}:\n{}",
+                text(&out)
+            );
+        }
     }
     assert!(!env.home.join(".claude/plugins/native.log").exists());
 }
@@ -484,5 +510,101 @@ fn native_codex_and_claude_plugin_and_marketplace_lifecycle() {
         stdout(&market_list).contains("fixture"),
         "{}",
         text(&market_list)
+    );
+}
+
+#[test]
+fn review_regressions_codex_read_only_show_no_binary_stderr_and_market_remove_preview() {
+    let env = TestEnv::new("plug-review-regs");
+    let codex_home = env.home.join(".codex");
+    let market_dir = env.root.join("codex-mkt");
+    fs::create_dir_all(market_dir.join(".codex-plugin")).unwrap();
+    fs::write(
+        market_dir.join(".codex-plugin/marketplace.json"),
+        r#"{"name":"fixture","plugins":[]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(codex_home.join("plugins/cache/fixture/demo/1.0.0")).unwrap();
+    fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            "[marketplaces.fixture]\nsource = \"{}\"\n[plugins.\"demo@fixture\"]\nenabled = true\n",
+            market_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // #17b: without `codex` binary in PATH, local config.toml + cache plugins & markets still list.
+    let no_bin_ls = env
+        .mo()
+        .env("CODEX_HOME", &codex_home)
+        .args(["plugin", "ls", "--host", "codex"])
+        .output()
+        .unwrap();
+    assert!(no_bin_ls.status.success(), "{}", text(&no_bin_ls));
+    assert!(
+        stdout(&no_bin_ls).contains("demo@fixture"),
+        "{}",
+        text(&no_bin_ls)
+    );
+
+    // #17a: broken Claude `installed_plugins.json` reports diagnostic on stderr while still listing Codex.
+    fs::create_dir_all(env.home.join(".claude/plugins")).unwrap();
+    fs::write(
+        env.home.join(".claude/plugins/installed_plugins.json"),
+        "{broken",
+    )
+    .unwrap();
+    let agg = env
+        .mo()
+        .env("CODEX_HOME", &codex_home)
+        .args(["plugin", "ls"])
+        .output()
+        .unwrap();
+    assert!(agg.status.success(), "{}", text(&agg));
+    assert!(stdout(&agg).contains("demo@fixture"), "{}", text(&agg));
+    assert!(
+        !stderr(&agg).trim().is_empty(),
+        "broken Claude query must warn on stderr"
+    );
+
+    // #2 + #11: `plugin show demo@fixture --host codex` is read-only and supports `--json`.
+    let show_j = env
+        .mo()
+        .env("CODEX_HOME", &codex_home)
+        .args([
+            "plugin",
+            "show",
+            "demo@fixture",
+            "--host",
+            "codex",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_j.status.success(), "{}", text(&show_j));
+    let sv: serde_json::Value = serde_json::from_str(&stdout(&show_j)).unwrap();
+    assert_eq!(sv["id"], "demo@fixture");
+
+    // #18: `market remove fixture --host codex --preview` lists affected installed plugin `demo@fixture`.
+    env.write_exec("bin/codex", "#!/bin/sh\nexit 1\n");
+    let rm_pv = env
+        .mo()
+        .env("CODEX_HOME", &codex_home)
+        .args([
+            "market",
+            "remove",
+            "fixture",
+            "--host",
+            "codex",
+            "--preview",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_pv.status.success(), "{}", text(&rm_pv));
+    assert!(
+        stdout(&rm_pv).contains("demo@fixture"),
+        "market remove preview must list affected installed plugins:\n{}",
+        text(&rm_pv)
     );
 }

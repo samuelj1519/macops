@@ -342,13 +342,13 @@ pub(crate) fn claude_skill_lines(
             .read_link()
             .ok()
             .map_or_else(|| unk_lbl.into(), |d| util::disp(&d));
-        if p.metadata().is_err() {
-            i18n::tf(
+        match p.metadata() {
+            Ok(_) => format!("{} → {to}", p.display()),
+            Err(e) if super::doctor::is_dangling_err(&e) => i18n::tf(
                 "claude_drift.dangling_link",
                 &[("path", &util::disp(p)), ("target", &to)],
-            )
-        } else {
-            format!("{} → {to}", p.display())
+            ),
+            Err(_) => format!("{} → {to} ({unk_lbl})", p.display()),
         }
     };
     let mut places = Vec::new();
@@ -370,12 +370,7 @@ pub(crate) fn claude_skill_lines(
             places.push(util::disp(&p));
         }
     }
-    let (mode, raw, unk) = claude_overrides(&dir, root.as_deref(), name);
-    let eff = if unk {
-        unk_lbl
-    } else {
-        mode.as_deref().unwrap_or("on")
-    };
+    let (_, raw, _) = claude_overrides(&dir, root.as_deref(), name);
     let loc = if places.is_empty() {
         i18n::t("claude_drift.no_local_record").into()
     } else {
@@ -389,7 +384,6 @@ pub(crate) fn claude_skill_lines(
             ("dir", &dstr),
             ("loc", &loc),
             ("raw", &raw),
-            ("eff", eff),
         ],
     );
     vec![line, i18n::t("claude_drift.native_skills_hint").into()]

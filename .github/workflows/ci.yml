@@ -44,6 +44,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -56,6 +57,8 @@ jobs:
               echo "test-guard: unable to resolve PR base commit: ${BASE}" >&2
               exit 1
             fi
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            BASE="$PUSH_BEFORE"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             BASE="$(git rev-parse HEAD~1)"
           else

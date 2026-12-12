@@ -107,6 +107,7 @@ impl Host {
         Ok(())
     }
     fn prepare(&self, act: Act, src: &str, pv: bool) -> Res<Io> {
+        let pv = cli::preview_only(pv);
         ok_or(
             source_id(src),
             i18n::t("hosted_pack.err_pack_source_format"),
@@ -252,11 +253,11 @@ fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
             |(s, m): (&String, &Vec<String>)| vec![s.clone(), sdir.clone(), m.len().to_string()];
         let rows: Vec<_> = groups.iter().map(one).collect();
         let hdr = [
-            i18n::t("hosted_pack.col_source"),
-            i18n::t("hosted_pack.col_host_dir"),
-            i18n::t("hosted_pack.col_skill_count"),
+            "hosted_pack.col_source",
+            "hosted_pack.col_host_dir",
+            "hosted_pack.col_skill_count",
         ];
-        if cli::output_format().emit(&hdr, &rows)? {
+        if cli::output_format().emit_keys(&hdr, &rows)? {
             return Ok(ExitCode::SUCCESS);
         }
     }
@@ -266,6 +267,13 @@ fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
         } else {
             dispatch::print(i18n::t("hosted_pack.empty_packs")).map(|()| ExitCode::SUCCESS)
         };
+    }
+    if detail && cli::output_format() == operation::OutputFormat::Json {
+        let items: Vec<_> = groups
+            .iter()
+            .map(|(src, ms)| serde_json::json!({ "source": src, "host_dir": sdir, "members": ms }))
+            .collect();
+        return operation::emit_json(&serde_json::Value::Array(items)).map(|()| ExitCode::SUCCESS);
     }
     for (src, ms) in groups {
         let line = i18n::tf(

@@ -637,8 +637,9 @@ fn shared_and_project_pack_targets_require_a_scope_in_scripts() -> io::Result<()
     assert!(list.status.success(), "{}", text(&list));
     assert!(text(&list).contains(&format!("{project}/.agents/skills")));
     assert!(text(&list).contains(&format!("{}/.agents/skills", fixture.home().display())));
+    // Spec migration (#10): ambiguous multi-scope non-TTY target exits with code 3.
     let ambiguous = fixture.mo(&["--project-dir", project, "pack", "uninstall", "owner/pack"])?;
-    assert_eq!(ambiguous.status.code(), Some(1));
+    assert_eq!(ambiguous.status.code(), Some(3));
     assert!(
         text(&ambiguous).contains("multiple scopes or managers"),
         "{}",
@@ -1747,6 +1748,155 @@ exit 0
     assert!(
         unverified.symlink_metadata().is_ok() && managed.symlink_metadata().is_ok(),
         "fail-closed doctor --fix must not delete any symlink"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_regressions_doctor_json_eacces_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<()>
+{
+    // #1 & #3: `doctor --fix --json` performs zero deletions and outputs valid JSON;
+    // `doctor --fix` preserves symlinks whose target parent dir returns EACCES.
+    let fixture = Fixture::new()?;
+    let claude_skills = fixture.home().join(".claude/skills");
+    fs::create_dir_all(&claude_skills)?;
+    let restricted_parent = fixture.home().join("restricted");
+    let valid_target = restricted_parent.join("kept-skill");
+    fs::create_dir_all(&valid_target)?;
+    fs::write(
+        valid_target.join("SKILL.md"),
+        "---\nname: kept-skill\n---\n",
+    )?;
+    let eacces_link = claude_skills.join("kept-skill");
+    symlink(&valid_target, &eacces_link)?;
+    let real_dangling = claude_skills.join("really-gone");
+    symlink(
+        fixture.home().join(".agents/skills/missing-real"),
+        &real_dangling,
+    )?;
+
+    fs::set_permissions(&restricted_parent, fs::Permissions::from_mode(0o000))?;
+    let json_fix = fixture.mo(&["skill", "doctor", "--fix", "--json"])?;
+    assert!(json_fix.status.success(), "{}", text(&json_fix));
+    let jdoc: serde_json::Value =
+        serde_json::from_slice(&json_fix.stdout).expect("doctor --fix --json must be valid JSON");
+    assert_eq!(jdoc["preview"], true);
+    assert!(
+        real_dangling.symlink_metadata().is_ok(),
+        "json mode must not remove symlinks"
+    );
+    assert!(eacces_link.symlink_metadata().is_ok());
+
+    let real_fix = fixture.mo(&["skill", "doctor", "--fix"])?;
+    fs::set_permissions(&restricted_parent, fs::Permissions::from_mode(0o700))?;
+    assert_eq!(
+        real_fix.status.code(),
+        Some(5),
+        "unverified EACCES symlink must report exit 5:\n{}",
+        text(&real_fix)
+    );
+    assert!(
+        real_dangling.symlink_metadata().is_err(),
+        "truly dangling symlink should be removed"
+    );
+    assert!(
+        eacces_link.symlink_metadata().is_ok(),
+        "EACCES symlink pointing to valid target MUST NOT be deleted"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_regressions_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<()> {
+    // #4: corrupt project `skills-lock.json` must stop `skill uninstall` (zero npx calls)
+    // rather than silently targeting user-level same-name skill.
+    let fixture = Fixture::new()?;
+    let proj = fixture.home().join("proj-corrupt");
+    fs::create_dir_all(proj.join(".agents/skills/demo"))?;
+    fs::write(
+        proj.join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n",
+    )?;
+    fs::write(proj.join("skills-lock.json"), "{not valid json")?;
+    let init = Command::new("/usr/bin/git")
+        .args(["init", "--quiet"])
+        .env_clear()
+        .env("HOME", fixture.home())
+        .current_dir(&proj)
+        .output()?;
+    assert!(init.status.success(), "{}", text(&init));
+    fixture.skill("demo")?;
+    fixture
+        .lock(r#"{"version":3,"skills":{"demo":{"source":"git@github.com:owner/pack.git"}}}"#)?;
+    let blocked = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap(),
+        "skill",
+        "uninstall",
+        "demo",
+        "--manager",
+        "skills",
+    ])?;
+    assert_eq!(blocked.status.code(), Some(4), "{}", text(&blocked));
+    assert!(
+        !fixture.home().join("npx.log").exists(),
+        "corrupt project lockfile must prevent user-level uninstall"
+    );
+
+    // #19: SSH source `git@github.com:owner/pack.git` displayed as `owner/pack` matches `pack show`.
+    let pshow = fixture.mo(&[
+        "pack",
+        "show",
+        "owner/pack",
+        "--scope",
+        "user",
+        "--manager",
+        "skills",
+    ])?;
+    assert!(pshow.status.success(), "{}", text(&pshow));
+    assert!(text(&pshow).contains("demo"), "{}", text(&pshow));
+
+    // #16: Claude `skill show` with no local copy and no skillOverrides must not claim `effective mode on`.
+    let sshow = fixture.mo(&[
+        "skill",
+        "show",
+        "demo",
+        "--scope",
+        "user",
+        "--manager",
+        "skills",
+    ])?;
+    assert!(sshow.status.success(), "{}", text(&sshow));
+    assert!(
+        !text(&sshow).contains("effective mode on"),
+        "must not fabricate effective mode on:\n{}",
+        text(&sshow)
+    );
+
+    // #9: `gh-skill` upgrade that changes neither version nor SKILL.md reports `no change observed`.
+    let gh_json = format!(
+        r#"[{{"skillName":"demo","sourceURL":"https://github.com/owner/pack","version":"v1","path":"{}"}}]"#,
+        fixture.home().join(".agents/skills/demo").display()
+    );
+    fs::write(fixture.home().join("gh.json"), gh_json)?;
+    fixture.script(
+        "gh",
+        "#!/bin/sh\ncase \"$2\" in\nlist) cat \"$HOME/gh.json\" ;;\nupdate) exit 0 ;;\n*) exit 1 ;;\nesac\n",
+    )?;
+    let up = fixture.mo(&[
+        "skill",
+        "upgrade",
+        "demo",
+        "--scope",
+        "user",
+        "--manager",
+        "gh-skill",
+    ])?;
+    assert!(up.status.success(), "{}", text(&up));
+    assert!(
+        text(&up).contains("no change observed"),
+        "unchanged gh upgrade must report no change observed:\n{}",
+        text(&up)
     );
     Ok(())
 }

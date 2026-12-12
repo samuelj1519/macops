@@ -352,3 +352,170 @@ fn native_host_brew_inventory() {
     assert!(listed.status.success(), "{}", text(&listed));
     assert!(!env.root.join("xdg/state/macops").exists());
 }
+
+fn seed_fake_mise_node_and_codex(env: &TestEnv) -> (std::path::PathBuf, std::path::PathBuf) {
+    let mise_data = env.root.join("xdg/data/mise");
+    let mise_cfg = env.write("xdg/config/mise/config.toml", "[tools]\nnode = \"22\"\n");
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    env.write("xdg/data/mise/installs/node/22.14.0/.keep", "");
+    let mise_log = env.root.join("mise.log");
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  if [ "$a" = "config" ]; then
+    printf '[{{"path":"{cfg}","tools":["node"],"override":false}}]\n'
+    exit 0
+  fi
+  if [ "$a" = "ls" ]; then
+    printf '[]\n'
+    exit 0
+  fi
+done
+printf '%s\n' "$*" >> "{log}"
+if [ -n "${{FAKE_MISE_CHMOD_000-}}" ]; then
+  chmod 000 "{ndir}"
+fi
+exit 0
+"#,
+            cfg = mise_cfg.display(),
+            log = mise_log.display(),
+            ndir = mise_data.join("installs/node").display(),
+        ),
+    );
+    (mise_data, mise_log)
+}
+
+#[test]
+fn review_regressions_agent_alias_and_pnpm_unicode() {
+    let env = TestEnv::new("apps-review-alias");
+    let (brew_prefix, node_prefix, marker, base_path) = seed_brew_and_node_stubs(&env);
+    env.write_exec("node/bin/pnpm", "#!/bin/sh\nexit 0\n");
+    seed_npm_pkg(&node_prefix, "codex", "0.20.0");
+    let _ = seed_fake_mise_node_and_codex(&env);
+    let path = format!("{}:{base_path}", env.bin.display());
+
+    // #5a: npm exact native ID `codex` wins over mise alias `aqua:openai/codex` when `--manager` is omitted.
+    let npm_wins = env
+        .mo()
+        .env("PATH", &path)
+        .args(["app", "upgrade", "--id", "codex", "--preview"])
+        .output()
+        .unwrap();
+    assert!(npm_wins.status.success(), "{}", text(&npm_wins));
+    assert!(
+        stdout(&npm_wins).contains("update -g --prefix")
+            && !stdout(&npm_wins).contains("aqua:openai/codex"),
+        "exact npm ID must not be hijacked by mise alias:\n{}",
+        text(&npm_wins)
+    );
+
+    // #5b: Homebrew name match `codex` + mise `aqua:openai/codex` is ambiguous exit 3.
+    fs::remove_dir_all(node_prefix.join("lib/node_modules/codex")).unwrap();
+    seed_formula(&brew_prefix, "homebrew/core", "codex", "0.20.0");
+    let amb = env
+        .mo()
+        .env("PATH", &path)
+        .args(["app", "upgrade", "--id", "codex", "--preview"])
+        .output()
+        .unwrap();
+    assert_eq!(amb.status.code(), Some(3), "{}", text(&amb));
+
+    // #13: pnpm `config.yaml` with non-ASCII Chinese key must return a diagnostic, never SIGABRT.
+    let pnpm_dir = env.root.join("xdg/config/pnpm");
+    fs::create_dir_all(&pnpm_dir).unwrap();
+    fs::write(pnpm_dir.join("config.yaml"), "团队: abc\n").unwrap();
+    env.write_exec("node-prefix/bin/pnpm", "#!/bin/sh\nexit 0\n");
+    let pnpm_ls = env
+        .mo()
+        .env("PATH", &path)
+        .args(["app", "ls", "--manager", "pnpm"])
+        .output()
+        .unwrap();
+    assert!(
+        pnpm_ls.status.code().is_some(),
+        "pnpm Chinese config key must not crash with signal"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn review_regressions_bare_node_mise_eacces_and_global_caller() {
+    let env = TestEnv::new("apps-review-mise");
+    let (_, _, _, base_path) = seed_brew_and_node_stubs(&env);
+    let (mise_data, mise_log) = seed_fake_mise_node_and_codex(&env);
+    let path = format!("{}:{base_path}", env.bin.display());
+
+    // #6a & #6b: bare `node` uninstall and non-TTY positional uninstall both refuse with zero writes.
+    let bare_node = env
+        .mo()
+        .env("PATH", &path)
+        .args(["app", "uninstall", "--manager", "mise", "--id", "node"])
+        .output()
+        .unwrap();
+    assert!(!bare_node.status.success(), "{}", text(&bare_node));
+    let pos_un = env
+        .mo()
+        .env("PATH", &path)
+        .args(["app", "uninstall", "--manager", "mise", "node@22.14.0"])
+        .output()
+        .unwrap();
+    assert_eq!(pos_un.status.code(), Some(2), "{}", text(&pos_un));
+    assert!(
+        !mise_log.exists(),
+        "refused uninstalls must perform zero writes"
+    );
+
+    // #20: explicit `--scope global` with `--caller-dir=-` resolves global TOML without `--project-dir`.
+    let glob = env
+        .mo()
+        .env("PATH", &path)
+        .args([
+            "--caller-dir=-",
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22",
+            "--scope",
+            "global",
+            "--preview",
+        ])
+        .output()
+        .unwrap();
+    assert!(glob.status.success(), "{}", text(&glob));
+    assert!(stdout(&glob).contains("unuse"), "{}", text(&glob));
+
+    // #8: mise uninstall when `installs/node` becomes unreadable (EACCES) must report exit 5, NOT removed.
+    let eacces = env
+        .mo()
+        .env("PATH", &path)
+        .env("FAKE_MISE_CHMOD_000", "1")
+        .args([
+            "app",
+            "uninstall",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22.14.0",
+        ])
+        .output()
+        .unwrap();
+    fs::set_permissions(
+        mise_data.join("installs/node"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert_eq!(eacces.status.code(), Some(5), "{}", text(&eacces));
+    assert!(
+        !stdout(&eacces).contains("Installation removed"),
+        "unreadable installs dir must not claim Installation removed:\n{}",
+        text(&eacces)
+    );
+}

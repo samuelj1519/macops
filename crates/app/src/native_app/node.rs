@@ -355,8 +355,8 @@ pub(crate) fn parse_settings(text: &str, sep: char, pnpm: bool) -> Result<Settin
     for line in text.lines().map(str::trim).filter(keep) {
         let split = if sep == ':' {
             line.char_indices().find_map(|(i, c)| {
-                let sp = line[i + 1..].chars().next().is_none_or(char::is_whitespace);
-                (c == ':' && sp).then(|| (&line[..i], &line[i + 1..]))
+                (c == ':' && line[i + 1..].chars().next().is_none_or(char::is_whitespace))
+                    .then(|| (&line[..i], &line[i + 1..]))
             })
         } else {
             line.split_once(sep)

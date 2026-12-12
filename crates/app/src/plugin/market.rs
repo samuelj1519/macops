@@ -102,11 +102,11 @@ pub(crate) fn list_markets(mgr: &str, scope: &Path, rows: &[Market]) -> Io {
     };
     let cells: Vec<_> = rows.iter().map(one).collect();
     let cols = [
-        t("marketplace.col.market"),
-        t("marketplace.col.source"),
-        t("marketplace.col.location"),
+        "marketplace.col.market",
+        "marketplace.col.source",
+        "marketplace.col.location",
     ];
-    if cli::output_format().emit(&cols, &cells)? {
+    if cli::output_format().emit_keys(&cols, &cells)? {
         return Ok(ExitCode::SUCCESS);
     }
     dispatch::print(&title)?;
@@ -169,9 +169,38 @@ pub(crate) fn exec(
                 .ok_or_else(|| t("marketplace.err.not_found"))?,
         )?;
     }
-    let imp = orig
+    let mut imp = orig
         .as_ref()
         .map_or_else(|| notes.into(), |m| format!("{notes} · {}", line(m)));
+    if matches!(act, Action::Remove(_)) {
+        let mname = orig.as_ref().map_or(id.as_str(), |m| m.name.as_str());
+        let affected = if is_claude {
+            claude::list(scope, ctx).map(|(ps, _)| {
+                ps.into_iter()
+                    .filter(|p| !p.candidate && p.id.ends_with(&format!("@{mname}")))
+                    .map(|p| p.id)
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            codex::list_rows(Some(&disp(scope))).map(|(_, rows)| {
+                rows.into_iter()
+                    .filter(|((mn, _), p)| p.1 && mn == mname)
+                    .map(|(_, p)| p.0)
+                    .collect()
+            })
+        };
+        let extra = match affected {
+            Ok(ps) if !ps.is_empty() => Some(tf(
+                "marketplace.remove_affected",
+                &[("plugins", &ps.join(", "))],
+            )),
+            Err(e) => Some(tf("marketplace.remove_affected_unverified", &[("err", &e)])),
+            Ok(_) => None,
+        };
+        if let Some(ex) = extra {
+            imp = format!("{imp} · {ex}");
+        }
+    }
     let key = ObjectKey::new(mgr, id, &disp(scope));
     let op = Operation::new((title, &key, &imp), (launch, cwd, &args), (true, &env));
     let read = || {

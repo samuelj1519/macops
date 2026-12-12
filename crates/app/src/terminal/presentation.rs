@@ -20,7 +20,10 @@ pub(crate) enum Tone {
     Muted,
 }
 pub(crate) fn interactive() -> bool {
-    std::io::stderr().is_terminal() && var_os("TERM").is_some_and(|t| !t.is_empty() && t != "dumb")
+    std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        && var_os("TERM").is_some_and(|t| !t.is_empty() && t != "dumb")
+        && crate::cli::output_format() == crate::terminal::operation::OutputFormat::Text
 }
 pub(crate) fn tty() -> bool {
     std::io::stdin().is_terminal() && interactive()

@@ -63,6 +63,13 @@ impl DiffState {
     pub(crate) fn suggests_apply(self) -> bool {
         matches!(self, Self::Known(' ', 'A' | 'D' | 'M'))
     }
+    pub(crate) fn code(self) -> String {
+        match self {
+            Self::Pending => "pending".into(),
+            Self::Known(' ', ' ') => "clean".into(),
+            Self::Known(a, b) => format!("{a}{b}"),
+        }
+    }
 }
 // 0: abs, 1: display, 2: key, 3: state, 4: kind, 5: managed, 6: conflict, 7: linked, 8: disk, 9: source
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +83,7 @@ pub(crate) struct Entry(
     pub(crate) bool,
     pub(crate) bool,
     Disk,
-    Option<PathBuf>,
+    pub(crate) Option<PathBuf>,
 );
 impl Entry {
     pub(crate) fn type_known(&self) -> bool {

@@ -35,6 +35,11 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 require_successful_main({**info, **fields}, commit)
 
+    def test_release_help_probe_matches_current_usage_heading(self):
+        source = (TOOLS / "release.py").read_text(encoding="utf-8")
+        self.assertIn('"Usage" not in help_text', source)
+        self.assertNotIn('"Usage:" not in help_text', source)
+
 
 if __name__ == "__main__":
     unittest.main()

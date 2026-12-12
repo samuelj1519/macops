@@ -174,8 +174,9 @@ fn retired_and_invalid_commands_exit_before_touching_native_tools() {
         );
     }
 
+    // Spec migration (#10): bare and blank `config apply` are refused with exit code 4.
     let bare_apply = env.run(&["config", "apply"]);
-    assert_eq!(bare_apply.status.code(), Some(2), "{}", text(&bare_apply));
+    assert_eq!(bare_apply.status.code(), Some(4), "{}", text(&bare_apply));
     assert!(
         stderr(&bare_apply).contains("required arguments were not provided"),
         "{}",
@@ -183,7 +184,7 @@ fn retired_and_invalid_commands_exit_before_touching_native_tools() {
     );
 
     let blank_apply = env.run(&["config", "apply", "   "]);
-    assert_eq!(blank_apply.status.code(), Some(1), "{}", text(&blank_apply));
+    assert_eq!(blank_apply.status.code(), Some(4), "{}", text(&blank_apply));
     assert!(stderr(&blank_apply).contains("Refused apply without a target"));
 
     let bad_targets: &[&[&str]] = &[
@@ -299,6 +300,44 @@ fn lang_command_and_locale_precedence_default_to_english_and_switch_to_chinese()
         "zh-CN",
         "flag",
     );
+}
+
+#[test]
+fn review_regressions_lang_json_preview_and_quoted_toml_keys() {
+    // #1 regression: `mo lang zh --json` must preview without writing config.toml.
+    let env_json = TestEnv::new("cli-lang-json-preview");
+    let json_cfg = env_json.root.join("xdg/config/macops/config.toml");
+    let lang_json_write = env_json.run(&["lang", "zh", "--json"]);
+    assert!(
+        lang_json_write.status.success(),
+        "{}",
+        text(&lang_json_write)
+    );
+    assert!(!json_cfg.exists(), "lang --json must never write config");
+    let pv_val: serde_json::Value = serde_json::from_str(&stdout(&lang_json_write)).unwrap();
+    assert_eq!(pv_val["preview"], true);
+    assert_eq!(pv_val["lang"], "zh-CN");
+
+    // #14 regression: quoted and multiline TOML `lang` keys update cleanly without duplicate keys.
+    let check_lang = |want: &str| {
+        let out = env_json.run(&["lang", "--json"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(v["lang"], want);
+        assert_eq!(v["source"], "config");
+    };
+    std::fs::create_dir_all(json_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&json_cfg, "\"lang\" = \"en\"\n").unwrap();
+    let upd1 = env_json.run(&["lang", "zh"]);
+    assert!(upd1.status.success(), "{}", text(&upd1));
+    check_lang("zh-CN");
+    let upd2 = env_json.run(&["lang", "en"]);
+    assert!(upd2.status.success(), "{}", text(&upd2));
+    check_lang("en");
+    std::fs::write(&json_cfg, "lang = \"\"\"\nen\n\"\"\"\n").unwrap();
+    let upd3 = env_json.run(&["lang", "zh"]);
+    assert!(upd3.status.success(), "{}", text(&upd3));
+    check_lang("zh-CN");
 }
 
 #[test]

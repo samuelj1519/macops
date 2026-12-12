@@ -344,7 +344,8 @@ fn forget_still_managed_readback_failure_and_failed_editor_report_accurately() {
         text(&fail_edit)
     );
 
-    // 3. Readback status exit 23 preserves apply exit 0 and marks pending without retrying write
+    // 3. Spec migration (#7): readback status exit 23 preserves native "Exited with status 0"
+    //    and returns mo exit code 5 (write completed, readback unverified) without retrying write.
     let before_writes = fs::read_to_string(&log).unwrap().lines().count();
     let apply_unread = env
         .mo()
@@ -352,7 +353,17 @@ fn forget_still_managed_readback_failure_and_failed_editor_report_accurately() {
         .args(["config", "apply", "~/.demo"])
         .output()
         .unwrap();
-    assert!(apply_unread.status.success(), "{}", text(&apply_unread));
+    assert_eq!(
+        apply_unread.status.code(),
+        Some(5),
+        "{}",
+        text(&apply_unread)
+    );
+    assert!(
+        stdout(&apply_unread).contains("Exited with status 0"),
+        "{}",
+        text(&apply_unread)
+    );
     assert!(
         text(&apply_unread).contains("readback unverified")
             || text(&apply_unread).contains("Diff pending"),
@@ -691,7 +702,8 @@ fn foreground_interrupt_restores_terminal_and_reads_back_without_replay() -> std
     mo.args(["config", "apply", "~/.demo"])
         .env("FAKE_WAIT_FOR_INTERRUPT", "1")
         .env("FAKE_STATUS_LOG", status_log);
-    let out = common::interrupt_foreground(&mo, InterruptAt::Running("native apply ready"), 1);
+    // Spec migration (#10): native SIGINT preserves exit code 130.
+    let out = common::interrupt_foreground(&mo, InterruptAt::Running("native apply ready"), 130);
     assert!(out.status.success(), "{}", text(&out));
     assert!(
         stdout(&out).contains("Exited with status 130"),
@@ -720,8 +732,9 @@ fn lost_wait_after_write_reports_unknown_and_reads_back_without_replay() -> std:
         .env("FAKE_STATUS_LOG", status_log)
         .output()
         .unwrap();
+    // Spec migration (#10): lost wait status returns exit code 6 per interaction.md.
     let observed = text(&out);
-    assert_eq!(out.status.code(), Some(1), "{observed}");
+    assert_eq!(out.status.code(), Some(6), "{observed}");
     assert!(
         observed.contains("Native command exit status unknown"),
         "{observed}"
@@ -776,4 +789,72 @@ fn native_chezmoi_differential_and_pty_acceptance() {
         fs::read_to_string(env.home.join(".demo")).unwrap(),
         "local-drift\n"
     );
+}
+
+#[test]
+fn review_regressions_json_preview_locale_keys_effect_and_exit_codes() {
+    let env = TestEnv::new("cfg-review-regs");
+    let src = env.root.join("chezmoi-src");
+    let log = install_fake_chezmoi(&env, &env.home, &src);
+    fs::write(src.join("dot_demo"), "v1\n").unwrap();
+    fs::write(env.home.join(".demo"), "initial\n").unwrap();
+    fs::create_dir_all(src.join("dot_dir")).unwrap();
+    fs::create_dir_all(env.home.join(".dir")).unwrap();
+
+    // #1 + #11: `config apply --json` performs zero writes and emits preview JSON with argv/cwd/env_diff/scope.
+    let json_apply = env.run(&["config", "apply", "~/.demo", "--json"]);
+    assert!(json_apply.status.success(), "{}", text(&json_apply));
+    assert_eq!(
+        fs::read_to_string(env.home.join(".demo")).unwrap(),
+        "initial\n"
+    );
+    assert!(!log.exists(), "--json must never launch native write");
+    let pv: serde_json::Value = serde_json::from_str(&stdout(&json_apply)).unwrap();
+    assert_eq!(pv["preview"], true);
+    assert!(pv["argv"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(pv["cwd"].is_string() && pv["scope"].is_string() && pv["env_diff"].is_object());
+
+    // #11: `config ls --json` keeps identical English keys across `--lang en` and `--lang zh`;
+    // `config show --json` emits valid JSON.
+    let ls_en: serde_json::Value = serde_json::from_str(&stdout(
+        &env.run(&["config", "ls", "--json", "--lang", "en"]),
+    ))
+    .unwrap();
+    let ls_zh: serde_json::Value = serde_json::from_str(&stdout(
+        &env.run(&["config", "ls", "--json", "--lang", "zh"]),
+    ))
+    .unwrap();
+    assert_eq!(
+        ls_en[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ls_zh[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+        "JSON keys must not vary with locale"
+    );
+    assert!(ls_zh[0].get("Home path").is_some() && ls_zh[0].get("Diff").is_some());
+    let show_json = env.run(&["config", "show", "~/.demo", "--json"]);
+    assert!(show_json.status.success(), "{}", text(&show_json));
+    let show_val: serde_json::Value = serde_json::from_str(&stdout(&show_json)).unwrap();
+    assert_eq!(show_val["path"], "~/.demo");
+
+    // #10: directory apply exits 4.
+    let dir_apply = env.run(&["config", "apply", "~/.dir"]);
+    assert_eq!(dir_apply.status.code(), Some(4), "{}", text(&dir_apply));
+    assert!(!log.exists());
+
+    // #9: applying changed file reports `change observed`, re-applying clean file reports `no change observed`,
+    // and applying modified file alongside an unrelated template still reports `change observed`.
+    let first = env.run(&["config", "apply", "~/.demo"]);
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(text(&first).contains("change observed"), "{}", text(&first));
+    let second = env.run(&["config", "apply", "~/.demo"]);
+    assert!(second.status.success(), "{}", text(&second));
+    assert!(
+        text(&second).contains("no change observed"),
+        "{}",
+        text(&second)
+    );
+    fs::write(src.join("dot_other.tmpl"), "{{ .chezmoi.os }}\n").unwrap();
+    fs::write(src.join("dot_demo"), "v2\n").unwrap();
+    let third = env.run(&["config", "apply", "~/.demo"]);
+    assert!(third.status.success(), "{}", text(&third));
+    assert!(text(&third).contains("change observed"), "{}", text(&third));
 }

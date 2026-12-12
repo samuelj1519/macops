@@ -58,6 +58,57 @@ pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs,
     }
     Ok(out)
 }
+pub(crate) fn resolve_app_target(
+    raw: &ObjectArgs,
+    versioned: bool,
+    force_mise: bool,
+    is_write: bool,
+) -> Result<ObjectArgs, (u8, String)> {
+    let rec = recognize(raw, versioned).map_err(|e| (3, e))?;
+    if force_mise || raw.manager.as_deref() == Some("mise") || rec == *raw {
+        return Ok(rec);
+    }
+    let (Some(tok), Some(rid)) = (raw.id.as_deref(), rec.id.as_deref()) else {
+        return Ok(rec);
+    };
+    let base = rid.rsplit_once('@').map_or(rid, |(b, _)| b);
+    if tok == base || tok == rid {
+        return Ok(rec);
+    }
+    let inv = crate::native_app::Inventory::scan(None);
+    let nat_any = inv.rows(Some(tok), raw.scope.as_deref());
+    if nat_any.iter().any(|(s, i)| s.records[*i].key.id == tok) {
+        return Ok(raw.clone());
+    }
+    let has_mise = super::open(None).is_ok_and(|s| {
+        s.agent_inventory(&[])
+            .is_ok_and(|m| m.get(base).is_some_and(|v| !v.is_empty()))
+            || (base == claude::ID && s.claude().ok().flatten().is_some())
+    });
+    if !nat_any.is_empty() {
+        if !has_mise {
+            return Ok(raw.clone());
+        }
+        let mut lines = vec![format!(
+            "mise  {rid}  global  --manager mise --id {rid} --scope global"
+        )];
+        for (s, i) in &nat_any {
+            let r = &s.records[*i];
+            lines.push(format!(
+                "{}  {}  {}  {}",
+                r.key.manager,
+                r.key.id,
+                r.key.scope,
+                r.key.flags()
+            ));
+        }
+        return Err((3, tf("app.err.ambiguous", &[("items", &lines.join("\n"))])));
+    }
+    if is_write && inv.notices.iter().any(|n| n.2) {
+        return Err((4, t("app.err.query_incomplete").into()));
+    }
+    Ok(rec)
+}
 const SHIM_DIRS: &[&str] = &["shims", "cmux-cli-shims"];
 
 fn is_shim_path(path: &Path) -> bool {

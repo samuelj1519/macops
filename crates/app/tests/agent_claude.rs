@@ -1,7 +1,10 @@
 mod common;
 
 use common::{TestEnv, init_git_repo, install_step6_plugin, stderr, stdout, text};
-use std::{fs, os::unix::fs::symlink};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt as _, symlink},
+};
 
 #[test]
 fn user_agent_catalog_validates_strictly_and_isolates_xdg_and_symlinks() {
@@ -163,8 +166,11 @@ fn claude_entries_never_scan_shared_agents_skills_and_reject_home_git_project_sc
     // Install fake claude binary inside PATH
     install_step6_plugin(&env.bin.join("claude"));
 
-    // 1. `mo agent show claude` shows official ~/.claude and NEVER surfaces `shared-only` from ~/.agents/skills
+    // #4 test gap: chmod 000 ~/.agents/skills proves `mo agent show claude` never opens/enumerates it.
+    let shared_skills = env.home.join(".agents/skills");
+    fs::set_permissions(&shared_skills, fs::Permissions::from_mode(0o000)).unwrap();
     let show = env.run(&["agent", "show", "claude"]);
+    fs::set_permissions(&shared_skills, fs::Permissions::from_mode(0o700)).unwrap();
     let show_text = text(&show);
     assert!(show.status.success(), "{show_text}");
     assert!(show_text.contains(".claude"), "{show_text}");
@@ -264,4 +270,38 @@ fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
         real_bin.display().to_string(),
         "must resolve real executable instead of shims: {rows}"
     );
+
+    // #15b: plain text `mo agent list` must ALSO omit uninstalled Claude Code (no `no global declaration`).
+    let text_uninstalled = env
+        .mo()
+        .env("PATH", &shim_path)
+        .args(["agent", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        !stdout(&text_uninstalled).contains("no global declaration"),
+        "plain text agent list must match --json and omit uninstalled Claude:\n{}",
+        text(&text_uninstalled)
+    );
+
+    // #15a: PATH-only non-mise builtin agent (ZCode) is viewable via `mo agent show zcode` (text & JSON).
+    let zcode_bin = env.write_exec("zcode-bin/zcode", "#!/bin/sh\nexit 0\n");
+    let zpath = format!("{}:/usr/bin:/bin", zcode_bin.parent().unwrap().display());
+    let zshow = env
+        .mo()
+        .env("PATH", &zpath)
+        .args(["agent", "show", "zcode"])
+        .output()
+        .unwrap();
+    assert!(zshow.status.success(), "{}", text(&zshow));
+    assert!(stdout(&zshow).contains("ZCode"), "{}", text(&zshow));
+    let zjson = env
+        .mo()
+        .env("PATH", &zpath)
+        .args(["agent", "show", "zcode", "--json"])
+        .output()
+        .unwrap();
+    assert!(zjson.status.success(), "{}", text(&zjson));
+    let zv: serde_json::Value = serde_json::from_str(&stdout(&zjson)).unwrap();
+    assert_eq!(zv["executable"], "zcode");
 }

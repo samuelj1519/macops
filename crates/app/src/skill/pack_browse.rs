@@ -14,6 +14,37 @@ use crate::{app, dispatch, i18n};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+pub(super) fn finish_remove(
+    sc: &Scope,
+    names: &[String],
+    all_ag: bool,
+    still_present: bool,
+    code: ExitCode,
+) -> ExitCode {
+    if still_present {
+        if !all_ag {
+            let _ = operation::warning(i18n::t("cap_skills.hint_still_present_all_agents"));
+        }
+        return if code == ExitCode::SUCCESS {
+            ExitCode::FAILURE
+        } else {
+            code
+        };
+    }
+    if code == ExitCode::SUCCESS {
+        let claude_sk = sc.0.path.join(".claude/skills");
+        let has_dangling = names.iter().any(|n| {
+            let p = claude_sk.join(n);
+            p.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                && p.metadata()
+                    .is_err_and(|e| super::doctor::is_dangling_err(&e))
+        });
+        if has_dangling {
+            let _ = operation::warning(i18n::t("cap_skills.hint_dangling_symlinks"));
+        }
+    }
+    code
+}
 pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) -> Res<Io> {
     let empty = ObjectArgs::default();
     let tgt = target.unwrap_or(&empty);
@@ -31,12 +62,12 @@ pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) 
             };
             let tbl: Vec<_> = groups.iter().map(one).collect();
             let hdr = [
-                i18n::t("cap_skills.col_source"),
-                i18n::t("cap_skills.col_manager"),
-                i18n::t("cap_skills.col_scope"),
-                i18n::t("cap_skills.col_skill_count"),
+                "cap_skills.col_source",
+                "cap_skills.col_manager",
+                "cap_skills.col_scope",
+                "cap_skills.col_skill_count",
             ];
-            if cli::output_format().emit(&hdr, &tbl)? {
+            if cli::output_format().emit_keys(&hdr, &tbl)? {
                 return Ok(ExitCode::SUCCESS);
             }
         }
@@ -44,6 +75,21 @@ pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) 
             notices.iter().try_for_each(|n| dispatch::print(n))?;
             dispatch::print(i18n::t("cap_skills.empty_packs"))?;
             return Ok(ExitCode::from(u8::from(show)));
+        }
+        if show && cli::output_format() == operation::OutputFormat::Json {
+            let items: Vec<_> = groups
+                .iter()
+                .map(|((s, m, d), ms)| {
+                    serde_json::json!({
+                        "source": s, "manager": m, "scope": disp(d),
+                        "members": ms.iter().map(|r| serde_json::json!({
+                            "name": r.0, "version": r.3, "path": disp(&r.4)
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            return operation::emit_json(&serde_json::Value::Array(items))
+                .map(|()| ExitCode::SUCCESS);
         }
         for ((s, m, d), ms) in &groups {
             let line = i18n::tf(

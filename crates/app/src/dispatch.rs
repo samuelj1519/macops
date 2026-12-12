@@ -3,8 +3,8 @@
 use crate::native_app::execution::Launch;
 use crate::terminal::{self, operation as op, presentation::PanelLine};
 use crate::{app, i18n, mise, object::ObjectKey, output::sanitize, util};
-use std::io::{self, IsTerminal as _, Write as _};
-use std::os::unix::{fs::MetadataExt as _, fs::PermissionsExt as _, process::ExitStatusExt as _};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, ffi::OsStr, fmt::Write as _};
@@ -96,7 +96,11 @@ fn core_overrides(text: &str) -> bool {
     for l in text.lines().map(str::trim).filter(keep) {
         if let Some(hdr) = l.strip_prefix('[') {
             let sec = hdr.split(']').next().unwrap_or("").trim();
-            if sec.len() >= 7 && sec[..7].eq_ignore_ascii_case("include") {
+            if sec
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"include"))
+            {
                 return true;
             }
             core = sec.eq_ignore_ascii_case("core");
@@ -283,12 +287,13 @@ impl<'a> Operation<'a> {
         rd: Option<ReadFn<'_>>,
     ) -> Out {
         use ExitCode as Ec;
+        let preview = crate::cli::preview_only(p);
         show_preview(self)?;
-        if p {
+        if preview {
             return Ok((Ec::SUCCESS, None));
         }
         if let Err(r) = ok() {
-            return app::stop(&i18n::tf("dispatch.stop_reason", &[("reason", &r)]))
+            return app::stop_code(4, &i18n::tf("dispatch.stop_reason", &[("reason", &r)]))
                 .map(|c| (c, None));
         }
         op::native(self.key.manager.as_str())?;
@@ -312,22 +317,20 @@ impl<'a> Operation<'a> {
         let (code, ok) = match terminal::handoff(&mut child, true) {
             Ok(st) => {
                 op::status(st)?;
-                let sig = st.signal() == Some(2) && io::stdin().is_terminal();
-                let c = [util::exit_code(st), Ec::FAILURE][usize::from(sig)];
-                (c, st.success())
+                (util::exit_code(st), st.success())
             }
             Err(terminal::HandoffError::Wait(e)) => {
                 op::unknown(
                     io::stderr(),
                     &i18n::tf("dispatch.handoff_wait_unknown", &[("err", &e.to_string())]),
                 )?;
-                (Ec::FAILURE, false)
+                (Ec::from(6), false)
             }
             Err(terminal::HandoffError::Start(e)) => {
-                return app::stop(&i18n::tf(
-                    "dispatch.handoff_start_failed",
-                    &[("err", &e.to_string())],
-                ))
+                return app::stop_code(
+                    6,
+                    &i18n::tf("dispatch.handoff_start_failed", &[("err", &e.to_string())]),
+                )
                 .map(|c| (c, None));
             }
         };
@@ -335,14 +338,30 @@ impl<'a> Operation<'a> {
     }
 }
 fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
+    let mut argv = plan.launch.leading.clone();
+    argv.extend_from_slice(plan.args);
+    if crate::cli::output_format() == op::OutputFormat::Json {
+        let mut full_argv = vec![plan.launch.program.to_string_lossy().into_owned()];
+        full_argv.extend(argv);
+        let mut env_diff = serde_json::Map::new();
+        for &n in plan.environment {
+            let v = plan.launch.env.get(OsStr::new(n));
+            if v.map(AsRef::as_ref) != env::var_os(n).as_deref() {
+                let jv = v.map_or(serde_json::Value::Null, |x| {
+                    x.to_string_lossy().into_owned().into()
+                });
+                env_diff.insert(n.into(), jv);
+            }
+        }
+        let doc = serde_json::json!({"action":plan.action,"preview":true,"manager":plan.key.manager,"id":plan.key.id,"scope":plan.key.scope,"cwd":util::disp(plan.cwd),"argv":full_argv,"env_diff":env_diff,"impact":plan.impact});
+        return op::emit_json(&doc);
+    }
     let mut scope = String::new();
     for &n in plan.environment.iter().filter(|n| **n != "PATH") {
         if let Some(v) = plan.launch.env.get(OsStr::new(n)) {
             let _ = write!(scope, "{n}={} ", util::quote(&v.to_string_lossy()));
         }
     }
-    let mut argv = plan.launch.leading.clone();
-    argv.extend_from_slice(plan.args);
     let cmd = format!("{scope}{}", util::command_line(&plan.launch.program, &argv));
     let prog = plan.launch.program.to_string_lossy();
     let mut parts = Vec::new();
@@ -415,7 +434,8 @@ fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out 
             }
         }
     }
-    Ok((code, None))
+    let final_code = if ok { ExitCode::from(5) } else { code };
+    Ok((final_code, None))
 }
 
 #[cfg(test)]

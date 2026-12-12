@@ -64,6 +64,7 @@ pub(crate) fn exact_pack_source(actual: &str, req: &str) -> bool {
 pub(crate) fn same_source(actual: &str, req: &str) -> bool {
     fn strip(s: &str) -> &str {
         s.strip_prefix("https://github.com/")
+            .or_else(|| s.strip_prefix("git@github.com:"))
             .unwrap_or(s)
             .trim_end_matches('/')
     }
@@ -385,6 +386,7 @@ pub(crate) fn run_native(
             (lbl, o.yes)
         }
     };
+    let pv = crate::cli::preview_only(pv);
     if !pv && (!inter || yes) {
         check_native_ready(inter, yes, miss)?;
     }

@@ -53,8 +53,8 @@ pub(crate) fn run(command: Option<&ConfigCommand>) -> io::Result<ExitCode> {
                 Err(e) => return adapt(&e),
             };
             let rows: Vec<_> = list.iter().map(row_of).collect();
-            let hdr = [t("config.col.home_path"), t("config.col.diff")];
-            cli::output_format().rows(io::stdout(), &hdr, &rows)?;
+            let keys = ["config.col.home_path", "config.col.diff"];
+            cli::output_format().rows_keys(io::stdout(), &keys, &rows)?;
             return Ok(ExitCode::SUCCESS);
         }
         Some(ConfigCommand::Show(a)) => (Verb::Show, false, a.path.as_deref()),
@@ -250,7 +250,7 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
         } else {
             tf("config.err.no_target", &[("verb", verb.info().0)])
         };
-        return app::stop(&msg);
+        return app::stop_code(if verb == Verb::Apply { 4 } else { 2 }, &msg);
     };
     let (ses, mut hits) = match Session::open().and_then(|s| Ok((s.open_path(raw)?, s))) {
         Ok((h, s)) => (s, h),
@@ -261,7 +261,7 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
     } else if !ui {
         let list: Vec<_> = hits.iter().map(|x| x.1.as_str()).collect();
         let joined = list.join("\n");
-        return app::stop(&tf("config.err.ambiguous_list", &[("items", &joined)]));
+        return app::stop_code(3, &tf("config.err.ambiguous_list", &[("items", &joined)]));
     } else {
         let rows: Vec<_> = hits.iter().map(|x| vec![x.1.clone()]).collect();
         let Some(i) = picker::choose_one(
@@ -275,12 +275,12 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
         };
         match ses.open_path(&util::disp(&hits[i].0)) {
             Ok(mut v) if v.len() == 1 => v.remove(0),
-            Ok(_) => return app::stop(t("config.err.ambiguous")),
+            Ok(_) => return app::stop_code(3, t("config.err.ambiguous")),
             Err(e) => return adapt(&e),
         }
     };
     if let Some(msg) = blocked(verb, &entry) {
-        return app::stop(&msg);
+        return app::stop_code(4, &msg);
     }
     perform(&ses, verb, &entry, preview)
 }
@@ -311,6 +311,9 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         Err(err) => Err(chezmoi::error_reason(&err)),
     };
     let need_apply = Cell::new(false);
+    let before_local = fs::read(&e.0).ok();
+    let before_src = e.9.as_ref().and_then(|p| fs::read(p).ok());
+    let before_diff = e.3;
     let read = || -> Result<(bool, String), String> {
         let er = |x| chezmoi::error_reason(&x);
         let open = Session::open().and_then(|s| Ok((s.open_path(&util::disp(&e.0))?, s)));
@@ -331,7 +334,16 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         let cur = s.decorate(fresh).map_err(er)?;
         need_apply.set(cur.3.suggests_apply());
         let lbl = format!("{disp} · {}", cur.3.label());
-        Ok((cur.3 != DiffState::Pending, lbl))
+        let changed = if verb == Verb::Apply {
+            fs::read(&e.0).ok() != before_local
+        } else {
+            let after_src = fresh.9.as_ref().and_then(|p| fs::read(p).ok());
+            after_src != before_src
+                || (cur.3 != DiffState::Pending
+                    && before_diff != DiffState::Pending
+                    && cur.3 != before_diff)
+        };
+        Ok((changed, lbl))
     };
     let (code, _) = op.run_plan(preview, check, Some(&read))?;
     if code == ExitCode::SUCCESS && need_apply.get() {
@@ -359,6 +371,21 @@ fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
         String::new()
     };
     let k = &e.2;
+    if cli::output_format() == operation::OutputFormat::Json {
+        let acts: Vec<_> = actions_for(e).into_iter().map(|v| v.info().0).collect();
+        let doc = serde_json::json!({
+            "manager": k.manager,
+            "id": k.id,
+            "scope": k.scope,
+            "path": e.1,
+            "kind": if e.4 == Kind::Dir { "dir" } else { "file" },
+            "managed": e.5,
+            "diff_state": e.3.code(),
+            "diff": diff,
+            "actions": acts,
+        });
+        return operation::emit_json(&doc).map_err(|x| AdapterError::Text(x.to_string()));
+    }
     let obj = format!("{} · {} · {} · {}", k.manager, k.id, k.scope, e.1);
     let mut ls = vec![
         Pl::Section(t("config.section.object")),
@@ -415,6 +442,6 @@ fn adapt(err: &AdapterError) -> io::Result<ExitCode> {
         AdapterError::Failed(o) => {
             operation::query_output("chezmoi", o).map(|()| util::exit_code(o.status))
         }
-        e @ AdapterError::Text(_) => app::stop(&chezmoi::error_reason(e)),
+        e @ AdapterError::Text(_) => app::stop_code(4, &chezmoi::error_reason(e)),
     }
 }

@@ -89,7 +89,11 @@ def verify(repo, tag):
         home.mkdir()
         help_text = output("env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin",
                            str(binary), "--help")
-        if "mo " not in help_text or ("用法" not in help_text and "Usage:" not in help_text) or any(home.iterdir()):
+        if (
+            "mo " not in help_text
+            or ("Usage" not in help_text and "用法" not in help_text)
+            or any(home.iterdir())
+        ):
             raise ValueError("release binary failed the read-only help probe")
     print(entry["url"])
 

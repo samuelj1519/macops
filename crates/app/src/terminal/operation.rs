@@ -44,12 +44,29 @@ impl OutputFormat {
             }
         }
     }
-    pub(crate) fn emit(self, hdr: &[&str], rows: &[Vec<String>]) -> io::Result<bool> {
+    pub(crate) fn rows_keys(
+        self,
+        out: impl Write,
+        keys: &[&'static str],
+        rows: &[Vec<String>],
+    ) -> Res {
+        let hdr: Vec<&str> = match self {
+            Self::Text => keys.iter().map(|&k| i18n::t(k)).collect(),
+            Self::Json | Self::Tsv => keys.iter().map(|&k| i18n::t_en(k)).collect(),
+        };
+        self.rows(out, &hdr, rows)
+    }
+    pub(crate) fn emit_keys(self, keys: &[&'static str], rows: &[Vec<String>]) -> io::Result<bool> {
         if self != Self::Text {
-            self.rows(io::stdout().lock(), hdr, rows)?;
+            self.rows_keys(io::stdout().lock(), keys, rows)?;
         }
         Ok(self != Self::Text)
     }
+}
+pub(crate) fn emit_json(value: &serde_json::Value) -> Res {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
+    writeln!(out)
 }
 fn emit(out: &mut dyn Write, val: &str, tone: Option<Tone>, rail_tone: Tone) -> Res {
     let (color, lim) = (ui::color(), ui::columns().saturating_sub(3).max(1));

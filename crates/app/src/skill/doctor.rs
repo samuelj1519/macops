@@ -5,8 +5,8 @@ use crate::terminal::operation;
 use crate::util::disp;
 use crate::{chezmoi, cli, dispatch, i18n};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::{fs, process::ExitCode};
+use std::path::{Path, PathBuf};
+use std::{fs, io, process::ExitCode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Managed {
@@ -15,8 +15,27 @@ enum Managed {
     Unverified,
 }
 type Entry = (PathBuf, PathBuf, PathBuf, Managed);
+type Scan = (Vec<Entry>, Vec<(PathBuf, String)>, Option<String>);
 
-fn scan_dangling(ctx: Ctx<'_>) -> Res<(Vec<Entry>, Option<String>)> {
+pub(crate) fn is_dangling_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn symlink_status(p: &Path) -> Option<Result<(), io::Error>> {
+    if !p.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        return None;
+    }
+    match p.metadata() {
+        Ok(_) => None,
+        Err(e) if is_dangling_err(&e) => Some(Ok(())),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+fn scan_dangling(ctx: Ctx<'_>) -> Res<Scan> {
     let home = dispatch::home()?;
     let mut roots = vec![
         (home.path.clone(), home.path.join(".claude/skills")),
@@ -34,37 +53,51 @@ fn scan_dangling(ctx: Ctx<'_>) -> Res<(Vec<Entry>, Option<String>)> {
             Ok(None) => (Some(BTreeSet::new()), None),
             Err(e) => (None, Some(e)),
         };
-    let mut found = Vec::new();
+    let (mut found, mut unverified) = (Vec::new(), Vec::new());
     for (anchor, dir) in roots {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) && p.metadata().is_err() {
-                let target = p.read_link().unwrap_or_default();
-                let state = match &managed {
-                    None => Managed::Unverified,
-                    Some(set) if set.contains(&chezmoi::lexical(&p)) => Managed::Chezmoi,
-                    Some(_) => Managed::Local,
-                };
-                found.push((anchor.clone(), p, target, state));
+            match symlink_status(&p) {
+                Some(Ok(())) => {
+                    let target = p.read_link().unwrap_or_default();
+                    let state = match &managed {
+                        None => Managed::Unverified,
+                        Some(set) if set.contains(&chezmoi::lexical(&p)) => Managed::Chezmoi,
+                        Some(_) => Managed::Local,
+                    };
+                    found.push((anchor.clone(), p, target, state));
+                }
+                Some(Err(e)) => unverified.push((p, e.to_string())),
+                None => {}
             }
         }
     }
     found.sort_by(|a, b| a.1.cmp(&b.1));
-    Ok((found, cz_err))
+    unverified.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((found, unverified, cz_err))
+}
+fn warn_unverified(unverified: &[(PathBuf, String)]) -> io::Result<()> {
+    for (p, err) in unverified {
+        operation::warning(&i18n::tf(
+            "cap_skills.doctor.unverified_link",
+            &[("path", &disp(p)), ("err", err)],
+        ))?;
+    }
+    Ok(())
 }
 pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
-    let (items, cz_err) = scan_dangling(ctx)?;
+    let (items, unverified, cz_err) = scan_dangling(ctx)?;
     if fix {
-        return Ok(run_fix(&items, cz_err.as_deref(), preview));
+        return Ok(run_fix(&items, &unverified, cz_err.as_deref(), preview));
     }
     Ok((|| {
         let hdr = [
-            i18n::t("cap_skills.doctor.col_path"),
-            i18n::t("cap_skills.doctor.col_target"),
-            i18n::t("cap_skills.doctor.col_managed"),
+            "cap_skills.doctor.col_path",
+            "cap_skills.doctor.col_target",
+            "cap_skills.doctor.col_managed",
         ];
         let cells: Vec<_> = items
             .iter()
@@ -77,7 +110,8 @@ pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
                 vec![disp(p), disp(t), i18n::t(lbl).into()]
             })
             .collect();
-        if cli::output_format().emit(&hdr, &cells)? {
+        warn_unverified(&unverified)?;
+        if cli::output_format().emit_keys(&hdr, &cells)? {
             return Ok(ExitCode::SUCCESS);
         }
         if let Some(err) = &cz_err {
@@ -87,7 +121,9 @@ pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
             ))?;
         }
         if items.is_empty() {
-            dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
+            if unverified.is_empty() {
+                dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
+            }
             return Ok(ExitCode::SUCCESS);
         }
         for (_, p, t, m) in &items {
@@ -102,17 +138,31 @@ pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
         Ok(ExitCode::SUCCESS)
     })())
 }
-fn run_fix(items: &[Entry], cz_err: Option<&str>, preview: bool) -> Io {
+fn run_fix(
+    items: &[Entry],
+    unverified: &[(PathBuf, String)],
+    cz_err: Option<&str>,
+    preview: bool,
+) -> Io {
+    let preview = cli::preview_only(preview);
+    warn_unverified(unverified)?;
     if items.is_empty() {
-        dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
-        return Ok(ExitCode::SUCCESS);
+        if unverified.is_empty() {
+            dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Ok(if preview {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(5)
+        });
     }
     if let Some(err) = cz_err {
         operation::error(&i18n::tf(
             "cap_skills.doctor.err_chezmoi_unverified",
             &[("err", err)],
         ))?;
-        return Ok(ExitCode::FAILURE);
+        return Ok(ExitCode::from(4));
     }
     let mut removable = Vec::new();
     for (anchor, p, t, m) in items {
@@ -122,24 +172,44 @@ fn run_fix(items: &[Entry], cz_err: Option<&str>, preview: bool) -> Io {
                 &[("path", &disp(p))],
             ))?;
         } else {
-            dispatch::print(&i18n::tf(
-                "cap_skills.doctor.preview_remove",
-                &[("path", &disp(p)), ("target", &disp(t))],
-            ))?;
-            removable.push((anchor, p));
+            if cli::output_format() != operation::OutputFormat::Json {
+                dispatch::print(&i18n::tf(
+                    "cap_skills.doctor.preview_remove",
+                    &[("path", &disp(p)), ("target", &disp(t))],
+                ))?;
+            }
+            removable.push((anchor, p, t));
         }
     }
-    if preview || removable.is_empty() {
+    if preview {
+        if cli::output_format() == operation::OutputFormat::Json {
+            let rem: Vec<_> = removable
+                .iter()
+                .map(|(_, p, t)| serde_json::json!({"path":disp(p),"target":disp(t)}))
+                .collect();
+            let unv: Vec<_> = unverified
+                .iter()
+                .map(|(p, e)| serde_json::json!({"path":disp(p),"error":e}))
+                .collect();
+            operation::emit_json(
+                &serde_json::json!({"action":"skill_doctor_fix","preview":true,"removable":rem,"unverified":unv}),
+            )?;
+        }
         return Ok(ExitCode::SUCCESS);
     }
-    let (mut failed, mut removed) = (false, 0usize);
-    for (anchor, p) in &removable {
+    if removable.is_empty() {
+        return Ok(if unverified.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(5)
+        });
+    }
+    let (mut failed, mut removed) = (!unverified.is_empty(), 0usize);
+    for (anchor, p, _) in &removable {
         let par_ok = p
             .parent()
             .is_some_and(|par| dispatch::path_chain(anchor, par).is_ok());
-        let still_dangling =
-            p.symlink_metadata().is_ok_and(|m| m.is_symlink()) && p.metadata().is_err();
-        if !(par_ok && still_dangling) {
+        if !(par_ok && matches!(symlink_status(p), Some(Ok(())))) {
             operation::warning(&i18n::tf(
                 "cap_skills.doctor.changed_before_remove",
                 &[("path", &disp(p))],
@@ -164,7 +234,7 @@ fn run_fix(items: &[Entry], cz_err: Option<&str>, preview: bool) -> Io {
         &[("count", &removed.to_string())],
     ))?;
     Ok(if failed {
-        ExitCode::FAILURE
+        ExitCode::from(5)
     } else {
         ExitCode::SUCCESS
     })

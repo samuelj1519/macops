@@ -39,6 +39,19 @@ fn yn(v: Option<bool>) -> &'static str {
 }
 pub(crate) fn print_detail(dir: &Path, layer: &str, id: &str, ctx: Context<'_>) -> io::Result<()> {
     let r = detail_report(dir, layer, id, ctx).0;
+    if crate::cli::output_format() == crate::terminal::operation::OutputFormat::Json {
+        return crate::terminal::operation::emit_json(&serde_json::json!({
+            "host": "claude",
+            "label": r.0,
+            "layer": layer,
+            "id": id,
+            "installed": r.1,
+            "enabled": r.2,
+            "settings": r.3,
+            "market": r.4,
+            "evidence": r.5,
+        }));
+    }
     let line = tf(
         "claude_drift.plugin_line",
         &[

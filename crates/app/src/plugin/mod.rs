@@ -294,14 +294,14 @@ fn list_plugins(
             &[("range", &claude::label(&dir)), ("err", &e)],
         ));
     }
-    let (mut rows, mut lines, mut any_ok, mut first_err) = (Vec::new(), Vec::new(), false, None);
+    let (mut rows, mut lines, mut any_ok, mut errs) = (Vec::new(), Vec::new(), false, Vec::new());
     if let Some(res) = claude_res {
         match res {
             Ok((dir, list)) => {
                 any_ok = true;
                 push_claude_rows(&dir, &list, layer, &mut rows, &mut lines);
             }
-            Err(e) => first_err = Some(e),
+            Err(e) => errs.push(("claude", e)),
         }
     }
     if let Some(res) = codex_res {
@@ -324,20 +324,22 @@ fn list_plugins(
                     lines.push(format!("codex · {} · {} · {}", p.0, mn, p.state()));
                 }
             }
-            Err(e) if first_err.is_none() => first_err = Some(e),
-            Err(_) => {}
+            Err(e) => errs.push(("codex", e)),
         }
     }
-    if !any_ok && let Some(e) = first_err {
-        return app::stop(&e);
+    if !any_ok && let Some((_, e)) = errs.first() {
+        return app::stop(e);
+    }
+    for (h, e) in &errs {
+        op::warning(&format!("{h} · {e}"))?;
     }
     let hdr = [
-        t("agent.col.host"),
-        t("agent.col.plugin"),
-        t("agent.col.scope"),
-        t("agent.col.status"),
+        "agent.col.host",
+        "agent.col.plugin",
+        "agent.col.scope",
+        "agent.col.status",
     ];
-    if cli::output_format().emit(&hdr, &rows)? {
+    if cli::output_format().emit_keys(&hdr, &rows)? {
         return Ok(ExitCode::SUCCESS);
     }
     lines.iter().try_for_each(|l| dispatch::print(l))?;
@@ -357,10 +359,7 @@ fn list_markets(host: Option<PluginHost>, scope: Opt<'_>, ctx: Context<'_>) -> I
         let cx = s.spawn(|| codex::list_markets(scope));
         (cl.join().ok(), cx.join().ok())
     });
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
-    let mut any_ok = false;
-    let mut first_err: Option<String> = None;
+    let (mut rows, mut lines, mut any_ok, mut errs) = (Vec::new(), Vec::new(), false, Vec::new());
     for (hname, res) in [("claude", claude_res), ("codex", codex_res)] {
         match res {
             Some(Ok((dir, list))) => {
@@ -377,20 +376,23 @@ fn list_markets(host: Option<PluginHost>, scope: Opt<'_>, ctx: Context<'_>) -> I
                     lines.push(market::line(m));
                 }
             }
-            Some(Err(e)) if first_err.is_none() => first_err = Some(e),
-            _ => {}
+            Some(Err(e)) => errs.push((hname, e)),
+            None => {}
         }
     }
-    if !any_ok && let Some(e) = first_err {
-        return app::stop(&e);
+    if !any_ok && let Some((_, e)) = errs.first() {
+        return app::stop(e);
+    }
+    for (h, e) in &errs {
+        op::warning(&format!("{h} · {e}"))?;
     }
     let hdr = [
-        t("agent.col.host"),
-        t("marketplace.col.market"),
-        t("marketplace.col.source"),
-        t("marketplace.col.location"),
+        "agent.col.host",
+        "marketplace.col.market",
+        "marketplace.col.source",
+        "marketplace.col.location",
     ];
-    if cli::output_format().emit(&hdr, &rows)? {
+    if cli::output_format().emit_keys(&hdr, &rows)? {
         return Ok(ExitCode::SUCCESS);
     }
     lines.iter().try_for_each(|l| dispatch::print(l))?;

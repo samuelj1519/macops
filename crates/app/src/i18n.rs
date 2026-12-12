@@ -217,6 +217,10 @@ fn zh_map() -> &'static BTreeMap<String, String> {
     ZH_MAP.get_or_init(|| parse_catalog(ZH_RAW))
 }
 
+pub(crate) fn t_en(key: &'static str) -> &'static str {
+    en_map().get(key).map_or(key, String::as_str)
+}
+
 pub(crate) fn t(key: &'static str) -> &'static str {
     let primary = match current() {
         Lang::En => en_map(),
@@ -329,6 +333,28 @@ fn check_no_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_lang_key_line(trimmed: &str) -> bool {
+    let Some((lhs, _)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    !lhs.is_empty()
+        && toml::from_str::<toml::Table>(&format!("{lhs} = 0"))
+            .is_ok_and(|t| t.len() == 1 && t.contains_key("lang"))
+}
+
+fn multiline_delim(val: &str) -> Option<&'static str> {
+    let v = val.trim_start();
+    for d in ["\"\"\"", "'''"] {
+        if let Some(rest) = v.strip_prefix(d)
+            && !rest.contains(d)
+        {
+            return Some(d);
+        }
+    }
+    None
+}
+
 fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
     let entry = format!("lang = \"{}\"", lang.code());
     if !path.exists() {
@@ -337,20 +363,23 @@ fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
     let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let _: toml::Table =
         toml::from_str(&raw).map_err(|e| tf("lang.err.parse", &[("err", &e.to_string())]))?;
-    let mut out = Vec::new();
-    let mut replaced = false;
-    let mut in_section = false;
+    let (mut out, mut replaced, mut in_section, mut skip_delim) =
+        (Vec::new(), false, false, None::<&'static str>);
     for line in raw.lines() {
+        if let Some(d) = skip_delim {
+            if line.contains(d) {
+                skip_delim = None;
+            }
+            continue;
+        }
         let trimmed = line.trim_start();
         if trimmed.starts_with('[') {
             in_section = true;
         }
-        if !in_section
-            && !replaced
-            && trimmed
-                .strip_prefix("lang")
-                .is_some_and(|rest| rest.trim_start().starts_with('='))
-        {
+        if !in_section && !replaced && is_lang_key_line(trimmed) {
+            if let Some((_, rhs)) = trimmed.split_once('=') {
+                skip_delim = multiline_delim(rhs);
+            }
             out.push(entry.clone());
             replaced = true;
         } else {
@@ -360,7 +389,13 @@ fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
     if !replaced {
         out.insert(0, entry);
     }
-    Ok(format!("{}\n", out.join("\n")))
+    let candidate = format!("{}\n", out.join("\n"));
+    let parsed: toml::Table =
+        toml::from_str(&candidate).map_err(|e| tf("lang.err.parse", &[("err", &e.to_string())]))?;
+    if parsed.get("lang").and_then(toml::Value::as_str) != Some(lang.code()) {
+        return Err(tf("lang.err.parse", &[("err", "lang verification failed")]));
+    }
+    Ok(candidate)
 }
 
 fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
@@ -390,8 +425,13 @@ fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
             return Ok(ExitCode::from(4));
         }
     };
+    let preview = crate::cli::preview_only(preview);
     let disp = output::sanitize(&path.display().to_string(), false);
     if preview {
+        if output_format() == OutputFormat::Json {
+            let doc = json!({ "action": "lang_set", "preview": true, "path": disp, "lang": lang.code(), "content": content });
+            return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
+        }
         writeln!(
             io::stdout(),
             "{}",

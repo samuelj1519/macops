@@ -11,28 +11,22 @@ use crate::plugin::{Context, claude as claude_plugin};
 use crate::terminal::operation::{self as op, OutputFormat};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::{self as ui, PanelLine};
-use crate::{agent, dispatch, output};
+use crate::{agent, dispatch, output, util::disp};
 use std::{env, fs, io, io::Write as _, path::Path, process::ExitCode, sync::Arc};
 
 pub(crate) use crate::util::exit_code;
 
+const COLS: [&str; 6] = [
+    "app.col.name",
+    "app.col.manager",
+    "app.col.version",
+    "app.col.status",
+    "app.col.scope",
+    "app.col.id",
+];
+const OUT_KEYS: [&str; 4] = [COLS[1], COLS[5], COLS[4], COLS[3]];
 fn cols() -> [&'static str; 6] {
-    [
-        t("app.col.name"),
-        t("app.col.manager"),
-        t("app.col.version"),
-        t("app.col.status"),
-        t("app.col.scope"),
-        t("app.col.id"),
-    ]
-}
-fn out_cols() -> [&'static str; 4] {
-    [
-        t("app.col.manager"),
-        t("app.col.id"),
-        t("app.col.scope"),
-        t("app.col.status"),
-    ]
+    COLS.map(t)
 }
 type Opt<'a> = Option<&'a str>;
 type IoCode = io::Result<ExitCode>;
@@ -161,11 +155,16 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         Some(AC::Pin(w)) => (Some(&w.args), Verb::Show, w.preview, 2),
     };
     let raw = arg.map_or_else(ObjectArgs::default, cli::TargetArgs::resolve);
-    // CE-C2: ONLY recognize mise agents when manager is None or Some("mise").
+    let is_write = verb != Verb::Show || matches!(cmd, Some(AC::Pin(_)));
+    if is_write && !tty && !cli::preview_only(prev) && arg.is_some_and(|a| a.selector.id.is_none())
+    {
+        return stop_code(2, t("app.err.need_id"));
+    }
     let owned = if mode > 0 && raw.manager.as_deref().is_none_or(|m| m == "mise") {
-        match mise::agents::recognize(&raw, mode == 2) {
+        let pin = matches!(cmd, Some(AC::Pin(_)));
+        match mise::agents::resolve_app_target(&raw, mode == 2, pin, is_write) {
             Ok(s) => s,
-            Err(r) => return stop(&r),
+            Err((c, r)) => return stop_code(c, &r),
         }
     } else {
         raw
@@ -190,7 +189,7 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         };
     }
     match (verb, mgr, id) {
-        (v, _, None) if v != Verb::Show && !tty => return stop(t("app.err.need_id")),
+        (v, _, None) if v != Verb::Show && !tty => return stop_code(2, t("app.err.need_id")),
         (Verb::Unuse, Some(x), _) if x != "mise" => return stop(t("app.err.unuse_mise_only")),
         (Verb::Upgrade(_), Some("mise"), _) => return stop(t("app.err.mise_upgrade_direct")),
         _ => {}
@@ -203,11 +202,14 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
     if cl && id == Some(ID) {
         return open_claude(ctx, tty && !list);
     }
-    let (view, sel) = (
-        load_view(ctx, mgr, cl, verb == Verb::Show),
+    let view = load_view(ctx, mgr, sc, cl, verb == Verb::Show);
+    dispatch(
+        &view,
+        verb,
         Selector::new(mgr, id, sc),
-    );
-    dispatch(&view, verb, sel, (prev, tty, list), ctx)
+        (prev, tty, list),
+        ctx,
+    )
 }
 type Flags = (bool, bool);
 fn route_agent(
@@ -245,18 +247,20 @@ fn route_agent(
     }
 }
 struct View(MiseView, Inventory, Option<ClaudeRes>);
-fn load_view(ctx: Context<'_>, mgr: Opt<'_>, cl: bool, list: bool) -> View {
+fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) -> View {
     std::thread::scope(|s| {
-        let want_n = mgr.is_none_or(|m| m != "mise");
-        let nj = want_n.then(|| s.spawn(move || Inventory::scan(mgr)));
+        let nj = mgr
+            .is_none_or(|m| m != "mise")
+            .then(|| s.spawn(move || Inventory::scan(mgr)));
         let cj = cl.then(|| s.spawn(|| mise::open(None)?.claude().map(|v| v.map(Arc::new))));
         let (mut ses, mut err, mut world) = (None, None, World::empty());
         if mgr.is_none_or(|m| m == "mise") {
             let mut go = || -> Result<_, MiseError> {
-                let e_cwd =
-                    |e: io::Error| MiseError::Text(tf("app.err.cwd", &[("err", &e.to_string())]));
-                let cwd = env::current_dir().map_err(e_cwd)?;
-                let x = mise::open(mise::resolve(&cwd, ctx.0, ctx.1, true)?.as_deref())?;
+                let cwd = env::current_dir()
+                    .map_err(|e| MiseError::Text(tf("app.err.cwd", &[("err", &e.to_string())])))?;
+                let x = mise::open(
+                    mise::resolve(&cwd, ctx.0, ctx.1, sc != Some("global"))?.as_deref(),
+                )?;
                 match x.discover() {
                     Ok(w) => Ok((x, w)),
                     Err(e) => {
@@ -272,12 +276,18 @@ fn load_view(ctx: Context<'_>, mgr: Opt<'_>, cl: bool, list: bool) -> View {
                 Err(e) => err = Some(e),
             }
         }
-        let inv = nj.and_then(|j| j.join().ok()).unwrap_or_default();
-        View((ses, world, err), inv, cj.and_then(|j| j.join().ok()))
+        View(
+            (ses, world, err),
+            nj.and_then(|j| j.join().ok()).unwrap_or_default(),
+            cj.and_then(|j| j.join().ok()),
+        )
     })
 }
-fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
-    let (mut out, id) = (Vec::new(), sel.id.filter(|i| *i != "node"));
+fn view_items(v: &View, sel: Selector<'_>, node_wildcard: bool) -> Vec<Item> {
+    let (mut out, id) = (
+        Vec::new(),
+        sel.id.filter(|i| !node_wildcard || *i != "node"),
+    );
     let sc_ok = |cls: Option<Class>, p: &Path| match (sel.scope, cls) {
         (None, _)
         | (Some("project"), Some(Class::Project))
@@ -302,17 +312,20 @@ fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
     if let Some(Ok(Some(c))) = &v.2 {
         out.push(Item::Claude(Arc::clone(c)));
     }
-    let nat =
+    out.extend(
         v.1.rows(sel.id, sel.scope)
             .into_iter()
-            .map(|(s, i)| Item::Nat(s, i));
-    out.extend(nat);
+            .map(|(s, i)| Item::Nat(s, i)),
+    );
     out
 }
 pub(crate) fn claude_err(e: &MiseError) -> io::Result<()> {
     let msg = output::sanitize(&claude_install::reason(e), false);
-    let line = tf("app.notice.claude", &[("id", ID), ("msg", &msg)]);
-    writeln!(io::stderr(), "{line}")
+    writeln!(
+        io::stderr(),
+        "{}",
+        tf("app.notice.claude", &[("id", ID), ("msg", &msg)])
+    )
 }
 fn print_notices(v: &View) -> io::Result<()> {
     if cli::output_format() != OutputFormat::Text {
@@ -322,8 +335,10 @@ fn print_notices(v: &View) -> io::Result<()> {
         claude_err(e)?;
     }
     if let Some(e) = &v.0.2 {
-        let msg = tf("app.notice.mise", &[("msg", &claude_install::reason(e))]);
-        let _ = stop(&msg);
+        let _ = stop(&tf(
+            "app.notice.mise",
+            &[("msg", &claude_install::reason(e))],
+        ));
     }
     for n in &v.1.notices {
         let _ = stop(&tf(
@@ -403,7 +418,7 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
 }
 type Fl3 = (bool, bool, bool);
 fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) -> IoCode {
-    let ((prev, tty, list), mut items) = (fl, view_items(v, sel));
+    let ((prev, tty, list), mut items) = (fl, view_items(v, sel, verb == Verb::Show));
     let avail = v.0.0.is_some()
         || !v.0.1.3.is_empty()
         || v.1.available()
@@ -438,7 +453,7 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
         print_notices(v)?;
         let fmt = |i: &Item| format!("{}  {}", i.out_row().join("  "), i.key().flags());
         let joined = items.iter().map(fmt).collect::<Vec<_>>().join("\n");
-        return stop(&tf("app.err.ambiguous", &[("items", &joined)]));
+        return stop_code(3, &tf("app.err.ambiguous", &[("items", &joined)]));
     } else {
         let rows: Vec<Vec<String>> = items.iter().map(|i| i.fields().0.into()).collect();
         let ns = query_notices(v);
@@ -452,16 +467,25 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
         if matches!(item, Item::Claude(_)) {
             return open_claude(ctx, tty);
         }
-        let has = !actions_for(&v.0.1, &item).is_empty();
-        let ls: Vec<_> = item.notes(has).into_iter().map(PanelLine::Item).collect();
+        let acts = actions_for(&v.0.1, &item);
+        if cli::output_format() == OutputFormat::Json {
+            let ([n, m, ver, st, sc, id], _) = item.fields();
+            let a: Vec<_> = acts.iter().map(|(vb, _)| vb.title()).collect();
+            return op::emit_json(&serde_json::json!({"name":n,"manager":m,"id":id,"version":ver,"status":st,"scope":sc,"actions":a})).map(|()| ExitCode::SUCCESS);
+        }
+        let ls: Vec<_> = item
+            .notes(!acts.is_empty())
+            .into_iter()
+            .map(PanelLine::Item)
+            .collect();
         return op::panel(t("app.title.detail"), &ls).map(|()| ExitCode::SUCCESS);
     }
     exec_item(v, verb, &item, prev, false)
 }
 fn browse(ctx: Context<'_>) -> IoCode {
-    let (mut v, mut sel) = (load_view(ctx, None, true, true), None);
+    let (mut v, mut sel) = (load_view(ctx, None, None, true, true), None);
     loop {
-        let (items, notices) = (view_items(&v, Selector::default()), query_notices(&v));
+        let (items, notices) = (view_items(&v, Selector::default(), true), query_notices(&v));
         if items.is_empty() && notices.is_empty() {
             return print_world(&v.0.1, &items);
         }
@@ -478,7 +502,7 @@ fn browse(ctx: Context<'_>) -> IoCode {
         match &items[idx] {
             Item::Claude(_) => {
                 let _ = open_claude(ctx, true)?;
-                v = load_view(ctx, None, true, true);
+                v = load_view(ctx, None, None, true, true);
             }
             other => {
                 let acts = actions_for(&v.0.1, other);
@@ -486,7 +510,7 @@ fn browse(ctx: Context<'_>) -> IoCode {
                 let notes = other.notes(!acts.is_empty());
                 if let Some(ai) = picker::dock(&notes, &dock, t("app.title.detail"))? {
                     let _ = exec_item(&v, acts[ai].0, other, false, true)?;
-                    v = load_view(ctx, None, true, true);
+                    v = load_view(ctx, None, None, true, true);
                 }
             }
         }
@@ -531,36 +555,33 @@ fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
     }
 }
 fn print_world(w: &World, items: &[Item]) -> IoCode {
-    let out_hdr = out_cols();
     let rows: Vec<_> = items.iter().map(Item::out_row).collect();
-    if cli::output_format().emit(&out_hdr, &rows)? {
+    if cli::output_format().emit_keys(&OUT_KEYS, &rows)? {
         return Ok(ExitCode::SUCCESS);
     }
     let dir = w.0.as_ref().unwrap_or(&w.1);
-    writeln!(
-        io::stdout(),
-        "{}",
-        tf("app.label.dir", &[("dir", &dir.display().to_string())])
-    )?;
+    dispatch::print(&tf("app.label.dir", &[("dir", &disp(dir))]))?;
     let lim = ui::interactive().then(ui::table_width).unwrap_or(4096);
-    write!(io::stdout(), "{}", ui::table(&out_hdr, &rows, lim))?;
+    write!(io::stdout(), "{}", ui::table(&OUT_KEYS.map(t), &rows, lim))?;
     for item in items {
         if let Item::Req(r) = item
             && (r.2 == Class::Unknown || r.6.is_some())
         {
-            writeln!(io::stdout(), "{} · {}", r.0.scope, r.note())?;
-        }
-        if matches!(item, Item::Claude(_))
-            && let Ok(dir) = claude_plugin::config_dir(None)
+            dispatch::print(&format!("{} · {}", r.0.scope, r.note()))?;
+        } else if matches!(item, Item::Claude(_))
+            && let Ok(d) = claude_plugin::config_dir(None)
         {
-            let _ = dispatch::print(&claude_plugin::label(&dir));
+            let _ = dispatch::print(&claude_plugin::label(&d));
         }
     }
     Ok(ExitCode::SUCCESS)
 }
-pub(crate) fn stop(reason: &str) -> IoCode {
+pub(crate) fn stop_code(code: u8, reason: &str) -> IoCode {
     op::error(&format!("mo · {}", output::sanitize(reason, true)))?;
-    Ok(ExitCode::FAILURE)
+    Ok(ExitCode::from(code))
+}
+pub(crate) fn stop(reason: &str) -> IoCode {
+    stop_code(1, reason)
 }
 pub(crate) fn adapt(error: MiseError) -> IoCode {
     match error {
@@ -568,10 +589,11 @@ pub(crate) fn adapt(error: MiseError) -> IoCode {
         MiseError::Native(out) => {
             op::query_output("mise", &out)?;
             let _ = stop(t("app.err.query_incomplete"));
-            let c = [exit_code(out.status), ExitCode::FAILURE][usize::from(out.status.success())];
-            Ok(c)
+            Ok([exit_code(out.status), ExitCode::FAILURE][usize::from(out.status.success())])
         }
         MiseError::NotFound => stop(t("app.err.mise_not_found")),
-        MiseError::Start(e) => stop(&tf("app.err.start_failed", &[("err", &e.to_string())])),
+        MiseError::Start(e) => {
+            stop_code(6, &tf("app.err.start_failed", &[("err", &e.to_string())]))
+        }
     }
 }

@@ -28,14 +28,22 @@ pub(crate) fn parse() -> Result<Cli, ExitCode> {
         }
         _ => {
             let raw_map = i18n::t("help.clap_errors");
+            let raw = err.to_string();
+            let code = if err.kind() == ErrorKind::MissingRequiredArgument
+                && raw.contains("<HOME_PATH>")
+            {
+                4
+            } else {
+                2
+            };
             let m = if raw_map.is_empty() {
-                err.to_string()
+                raw
             } else {
                 let pairs = raw_map.lines().filter_map(|l| l.split_once('='));
-                pairs.fold(err.to_string(), |s, (a, b)| s.replace(a, b))
+                pairs.fold(raw, |s, (a, b)| s.replace(a, b))
             };
             let _ = writeln!(io::stderr(), "{}", output::sanitize(m.trim_end(), true));
-            Err(ExitCode::from(2))
+            Err(ExitCode::from(code))
         }
     }
 }

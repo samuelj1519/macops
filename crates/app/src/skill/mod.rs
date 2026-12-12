@@ -392,14 +392,15 @@ fn view_inventory(
     mode: Option<SkillMode>,
     ctx: Ctx<'_>,
 ) -> Io {
-    let cols = [
-        i18n::t("skill.col_skill"),
-        i18n::t("skill.col_channel"),
-        i18n::t("skill.col_mode"),
-        i18n::t("skill.col_version"),
-        i18n::t("skill.col_source"),
-        i18n::t("skill.col_scope"),
+    let col_keys = [
+        "skill.col_skill",
+        "skill.col_channel",
+        "skill.col_mode",
+        "skill.col_version",
+        "skill.col_source",
+        "skill.col_scope",
     ];
+    let cols = col_keys.map(i18n::t);
     if tty() && !show {
         let load = || {
             let all = inventory(scs, home, sel.manager.as_deref()).0;
@@ -434,17 +435,32 @@ fn view_inventory(
     }
     if show && let [row] = rows.as_slice() {
         let cat = catalog::builtin().map_err(io::Error::other)?;
+        let same: Vec<_> = all.iter().filter(|e| e.0 == row.0 && *e != *row).collect();
+        let inv = invocation::lines(row, home);
+        let cl = invocation::claude_skill_lines(&row.0, ctx.0, ctx.1);
+        if cli::output_format() == operation::OutputFormat::Json {
+            return operation::emit_json(&serde_json::json!({
+                "name": row.0, "manager": row.1, "mode": row.mode(),
+                "source": row.2, "version": row.3, "path": disp(&row.4),
+                "scope": disp(&row.5),
+                "same_name": same.iter().map(|o| o.line()).collect::<Vec<_>>(),
+                "hosts": inv, "claude": cl,
+            }))
+            .map(|()| ExitCode::SUCCESS);
+        }
         let mut out = vec![row.line(), cat.skill_discovery.clone()];
-        let same = all.iter().filter(|e| e.0 == row.0 && *e != *row);
-        out.extend(same.map(|o| i18n::tf("skill.same_name_line", &[("line", &o.line())])));
-        out.extend(invocation::lines(row, home));
-        out.extend(invocation::claude_skill_lines(&row.0, ctx.0, ctx.1));
+        out.extend(
+            same.iter()
+                .map(|o| i18n::tf("skill.same_name_line", &[("line", &o.line())])),
+        );
+        out.extend(inv);
+        out.extend(cl);
         out.iter().try_for_each(|l| dispatch::print(l))?;
         return Ok(ExitCode::SUCCESS);
     }
     if !show {
         let cells: Vec<_> = rows.iter().map(|r| r.cells(home)).collect();
-        if cli::output_format().emit(&cols, &cells)? {
+        if cli::output_format().emit_keys(&col_keys, &cells)? {
             return Ok(ExitCode::SUCCESS);
         }
     }
@@ -482,8 +498,8 @@ pub(super) fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
             .iter()
             .map(|(s, n)| vec![s.clone(), n.clone()])
             .collect();
-        let hdr = [i18n::t("skill.col_member"), i18n::t("skill.col_skill_name")];
-        if cli::output_format().emit(&hdr, &cells)? {
+        let hdr = ["skill.col_member", "skill.col_skill_name"];
+        if cli::output_format().emit_keys(&hdr, &cells)? {
             return Ok(ExitCode::SUCCESS);
         }
         let header = i18n::tf(
