@@ -2582,6 +2582,13 @@ fn shared_install_checks_request_and_actual_write_set() -> io::Result<()> {
     assert_eq!(one.status.code(), Some(0), "{}", text(&one));
     assert_eq!(fs::read_to_string(outside.join("SKILL.md"))?, "unchanged");
     fs::remove_file(home.join(".agents/skills/other"))?;
+    fs::create_dir_all(home.join(".agents/skills/other/SKILL.md"))?;
+    for args in [&["--member", "other"][..], &["--all-members"]] {
+        let out = go(args)?;
+        assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+        assert_eq!(fs::read_to_string(home.join("npx.log"))?.lines().count(), 1);
+    }
+    fs::remove_dir(home.join(".agents/skills/other/SKILL.md"))?;
     f.skill("other")?;
     let all = go(&["--all-members"])?;
     assert_eq!(all.status.code(), Some(0), "{}", text(&all));
@@ -2875,7 +2882,13 @@ sys.exit(rc)
 
 #[test]
 fn gh_upgrade_checks_member_paths_after_final_list() -> io::Result<()> {
-    for (at, what) in [(0, "demo"), (1, "demo"), (3, "demo"), (3, "root")] {
+    for (at, what) in [
+        (0, "demo"),
+        (1, "demo"),
+        (3, "demo"),
+        (3, "root"),
+        (4, "demo"),
+    ] {
         let f = Fixture::new()?;
         f.skill("demo")?;
         f.script("gh",&format!(r#"#!/bin/sh
@@ -2892,7 +2905,7 @@ list)
         ln -s "$HOME/away" "$dir"
     fi
     ;;
-update) echo "$*" >> "$HOME/writes"; exit 23 ;;
+update) echo "$*" >> "$HOME/writes"; if [ {at} = 4 ]; then exit 0; fi; exit 23 ;;
 *) exit 91 ;;
 esac
 "#))?;
@@ -2906,7 +2919,15 @@ esac
             "user",
         ])?;
         let log = f.home().join("writes");
-        if at == 0 {
+        if at == 4 {
+            assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+            assert_eq!(fs::read_to_string(log)?.lines().count(), 1);
+            assert_eq!(
+                fs::read_to_string(f.home().join("lists"))?.lines().count(),
+                5
+            );
+            assert!(f.home().join("away").is_dir());
+        } else if at == 0 {
             assert_eq!(out.status.code(), Some(23), "{}", text(&out));
             assert_eq!(
                 fs::read_to_string(log)?,
@@ -2932,6 +2953,7 @@ fn gh_install_proves_member_source_and_destination() -> io::Result<()> {
         ("peer", 5),
         ("duplicate", 5),
         ("other-dir", 5),
+        ("link", 5),
     ] {
         let f = Fixture::new()?;
         let h = f.home();
@@ -2972,8 +2994,12 @@ list)
 install)
     if [ "$4" = --dir ]; then printf 'demo\tDesc\npeer\tOther\n'; exit 0; fi
     echo "$*" >> "$HOME/writes"
-    mkdir -p "$HOME/.agents/skills/{p}"
-    cp "$HOME/src/skills/unlike-name/SKILL.md" "$HOME/.agents/skills/{p}/SKILL.md" ;;
+    if [ "{mode}" = link ]; then
+        ln -s "$HOME/src/skills/unlike-name" "$HOME/.agents/skills/{p}"
+    else
+        mkdir -p "$HOME/.agents/skills/{p}"
+        cp "$HOME/src/skills/unlike-name/SKILL.md" "$HOME/.agents/skills/{p}/SKILL.md"
+    fi ;;
 *) exit 91 ;;
 esac
 "#))?;
@@ -2999,6 +3025,50 @@ esac
             fs::read_to_string(sk.join("manual/SKILL.md"))?,
             "---\nname: manual\n---\n"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn targeted_changes_preserve_unreadable_unrelated_managed_skills() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.skill("demo")?;
+    f.skill("other")?;
+    f.script("npx", "#!/bin/sh\necho write >> \"$HOME/writes\"\n")?;
+    let other = f.home().join(".agents/skills/other/SKILL.md");
+    for source in ["owner/pack", "owner/another"] {
+        f.lock(&serde_json::json!({"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":source}}}).to_string())?;
+        for args in [
+            &["skill", "upgrade", "demo", "--scope", "user", "--preview"][..],
+            &[
+                "skill",
+                "upgrade",
+                "demo",
+                "--scope",
+                "user",
+                "--manager",
+                "skills",
+                "--preview",
+            ],
+            &[
+                "skill",
+                "uninstall",
+                "demo",
+                "--scope",
+                "user",
+                "--manager",
+                "skills",
+                "--preview",
+            ],
+        ] {
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o000))?;
+            let run = f.mo(args);
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o600))?;
+            let out = run?;
+            assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+            assert!(text(&out).contains("demo"));
+            assert!(!f.home().join("writes").exists());
+        }
     }
     Ok(())
 }

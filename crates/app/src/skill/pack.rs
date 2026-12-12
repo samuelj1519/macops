@@ -169,7 +169,8 @@ pub(super) fn vercel_rows(sc: &Scope, filter: Selection<'_>) -> Res<Vec<Skill>> 
     for (k, v) in recs {
         let name = vercel_name(&k);
         match filter {
-            Selection::Read(Some(id)) if name != id => continue,
+            // Keep other managed paths recognizable during the disk scan.
+            Selection::Read(Some(id)) if name != id && jstr(&v, "source").is_none() => continue,
             Selection::Write(..) if !targets.contains(&name) => continue,
             Selection::Write(..) => ok_or(seen.insert(name.clone()), &clash(&name))?,
             Selection::Read(_) => {}
@@ -467,6 +468,7 @@ fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Change
             return Ok((chg, msg));
         }
         let after = cur_sel()?;
+        mutation_paths(sc, &names, mgr)?;
         let eq = |(a, b): (&Skill, &Skill)| a.0 == b.0 && a.4 == b.4;
         let same = after.len() == first.len() && after.iter().zip(&first).all(eq);
         ok_t(same, "cap_skills.err_readback_incomplete")?;

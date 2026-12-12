@@ -674,6 +674,20 @@ fn run_menu(fixture: &Fixture, scenario: &str) -> io::Result<()> {
 }
 
 #[test]
+fn hosted_install_rejects_a_directory_at_the_manifest_path() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.tracked_claude()?;
+    let path = f.home().join(format!("{CLAUDE}/skills/demo/SKILL.md"));
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    let out = f.run(&["install", PACK, "--host", "claude"])?;
+    assert_eq!(f.calls()?, "");
+    assert_eq!(out.status.code(), Some(1), "{}", outcome(&out));
+    assert!(path.is_dir());
+    Ok(())
+}
+
+#[test]
 fn valid_host_timestamps_exercise_uniqueness_before_and_after_refresh() -> io::Result<()> {
     let f = Fixture::new()?;
     f.tracked_claude()?;

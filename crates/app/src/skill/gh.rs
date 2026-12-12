@@ -92,6 +92,7 @@ fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Opt
     let read = |member: &Member| {
         let n = &member.1;
         let path = sc.1.join(n);
+        dispatch::path_chain(&sc.0.path, &path.join("SKILL.md"))?;
         let mut it = rows.iter().filter(|r| r.0 == *n || r.4 == path);
         let found = it.next();
         let msg = tf1("skill.err_source_readback_ambiguous", "name", n);

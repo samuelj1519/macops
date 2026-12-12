@@ -538,16 +538,13 @@ pub(super) fn mutation_paths(sc: &Scope, names: &[String], mgr: &str) -> Res {
         let cur = dispatch::worktree(&sc.2.path, &dispatch::home()?.path)?;
         ok_or(&cur == wt, t("cap_skills.err_changed_after_preview"))?;
     }
-    dispatch::path_chain(&sc.0.path, &sc.1)?;
-    if sc.1.exists() {
-        Identity::directory(&sc.1)?;
-    }
+    dispatch::check_leaf(&sc.0.path, &sc.1, true)?;
     for n in names {
-        dispatch::path_chain(&sc.0.path, &sc.1.join(n).join("SKILL.md"))?;
+        dispatch::check_leaf(&sc.0.path, &sc.1.join(n).join("SKILL.md"), false)?;
     }
     if mgr == VERCEL {
         let (a, lock) = pack::vercel_lock_path(sc)?;
-        dispatch::path_chain(&a, &lock)?;
+        dispatch::check_leaf(&a, &lock, false)?;
     }
     Ok(())
 }

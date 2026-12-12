@@ -112,7 +112,7 @@ impl Codex {
     }
     fn query(&self, args: &[&str]) -> Res<Value> {
         let launch = self.3.as_ref().map_err(Clone::clone)?;
-        super::check_leaf(&self.0.path, &self.0.path.join("config.toml"), false)?;
+        dispatch::check_leaf(&self.0.path, &self.0.path.join("config.toml"), false)?;
         let cmd: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
         let sp_e = |e: io::Error| tf1("codex_plugin.err.query_spawn", "err", &e.to_string());
         let res = launch
@@ -488,8 +488,8 @@ pub(crate) fn mutate(
         let cache = cx.0.path.join("plugins/cache").join(market).join(leaf);
         let check_paths = || {
             cx.0.check()?;
-            super::check_leaf(&cx.0.path, &cx.0.path.join("config.toml"), false)?;
-            super::check_leaf(&cx.0.path, &cache, true)?;
+            dispatch::check_leaf(&cx.0.path, &cx.0.path.join("config.toml"), false)?;
+            dispatch::check_leaf(&cx.0.path, &cache, true)?;
             ok_t(source() == selected_source, changed)
         };
         check_paths().map_err(e4)?;

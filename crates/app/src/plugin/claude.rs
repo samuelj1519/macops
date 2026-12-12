@@ -222,11 +222,11 @@ pub(super) fn select_market(rows: &[Value], name: &str) -> CRes<Option<Market>> 
 }
 pub(super) fn check_paths(range: &Path, cwd: &Path, layer: &str) -> Res {
     for n in ["settings.json", "plugins"] {
-        super::check_leaf(range, &range.join(n), n == "plugins")?;
+        dispatch::check_leaf(range, &range.join(n), n == "plugins")?;
     }
     if layer != "user" {
         for n in [".claude/settings.json", ".claude/settings.local.json"] {
-            super::check_leaf(cwd, &cwd.join(n), false)?;
+            dispatch::check_leaf(cwd, &cwd.join(n), false)?;
         }
     }
     Ok(())

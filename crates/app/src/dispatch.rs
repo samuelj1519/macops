@@ -180,6 +180,14 @@ pub(crate) fn executable(name: &str, rejected: &[&str]) -> Res<Identity> {
     let id = hit.and_then(|p| Identity::at(&p).ok());
     id.ok_or_else(|| tf1("dispatch.executable_not_found", "name", name))
 }
+pub(crate) fn check_leaf(base: &Path, path: &Path, directory: bool) -> Res {
+    path_chain(base, path)?;
+    if util::present(path)? && path.is_dir() != directory {
+        let loc = util::disp(path);
+        return Err(tf1("dispatch.preview_path_stale", "path", &loc));
+    }
+    Ok(())
+}
 pub(crate) fn path_chain(base: &Path, path: &Path) -> Res<Vec<Identity>> {
     let dp = util::disp(path);
     let suf = path

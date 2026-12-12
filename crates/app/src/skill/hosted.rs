@@ -53,10 +53,7 @@ impl Host {
     }
     fn boundary(&self) -> Res {
         for d in [self.skills(), self.2.join(".local/state")] {
-            dispatch::path_chain(&self.1.path, &d)?;
-            if present(&d)? {
-                Identity::directory(&d)?;
-            }
+            dispatch::check_leaf(&self.1.path, &d, true)?;
         }
         Ok(())
     }
@@ -76,8 +73,8 @@ impl Host {
             let name = vercel_name(rec);
             let dir = self.skills().join(&name);
             let mf = dir.join("SKILL.md");
-            dispatch::path_chain(&self.1.path, &mf)?;
-            if present(&mf)? && mf.is_file() {
+            dispatch::check_leaf(&self.1.path, &mf, false)?;
+            if present(&mf)? {
                 if !belongs(&dir, row) {
                     unv.insert(name);
                 } else if inst.insert(name.clone(), display_source(s)).is_some() {

@@ -77,14 +77,6 @@ pub(crate) fn run_markets(
         Some(MarketCommand::Remove { name, target }) => go(target, market::Action::Remove(name)),
     }
 }
-fn check_leaf(base: &Path, path: &Path, directory: bool) -> Result<(), String> {
-    dispatch::path_chain(base, path)?;
-    if util::present(path)? && path.is_dir() != directory {
-        let loc = util::disp(path);
-        return Err(tf1("dispatch.preview_path_stale", "path", &loc));
-    }
-    Ok(())
-}
 fn validate_claude_req(
     id: &str,
     layer: &str,
