@@ -1,9 +1,7 @@
 //! Reusable terminal rendering and input components.
-
 pub(crate) mod operation;
 pub mod picker;
 pub mod presentation;
-
 use nix::sys::signal::{SigSet, Signal as S};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use signal_hook::flag::register_conditional_default as reg_def;
@@ -11,7 +9,6 @@ use std::io::{self, IsTerminal as _};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-
 #[derive(Debug)]
 struct SignalHold(SigSet);
 impl SignalHold {

@@ -1,13 +1,10 @@
 //! Width-aware text tables, panels, and terminal styling.
-
 use crate::{i18n::t, output::sanitize};
 use std::{env::var_os, fmt::Write as _, io::IsTerminal as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr;
-
 type Row = Vec<String>;
 type Hdr<'a> = &'a [&'a str];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tone {
     Active,
@@ -387,7 +384,6 @@ pub(super) fn plain_section(title: &str, lines: &[PanelLine]) -> String {
     }
     out
 }
-
 #[cfg(test)]
 #[path = "../../tests/unit/presentation.rs"]
 mod tests;

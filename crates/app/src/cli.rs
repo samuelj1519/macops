@@ -1,11 +1,10 @@
 use crate::terminal::operation::OutputFormat;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::sync::atomic::{AtomicU8, Ordering};
-
 static FMT: AtomicU8 = AtomicU8::new(0);
 const PREVIEW: &str = "Print the native command and scope without executing";
 const LAYER: &str = "Claude plugin scope layer: user, project, or local";
-
+const CX_SC: &str = "Codex home override (Codex only)";
 pub(crate) fn set_output_format(cli: &Cli) {
     let f = cli.format.unwrap_or(OutputFormat::Text) as u8;
     FMT.store([f, 1][usize::from(cli.json)], Ordering::Relaxed);
@@ -339,7 +338,7 @@ pub(crate) struct PluginTarget {
     pub(crate) host: PluginHost,
     #[arg(long, value_name = "LAYER", default_value = "user", help = LAYER)]
     pub(crate) layer: String,
-    #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+    #[arg(long, value_name = "DIR", help = CX_SC)]
     pub(crate) scope: Option<String>,
 }
 #[derive(Debug, Args)]
@@ -367,7 +366,7 @@ pub(crate) enum PluginCommand {
         host: Option<PluginHost>,
         #[arg(long, value_name = "LAYER", help = LAYER)]
         layer: Option<String>,
-        #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+        #[arg(long, value_name = "DIR", help = CX_SC)]
         scope: Option<String>,
     },
     /// Show details for a plugin
@@ -390,7 +389,7 @@ pub(crate) enum PluginCommand {
 pub(crate) struct MarketScope {
     #[arg(long, value_enum, value_name = "HOST")]
     pub(crate) host: PluginHost,
-    #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+    #[arg(long, value_name = "DIR", help = CX_SC)]
     pub(crate) scope: Option<String>,
     #[arg(long, help = PREVIEW)]
     pub(crate) preview: bool,
@@ -402,7 +401,7 @@ pub(crate) enum MarketCommand {
     List {
         #[arg(long, value_enum, value_name = "HOST")]
         host: Option<PluginHost>,
-        #[arg(long, value_name = "DIR", help = "Codex home override (Codex only)")]
+        #[arg(long, value_name = "DIR", help = CX_SC)]
         scope: Option<String>,
     },
     /// Register a plugin marketplace

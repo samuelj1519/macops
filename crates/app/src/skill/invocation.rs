@@ -1,22 +1,16 @@
 //! Read-only host skill invocation status, config paths, and official Claude skillOverrides inspection.
-
 use super::Skill;
 use super::vercel::read_frontmatter;
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf, tf1, tf2};
 use crate::plugin::claude::{self as claude_plugin, DEFAULT_NAME};
-use crate::{
-    dispatch,
-    terminal::presentation,
-    util::{self, disp, quote},
-};
+use crate::util::{self, disp, quote};
+use crate::{dispatch, terminal::presentation};
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, env, io};
 use toml::Value as Toml;
-
 const CLAUDE_MANAGED: &str = "/Library/Application Support/ClaudeCode/managed-settings.json";
 type Fm = Result<BTreeMap<String, String>, String>;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SkillAgent {
     Codex,
@@ -54,26 +48,29 @@ pub(crate) fn codex_skills_dir(home: &Path) -> PathBuf {
         .roots(home)
         .map_or_else(|_| home.join(".codex/skills"), |r| r.0)
 }
-const MANUAL_KEYS: [&str; 3] = [
-    "disable-model-invocation",
-    "disableModelInvocation",
-    "disable_model_invocation",
-];
+const MANUAL_KEYS: &str =
+    "disable-model-invocation disableModelInvocation disable_model_invocation";
 pub(crate) fn frontmatter_mode(skill_dir: &Path) -> &'static str {
     let Ok(f) = read_frontmatter(&skill_dir.join("SKILL.md")) else {
         return "unverified";
     };
     let eq = |k: &str| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case("true"));
-    ["auto", "manual"][usize::from(MANUAL_KEYS.iter().any(|&k| eq(k)))]
+    ["auto", "manual"][usize::from(MANUAL_KEYS.split(' ').any(eq))]
+}
+fn cfg_cmd(p: &Path) -> String {
+    let q = quote(&disp(p));
+    format!("mo config edit {q} / mo config apply {q} --preview")
 }
 pub(crate) fn lines(row: &Skill, home: &Path) -> Vec<String> {
     let fm = read_frontmatter(&row.4.join("SKILL.md"));
     let one = |ag: A| {
         let (_, sum, cfg) = observe(ag, row, home, &fm);
         let tail = cfg.map_or(String::new(), |p| {
-            let (ps, q) = (disp(&p), quote(&disp(&p)));
-            let c = tf1("skill_inv.config_tail", "path", &ps);
-            format!("{c} · mo config edit {q} / mo config apply {q} --preview")
+            format!(
+                "{} · {}",
+                tf1("skill_inv.config_tail", "path", &disp(&p)),
+                cfg_cmd(&p)
+            )
         });
         format!("{} · {sum}{tail}", ag.label())
     };
@@ -96,13 +93,10 @@ pub(crate) fn matrix(rows: &[&Skill], home: &Path, budget: usize) -> Vec<String>
 pub(crate) fn guidance(rows: &[&Skill], home: &Path) -> Result<Vec<String>, String> {
     let mut out = matrix(rows, home, presentation::table_width());
     for a in A::ALL {
-        let tail = match a.roots(home)?.1 {
-            Some(p) => {
-                let (s, q) = (disp(&p), quote(&disp(&p)));
-                format!("{s} · mo config edit {q} / mo config apply {q} --preview")
-            }
-            None => t("skill_inv.frontmatter_only").into(),
-        };
+        let tail = a.roots(home)?.1.map_or_else(
+            || t("skill_inv.frontmatter_only").into(),
+            |p| format!("{} · {}", disp(&p), cfg_cmd(&p)),
+        );
         out.push(format!("{} · {tail}", a.label()));
     }
     Ok(out)
@@ -210,7 +204,7 @@ fn fm_state(ag: A, fm: &Fm) -> (&'static str, &'static str) {
     let eq = |k, v| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case(v));
     let lim = match ag {
         A::Agy => eq("disable-slash-command", "true") || eq("disable-model-invocation", "true"),
-        A::Kimi => eq("type", "flow") || MANUAL_KEYS.iter().any(|k| eq(k, "true")),
+        A::Kimi => eq("type", "flow") || MANUAL_KEYS.split(' ').any(|k| eq(k, "true")),
         A::Grok => eq("disable-model-invocation", "true") || eq("user-invocable", "false"),
         _ => eq("disable-model-invocation", "true") || eq("hidden", "true"),
     };
@@ -246,10 +240,8 @@ pub(crate) fn claude_overrides(
 ) -> (Option<String>, String, bool) {
     let mut paths = vec![claude_plugin::settings_path(dir)];
     if let Some(r) = proj {
-        paths.extend([
-            r.join(".claude/settings.json"),
-            r.join(".claude/settings.local.json"),
-        ]);
+        paths.push(r.join(".claude/settings.json"));
+        paths.push(r.join(".claude/settings.local.json"));
     }
     paths.push(CLAUDE_MANAGED.into());
     let (mut mode, mut ev, mut unk, unk_lbl) =
@@ -299,31 +291,31 @@ pub(crate) fn claude_skill_lines(
     let Ok(dir) = claude_plugin::config_dir(None) else {
         return Vec::new();
     };
-    if !dir.is_dir() {
+    let root = claude_plugin::project_root((caller, project)).ok();
+    let has_user = dir.is_dir();
+    let has_proj = root.as_ref().is_some_and(|r| r.join(".claude").exists());
+    if !has_user && !has_proj {
         return Vec::new();
     }
-    let (root, unk_lbl) = (
-        claude_plugin::project_root((caller, project)).ok(),
-        t("claude_drift.unverified"),
-    );
+    let unk_lbl = t("claude_drift.unverified");
     let is_lnk = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_symlink());
     let lnk = |p: &Path| {
         let to = p
             .read_link()
             .ok()
             .map_or_else(|| unk_lbl.into(), |d| disp(&d));
+        let dp = disp(p);
         match p.metadata() {
-            Ok(_) => format!("{} → {to}", p.display()),
-            Err(e) if super::doctor::is_dangling_err(&e) => tf(
-                "claude_drift.dangling_link",
-                &[("path", &disp(p)), ("target", &to)],
-            ),
-            Err(_) => format!("{} → {to} ({unk_lbl})", p.display()),
+            Ok(_) => format!("{dp} → {to}"),
+            Err(e) if super::doctor::is_dangling_err(&e) => {
+                tf2("claude_drift.dangling_link", "path", &dp, "target", &to)
+            }
+            Err(_) => format!("{dp} → {to} ({unk_lbl})"),
         }
     };
     let mut places = Vec::new();
     let ps = [
-        Some(dir.join("skills").join(name)),
+        has_user.then(|| dir.join("skills").join(name)),
         root.as_ref().map(|d| d.join(".claude/skills").join(name)),
     ];
     for p in ps.into_iter().flatten() {

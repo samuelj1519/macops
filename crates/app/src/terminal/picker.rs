@@ -1,17 +1,12 @@
 //! Keyboard selection engine for inline lists, tables, pagers, and action docks.
-
 use super::presentation::{self as ui, Tone, fit, fit_middle, paint};
-use crate::{
-    i18n::{t, tf, tf1},
-    output::sanitize,
-    util::fuzzy_score,
-};
+use crate::i18n::{t, tf, tf1};
+use crate::{output::sanitize, util::fuzzy_score};
 use crossterm::event::{self, Event, KeyCode as Key, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{cursor::MoveUp, execute};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind::NotConnected, IsTerminal as _, Write};
-
 type Res<T> = io::Result<T>;
 type Opt = Res<Option<usize>>;
 type Row = Vec<String>;
@@ -21,7 +16,6 @@ type ScoreFn<'a> = &'a dyn Fn(usize, &str) -> Option<i32>;
 type ShortFn<'a> = &'a dyn Fn(&str) -> Option<Ids>;
 type TickRes<T> = (Option<Row>, Option<T>);
 type ErrLock = io::StderrLock<'static>;
-
 struct Term {
     _sig: super::SignalHold,
     rest: bool,
@@ -162,8 +156,6 @@ impl ActionItem {
 pub(crate) enum Flow {
     Stay,
     Reload,
-    #[allow(dead_code, reason = "domain browse loops exit after actions")]
-    Exit,
 }
 #[derive(Clone, Copy)]
 struct Spec<'a>(&'a str, &'a [String], &'a [ActionItem], bool, bool);
@@ -182,10 +174,8 @@ pub(crate) fn browse_table<T>(
             break;
         };
         focus = idx;
-        match open(&items[idx])? {
-            Flow::Stay => {}
-            Flow::Reload => (items, focus) = (load()?, focus.min(items.len().saturating_sub(1))),
-            Flow::Exit => break,
+        if open(&items[idx])? == Flow::Reload {
+            (items, focus) = (load()?, focus.min(items.len().saturating_sub(1)));
         }
     }
     Ok(())
@@ -221,10 +211,6 @@ pub(crate) fn dock(notes: &[String], actions: &[ActionItem], prompt: &str) -> Op
             sel => return Ok(sel),
         }
     }
-}
-pub(crate) fn page(notes: &[String], labels: &[String], prompt: &str) -> Opt {
-    let acts: Vec<_> = labels.iter().map(ActionItem::new).collect();
-    dock(notes, &acts, prompt)
 }
 /// Select rows by keyboard. Empty means cancelled.
 ///
@@ -266,11 +252,8 @@ pub(crate) fn rows_with_notices(
     }
     let mut all = rs.to_vec();
     all.push(vec![status_lbl.into()]);
-    let note = [tf1(
-        "picker.incomplete_queries",
-        "count",
-        &ns.len().to_string(),
-    )];
+    let cnt = ns.len().to_string();
+    let note = [tf1("picker.incomplete_queries", "count", &cnt)];
     while let Some(i) = pick_table(h, &all, Spec(p, &note, &[], false, false), at, &[])? {
         if i < rs.len() {
             return Ok(Some(i));
@@ -387,9 +370,7 @@ fn handle_key(st: &mut State, k: Key, c: &Spec<'_>, sh: ShortFn<'_>, sc: ScoreFn
     };
     st.7 = false;
     match k {
-        Key::Up | Key::Char('k') if any && (idle || k == Key::Up) => {
-            mv(st, st.2.saturating_sub(1));
-        }
+        Key::Up | Key::Char('k') if any && (idle || k == Key::Up) => mv(st, st.2.saturating_sub(1)),
         Key::Down | Key::Tab | Key::Char('j') if any && (idle || k != Key::Char('j')) => {
             mv(st, (st.2 + 1).min(end));
         }
@@ -407,10 +388,7 @@ fn handle_key(st: &mut State, k: Key, c: &Spec<'_>, sh: ShortFn<'_>, sc: ScoreFn
             reset(st, i);
         }
         Key::Char('q') if idle => return Some(Some(vec![])),
-        Key::Char('/') if st.6.is_none() => {
-            st.5.clear();
-            st.6 = Some(String::new());
-        }
+        Key::Char('/') if st.6.is_none() => (st.5.clear(), st.6 = Some(String::new())).0,
         Key::Enter | Key::Right if !any => return None,
         Key::Enter if !st.5.is_empty() => {
             if let Some(ids) = sh(&st.5) {
@@ -500,10 +478,8 @@ fn render_picker(
         body.push(format!("{rail} {}", dye(&fit(&raw, inner), Tone::Active)));
     }
     if st.1.is_empty() {
-        body.push(format!(
-            "{rail} {}",
-            dye(&fit(t("picker.no_matches"), inner), Tone::Muted)
-        ));
+        let m = dye(&fit(t("picker.no_matches"), inner), Tone::Muted);
+        body.push(format!("{rail} {m}"));
     }
     let arrow = dye("›", Tone::Active);
     let ok = format!("{} ", dye("●", Tone::Success));
@@ -542,10 +518,10 @@ fn hint_text(cfg: &Spec<'_>, st: &State, cols: usize, start: usize, size: usize)
         (_, _, _, true) => return t("picker.hint_search").into(),
         _ if mul && cols < 48 => tf1("picker.hint_multi_narrow", "back", back),
         _ if mul && num == 0 => tf1("picker.hint_multi_empty", "back", back),
-        _ if mul => tf(
-            "picker.hint_multi_count",
-            &[("count", &num.to_string()), ("back", back)],
-        ),
+        _ if mul => {
+            let c = num.to_string();
+            tf("picker.hint_multi_count", &[("count", &c), ("back", back)])
+        }
         _ if cols < 48 => tf1("picker.hint_narrow", "back", back),
         _ if has_k => tf1("picker.hint_actions", "back", back),
         _ => tf1("picker.hint_default", "back", back),
@@ -555,7 +531,6 @@ fn hint_text(cfg: &Spec<'_>, st: &State, cols: usize, start: usize, size: usize)
     }
     hint
 }
-
 #[cfg(test)]
 #[path = "../../tests/unit/picker.rs"]
 mod tests;

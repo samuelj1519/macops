@@ -1,15 +1,12 @@
 use crate::terminal::presentation::{self as ui, Tone};
 use crate::{cli::Cli, i18n, i18n::t, output};
-use clap::{
-    Arg, ArgAction, ColorChoice, Command, CommandFactory as _, Parser as _, error::ErrorKind,
-};
+use clap::error::ErrorKind;
+use clap::{Arg, ArgAction, ColorChoice, Command, CommandFactory as _, Parser as _};
 use std::io::{self, IsTerminal as _, Write as _};
 use std::{fmt::Write as _, process::ExitCode};
-
 pub(crate) fn vercel_update_scope() -> &'static str {
     t("help.note.vercel_update")
 }
-
 pub(crate) fn parse() -> Result<Cli, ExitCode> {
     let err = match Cli::try_parse() {
         Ok(cli) => return Ok(cli),
@@ -42,7 +39,9 @@ pub(crate) fn localized_root() -> Command {
     localize_cmd(Cli::command(), &[], true)
 }
 pub(crate) fn stamped() -> Command {
-    let col = color();
+    let term = std::env::var_os("TERM").is_some_and(|t| !t.is_empty() && t != "dumb");
+    let no_col = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let col = io::stdout().is_terminal() && no_col && term;
     let mut cmd = stamp(localized_root(), &[], false, col);
     cmd.build();
     fix_help(cmd, col, false)
@@ -97,10 +96,12 @@ fn base(cmd: Command, col: bool, tpl: String) -> Command {
         .subcommand_value_name(t("help.subcommand_val"))
 }
 fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Command {
-    let root = parents.is_empty();
-    let mut path = parents.to_vec();
+    let (root, mut path) = (parents.is_empty(), parents.to_vec());
     path.push(if root { "mo" } else { command.get_name() }.into());
-    let prev = inherited || g_prev(&command);
+    let prev = inherited
+        || command
+            .get_arguments()
+            .any(|a| a.get_long() == Some("preview") && a.is_global_set());
     let block = if root {
         index_block(&command, col)
     } else {
@@ -114,12 +115,12 @@ fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Co
         .get_subcommands()
         .map(|s| s.get_name().into())
         .collect();
-    let no_pos = command.get_positionals().next().is_none();
+    let (no_pos, opt) = (
+        command.get_positionals().next().is_none(),
+        t("help.options"),
+    );
     let tpl = if root {
-        format!(
-            "{{before-help}}{{about-with-newline}}\n{}:\n{{options}}{{after-help}}",
-            t("help.options")
-        )
+        format!("{{before-help}}{{about-with-newline}}\n{opt}:\n{{options}}{{after-help}}")
     } else {
         "{before-help}{about-with-newline}\n{all-args}{after-help}".to_owned()
     };
@@ -127,12 +128,11 @@ fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Co
         if a.get_help_heading().is_some() {
             return a;
         }
-        let h = [t("help.options"), t("help.arguments")][usize::from(a.is_positional())];
+        let h = [opt, t("help.arguments")][usize::from(a.is_positional())];
         a.help_heading(h)
     });
-    cmd = cmd
-        .disable_help_flag(true)
-        .arg(flag("help", 'h', ArgAction::Help, t("help.help_flag")));
+    let h = flag("help", 'h', ArgAction::Help, t("help.help_flag"));
+    cmd = cmd.disable_help_flag(true).arg(h);
     if root {
         let v = flag("version", 'V', ArgAction::Version, t("help.version_flag"));
         cmd = cmd.disable_version_flag(true).arg(v);
@@ -166,28 +166,20 @@ fn fix_help(mut cmd: Command, col: bool, inside: bool) -> Command {
     }
     cmd.mut_subcommands(|s| fix_help(s, col, inside || is_h))
 }
-fn color() -> bool {
-    let term = std::env::var_os("TERM").is_some_and(|t| !t.is_empty() && t != "dumb");
-    io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()) && term
-}
-fn g_prev(c: &Command) -> bool {
-    let is_p = |a: &Arg| a.get_long() == Some("preview") && a.is_global_set();
-    c.get_arguments().any(is_p)
-}
 fn kids(c: &Command) -> Vec<&Command> {
-    let keep = |s: &&Command| !s.is_hide_set() && s.get_name() != "help";
-    c.get_subcommands().filter(keep).collect()
-}
-fn about(c: &Command) -> String {
-    c.get_about().map_or_else(String::new, ToString::to_string)
+    c.get_subcommands()
+        .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        .collect()
 }
 pub(crate) fn index_block(cmd: &Command, col: bool) -> String {
+    let about = |c: &Command| c.get_about().map_or_else(String::new, ToString::to_string);
     let mut rows = Vec::new();
     for c in kids(cmd) {
         let (n, subs) = (c.get_name(), kids(c));
-        let lbl = match subs.as_slice() {
-            [] => format!("mo {n}"),
-            _ => n.into(),
+        let lbl = if subs.is_empty() {
+            format!("mo {n}")
+        } else {
+            n.into()
         };
         rows.push((n, lbl, about(c)));
         for s in subs {
@@ -203,18 +195,27 @@ pub(crate) fn index_block(cmd: &Command, col: bool) -> String {
         prev = Some(*g);
         let pad = " ".repeat(mw.saturating_sub(ui::width(l)));
         let (pre, body) = l.split_at(l.len() - l.trim_start().len());
-        let txt = ui::paint(body, Tone::Active, col);
-        let _ = writeln!(b, "{pre}{txt}{pad}  {d}");
+        let _ = writeln!(b, "{pre}{}{pad}  {d}", ui::paint(body, Tone::Active, col));
     }
     b
 }
 fn entries(cmd: &Command, path: &[String], inherited: bool) -> Vec<(String, String, &'static str)> {
     let subs = kids(cmd);
     if subs.is_empty() {
-        let u = usage_line(path, cmd, inherited);
-        return vec![(u, about(cmd), note(path).unwrap_or(""))];
+        let ab = cmd
+            .get_about()
+            .map_or_else(String::new, ToString::to_string);
+        return vec![(
+            usage_line(path, cmd, inherited),
+            ab,
+            note(path).unwrap_or(""),
+        )];
     }
-    let (prev, mut out) = (inherited || g_prev(cmd), Vec::new());
+    let prev = inherited
+        || cmd
+            .get_arguments()
+            .any(|a| a.get_long() == Some("preview") && a.is_global_set());
+    let mut out = Vec::new();
     for c in subs {
         let mut p = path.to_vec();
         p.push(c.get_name().into());

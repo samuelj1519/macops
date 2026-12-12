@@ -1,9 +1,8 @@
 //! `config` entry point: listing, detail view, preview, and handing the terminal to chezmoi.
-
 use crate::chezmoi::{self, AdapterError, DiffState, Entry, Kind, Session};
 use crate::cli::{self, ConfigCommand};
 use crate::dispatch::Operation;
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf1};
 use crate::native_app::execution::Launch;
 use crate::terminal::picker::{self, ActionItem, Flow};
 use crate::terminal::presentation::{PanelLine as Pl, tty};
@@ -13,7 +12,6 @@ use std::io::{self, IsTerminal as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::process::{Command, ExitCode, Stdio};
 use std::{cell::Cell, collections::BTreeMap, env, ffi::OsString, fs, path::Path};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verb {
     Show,
@@ -70,6 +68,13 @@ pub(crate) fn run(command: Option<&ConfigCommand>) -> io::Result<ExitCode> {
 pub(crate) fn open_range_settings(path: &Path) -> io::Result<ExitCode> {
     let (raw, ui) = (util::disp(path), tty());
     let ok = |e: &Entry| e.5 && e.4 == Kind::File && !e.7 && !e.6;
+    let msg = |m: String| {
+        if ui {
+            picker::message(&raw, &[m]).map(|()| ExitCode::FAILURE)
+        } else {
+            app::stop(&m)
+        }
+    };
     match Session::open().and_then(|s| Ok((s.open_path(&raw)?, s))) {
         Ok((mut es, _)) if es.len() == 1 && ok(&es[0]) && ui => {
             focus(&es.remove(0)).map(|_| ExitCode::SUCCESS)
@@ -78,11 +83,8 @@ pub(crate) fn open_range_settings(path: &Path) -> io::Result<ExitCode> {
             perform(&s, Verb::Show, &es.remove(0), false)
         }
         Err(e) if !ui => adapt(&e),
-        Err(e) => picker::message(&raw, &[chezmoi::error_reason(&e)]).map(|()| ExitCode::FAILURE),
-        Ok(_) if ui => {
-            picker::message(&raw, &[t("config.err.not_managed").into()]).map(|()| ExitCode::FAILURE)
-        }
-        Ok(_) => app::stop(t("config.err.not_managed")),
+        Err(e) => msg(chezmoi::error_reason(&e)),
+        Ok(_) => msg(t("config.err.not_managed").into()),
     }
 }
 fn browse() -> io::Result<ExitCode> {
@@ -170,10 +172,8 @@ fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
     let run_v = |tool, cmd: &mut Command, title| -> io::Result<()> {
         operation::native(tool)?;
         if let Err(err) = terminal::handoff(cmd, true) {
-            let m = tf(
-                "config.err.view_failed",
-                &[("title", title), ("err", &format!("{err:?}"))],
-            );
+            let es = format!("{err:?}");
+            let m = crate::i18n::tf2("config.err.view_failed", "title", title, "err", &es);
             return picker::message(title, &[m]);
         }
         operation::end_native_view()
@@ -247,10 +247,8 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
         hits.remove(0)
     } else if !ui {
         let list: Vec<_> = hits.iter().map(|x| x.1.as_str()).collect();
-        return app::stop_code(
-            3,
-            &tf1("config.err.ambiguous_list", "items", &list.join("\n")),
-        );
+        let items = list.join("\n");
+        return app::stop_code(3, &tf1("config.err.ambiguous_list", "items", &items));
     } else {
         let rows: Vec<_> = hits.iter().map(|x| vec![x.1.clone()]).collect();
         let hdr = [t("config.col.home_path")];
@@ -323,40 +321,41 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         Ok(false) => Err(t("config.err.plan_stale").into()),
         Err(err) => Err(chezmoi::error_reason(&err)),
     };
-    let pv_only = cli::preview_only(preview);
-    let snap_f = !pv_only && e.4 == Kind::File;
+    let (pv_only, is_f) = (cli::preview_only(preview), e.4 == Kind::File);
+    let snap_f = !pv_only && is_f;
+    let src_snap = |p: Option<&Path>| p.map(file_snap).transpose().map(Option::flatten);
     let before_local = snap_f
         .then(|| file_snap(&e.0))
         .transpose()
         .map(Option::flatten);
-    let src_snap = |p: Option<&Path>| p.map(file_snap).transpose().map(Option::flatten);
     let before_src = snap_f
         .then(|| src_snap(e.9.as_deref()))
         .transpose()
         .map(Option::flatten);
-    let before_dir =
-        (!pv_only && e.4 == Kind::Dir && verb == Verb::ReAdd).then(|| dir_snaps(ses, &e.0));
+    let before_dir = (!pv_only && !is_f && verb == Verb::ReAdd).then(|| dir_snaps(ses, &e.0));
     let (need_apply, before_diff) = (Cell::new(false), e.3);
     let read = || -> Result<(bool, String), String> {
         let er = |x| chezmoi::error_reason(&x);
         let s = Session::open().map_err(er)?;
-        util::ok_or(s.dest_dir() == e.scope(), t("config.err.plan_stale"))?;
+        util::ok_or(
+            s.dest_dir() == e.scope(),
+            t("config.err.dest_changed_readback"),
+        )?;
         let hits = s.open_path(&util::disp(&e.0)).map_err(er)?;
         let disp = e.1.as_str();
         let [fresh] = hits.as_slice() else {
             return Err(tf1("config.err.member_missing", "path", disp));
         };
         if verb == Verb::Forget {
-            let tag = [
-                t("config.status.forgotten"),
-                t("config.status.still_managed"),
-            ][usize::from(fresh.5)];
+            let tag = crate::i18n::pick(
+                fresh.5,
+                "config.status.forgotten",
+                "config.status.still_managed",
+            );
             return Ok((!fresh.5, format!("{tag} · {disp}")));
         }
-        util::ok_or(
-            fresh.5 && fresh.4 == e.4,
-            &tf1("config.err.member_changed", "path", disp),
-        )?;
+        let ch_err = tf1("config.err.member_changed", "path", disp);
+        util::ok_or(fresh.5 && fresh.4 == e.4, &ch_err)?;
         let cur = s.decorate(fresh).map_err(er)?;
         need_apply.set(cur.3.suggests_apply());
         let lbl = format!("{disp} · {}", cur.3.label());
@@ -390,20 +389,19 @@ fn suggest_apply(e: &Entry) -> io::Result<()> {
             .map_or_else(|| util::quote(&e.1), |r| format!("~/{}", util::quote(r)));
     let mo = format!("mo config apply {tgt}");
     let plain = || {
-        writeln!(
-            io::stdout(),
-            "{}",
-            tf("config.next.plain", &[("mo", &mo), ("cmd", &cmd)])
-        )
+        let m = crate::i18n::tf2("config.next.plain", "mo", &mo, "cmd", &cmd);
+        writeln!(io::stdout(), "{m}")
     };
     operation::suggestion(t("config.next.title"), None, &mo, &cmd, plain)
 }
 fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
     let ok = e.5 && e.4 == Kind::File && !e.7 && !e.6;
-    let diff = ((ok && !chezmoi::path_ok(&e.0)) || e.3 != DiffState::Pending)
-        .then(|| ses.diff_text(e))
-        .transpose()?
-        .unwrap_or_default();
+    let need_d = (ok && !chezmoi::path_ok(&e.0)) || e.3 != DiffState::Pending;
+    let diff = if need_d {
+        ses.diff_text(e)?
+    } else {
+        String::new()
+    };
     let k = &e.2;
     if cli::output_format() == operation::OutputFormat::Json {
         let acts: Vec<_> = actions_for(e).into_iter().map(|v| v.info().0).collect();
@@ -426,10 +424,11 @@ fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
         ls.extend(diff.lines().map(|l| Pl::Text(l.to_owned())));
     }
     ls.push(Pl::Section(t("config.section.actions")));
-    let acts = actions_for(e)
-        .into_iter()
-        .map(|v| Pl::Item(v.info().1.into()));
-    ls.extend(acts);
+    ls.extend(
+        actions_for(e)
+            .into_iter()
+            .map(|v| Pl::Item(v.info().1.into())),
+    );
     let ttl = tf1("config.title.detail", "path", &e.1);
     operation::panel(&ttl, &ls).map_err(|x| AdapterError::Text(x.to_string()))
 }

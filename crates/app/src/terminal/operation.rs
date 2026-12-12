@@ -1,16 +1,13 @@
 //! Inline operation transcript: single vertical rail and dividers, native subprocess owns the TTY, all output sanitized.
-
 use super::picker::return_from_result as ret_result;
 use super::presentation::{self as ui, PanelLine as Pl, Tone, paint};
 use crate::i18n::{self, t, tf1};
 use crate::output::sanitize;
 use std::io::{self, IsTerminal as _, Write};
 use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
-
 type Res = io::Result<()>;
 type Fields<'a> = &'a [(&'a str, String)];
 type JsonMap = serde_json::Map<String, serde_json::Value>;
-
 fn interactive() -> bool {
     io::stdout().is_terminal() && ui::tty() && ui::columns() >= 16
 }
@@ -47,13 +44,11 @@ impl OutputFormat {
     pub(crate) fn rows_keys(
         self,
         out: impl Write,
-        keys: &[&'static str],
+        ks: &[&'static str],
         rows: &[Vec<String>],
     ) -> Res {
-        let hdr: Vec<&str> = match self {
-            Self::Text => keys.iter().map(|&k| t(k)).collect(),
-            Self::Json | Self::Tsv => keys.iter().map(|&k| i18n::t_en(k)).collect(),
-        };
+        let f = if self == Self::Text { t } else { i18n::t_en };
+        let hdr: Vec<&str> = ks.iter().map(|&k| f(k)).collect();
         self.rows(out, &hdr, rows)
     }
     pub(crate) fn emit_keys(self, keys: &[&'static str], rows: &[Vec<String>]) -> io::Result<bool> {
@@ -171,26 +166,25 @@ pub(crate) fn native(tool: &str) -> Res {
     srule(&tf1("op.native_output", "tool", tool), Tone::Native, false)
 }
 pub(crate) fn end_native_view() -> Res {
-    if !interactive() {
-        return Ok(());
+    if interactive() {
+        writeln!(io::stdout())
+    } else {
+        Ok(())
     }
-    writeln!(io::stdout())
 }
 pub(crate) fn query_output(tool: &str, out: &std::process::Output) -> Res {
     let last = out.stderr.last().or_else(|| out.stdout.last());
     if last.is_some() {
-        srule(
-            &tf1("op.native_query_output", "tool", tool),
-            Tone::Native,
-            false,
-        )?;
+        let lbl = tf1("op.native_query_output", "tool", tool);
+        srule(&lbl, Tone::Native, false)?;
     }
     io::stdout().write_all(&out.stdout)?;
     io::stdout().flush()?;
     io::stderr().write_all(&out.stderr)?;
-    last.is_some_and(|&b| b != b'\n')
-        .then(end_native_view)
-        .unwrap_or(Ok(()))
+    if last.is_some_and(|&b| b != b'\n') {
+        return end_native_view();
+    }
+    Ok(())
 }
 fn msg(mut out: impl Write, line: &str, tone: Option<Tone>) -> Res {
     if interactive() {
@@ -208,19 +202,12 @@ fn headed(mut out: impl Write, title: &str, ht: Tone, line: &str, bt: Option<Ton
 pub(crate) fn status(st: ExitStatus) -> Res {
     let code = st.code().or_else(|| st.signal().map(|s| 128 + s));
     let warn = crate::util::interrupted(st) || code.is_none();
-    let tone = [
-        [Tone::Error, Tone::Warning][usize::from(warn)],
-        Tone::Success,
-    ][usize::from(st.success())];
+    let fail = [Tone::Error, Tone::Warning][usize::from(warn)];
+    let tone = [fail, Tone::Success][usize::from(st.success())];
     let unk = || t("op.exit_status_unknown").to_owned();
     let line = code.map_or_else(unk, |n| tf1("op.exit_status", "code", &n.to_string()));
-    headed(
-        io::stdout(),
-        t("op.result_heading"),
-        tone,
-        &line,
-        Some(tone),
-    )
+    let h = t("op.result_heading");
+    headed(io::stdout(), h, tone, &line, Some(tone))
 }
 pub(crate) fn unknown(out: impl Write, line: &str) -> Res {
     headed(
@@ -250,7 +237,6 @@ pub(crate) fn native_required(reason: &str, cmd: &str) -> Res {
     let (r, c) = (sanitize(reason, true), sanitize(cmd, false));
     writeln!(io::stderr(), "{r}\n{}\n{c}", t("op.native_command"))
 }
-
 #[cfg(test)]
 #[path = "../../tests/unit/operation.rs"]
 mod tests;

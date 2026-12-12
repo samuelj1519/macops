@@ -1,18 +1,14 @@
-use crate::cli::output_format;
-use crate::output;
 use crate::terminal::operation::{self as op, OutputFormat};
+use crate::{cli::output_format, output};
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::fs;
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
-
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::{ffi::OsStr, fs, process::ExitCode};
 #[cfg(test)]
 thread_local! {
     static TEST_LANG: Cell<Option<Lang>> = const { Cell::new(None) };
@@ -188,6 +184,12 @@ pub(crate) fn tf(key: &'static str, vars: &[(&str, &str)]) -> String {
 pub(crate) fn tf1(key: &'static str, name: &str, val: &str) -> String {
     t(key).replace(&format!("{{{name}}}"), val)
 }
+pub(crate) fn tf2(k: &'static str, a: &str, av: &str, b: &str, bv: &str) -> String {
+    tf(k, &[(a, av), (b, bv)])
+}
+pub(crate) fn pick(cond: bool, a: &'static str, b: &'static str) -> &'static str {
+    t([a, b][usize::from(cond)])
+}
 #[cfg(test)]
 pub(crate) fn raw_catalogs() -> (&'static str, &'static str) {
     (EN_RAW, ZH_RAW)
@@ -195,7 +197,6 @@ pub(crate) fn raw_catalogs() -> (&'static str, &'static str) {
 pub(crate) fn run(lang: Option<&str>, preview: bool) -> io::Result<ExitCode> {
     lang.map_or_else(show, |raw| set_config(raw, preview))
 }
-
 fn show() -> io::Result<ExitCode> {
     let (lang, src, path) = (current(), source(), config_path());
     let path_str = path.as_deref().map_or_else(String::new, crate::util::disp);
@@ -210,13 +211,16 @@ fn show() -> io::Result<ExitCode> {
             writeln!(io::stdout(), "{}\t{}\t{clean}", lang.code(), src.id())?;
         }
         OutputFormat::Text => {
-            let src_lbl = [
-                t("lang.src.default"),
-                t("lang.src.config"),
-                t("lang.src.env"),
-                t("lang.src.flag"),
-            ][src as usize];
-            let state = [t("lang.state.missing"), t("lang.state.exists")][usize::from(exists)];
+            let ks = [
+                "lang.src.default",
+                "lang.src.config",
+                "lang.src.env",
+                "lang.src.flag",
+            ];
+            let (src_lbl, state) = (
+                t(ks[src as usize]),
+                pick(exists, "lang.state.missing", "lang.state.exists"),
+            );
             let (mut out, clean) = (io::stdout(), output::sanitize(&path_str, false));
             writeln!(out, "{}  {}", t("lang.field.current"), lang.code())?;
             writeln!(out, "{}  {src_lbl}", t("lang.field.source"))?;
@@ -227,52 +231,51 @@ fn show() -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 fn check_no_symlink(path: &Path) -> Result<(), String> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        let p = output::sanitize(&crate::util::disp(path), false);
-        return Err(tf1("lang.err.symlink", "path", &p));
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let p = output::sanitize(&crate::util::disp(path), false);
+            Err(tf1("lang.err.symlink", "path", &p))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
     }
-    Ok(())
 }
 fn check_config_chain() -> Result<(PathBuf, PathBuf), String> {
     let no_h = || t("lang.err.no_home").to_owned();
-    let target =
-        if let Some(xdg) = crate::util::env_path("XDG_CONFIG_HOME").filter(|p| p.is_absolute()) {
-            check_no_symlink(&xdg)?;
-            let anc = xdg
-                .ancestors()
-                .find(|a| a.symlink_metadata().is_ok())
-                .ok_or_else(no_h)?;
-            let base = anc.canonicalize().map_err(|e| e.to_string())?;
-            let path = base
-                .join(xdg.strip_prefix(anc).unwrap_or(Path::new("")))
-                .join("macops/config.toml");
-            crate::dispatch::path_chain(&base, &path)?;
-            path
-        } else {
-            let home = crate::dispatch::home()?;
-            let path = home.path.join(".config/macops/config.toml");
-            crate::dispatch::path_chain(&home.path, &path)?;
-            path
-        };
-    Ok((
-        target.clone(),
-        target.parent().map(Path::to_path_buf).ok_or_else(no_h)?,
-    ))
-}
-fn is_lang_key_line(trimmed: &str) -> bool {
-    let Some((lhs, _)) = trimmed.split_once('=') else {
-        return false;
+    let xdg = crate::util::env_path("XDG_CONFIG_HOME").filter(|p| p.is_absolute());
+    let target = if let Some(xdg) = xdg {
+        let mut cur = PathBuf::new();
+        for comp in xdg.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    let p = output::sanitize(&crate::util::disp(&xdg), false);
+                    return Err(tf1("lang.err.symlink", "path", &p));
+                }
+                std::path::Component::CurDir => continue,
+                _ => cur.push(comp),
+            }
+            if cur != Path::new("/") && !matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                check_no_symlink(&cur)?;
+            }
+        }
+        let anc = xdg
+            .ancestors()
+            .find(|a| a.symlink_metadata().is_ok())
+            .ok_or_else(no_h)?;
+        let base = anc.canonicalize().map_err(|e| e.to_string())?;
+        let rel = xdg.strip_prefix(anc).unwrap_or(Path::new(""));
+        let path = base.join(rel).join("macops/config.toml");
+        crate::dispatch::path_chain(&base, &path)?;
+        path
+    } else {
+        let home = crate::dispatch::home()?;
+        let path = home.path.join(".config/macops/config.toml");
+        crate::dispatch::path_chain(&home.path, &path)?;
+        path
     };
-    let lhs = lhs.trim();
-    !lhs.is_empty()
-        && toml::from_str::<toml::Table>(&format!("{lhs} = 0"))
-            .is_ok_and(|t| t.len() == 1 && t.contains_key("lang"))
-}
-fn multiline_delim(val: &str) -> Option<&'static str> {
-    let v = val.trim_start();
-    ["\"\"\"", "'''"]
-        .into_iter()
-        .find(|&d| v.strip_prefix(d).is_some_and(|r| !r.contains(d)))
+    let par = target.parent().map(Path::to_path_buf).ok_or_else(no_h)?;
+    Ok((target, par))
 }
 fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
     let entry = format!("lang = \"{}\"", lang.code());
@@ -282,8 +285,16 @@ fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
     let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let pe = |e: toml::de::Error| tf1("lang.err.parse", "err", &e.to_string());
     let _: toml::Table = toml::from_str(&raw).map_err(pe)?;
-    let (mut out, mut replaced, mut in_section, mut skip_delim) =
-        (Vec::new(), false, false, None::<&'static str>);
+    let is_lang = |s: &str| {
+        let Some((lhs, _)) = s.split_once('=') else {
+            return false;
+        };
+        let lhs = lhs.trim();
+        !lhs.is_empty()
+            && toml::from_str::<toml::Table>(&format!("{lhs} = 0"))
+                .is_ok_and(|t| t.len() == 1 && t.contains_key("lang"))
+    };
+    let (mut out, mut replaced, mut in_section, mut skip_delim) = (Vec::new(), false, false, None);
     for line in raw.lines() {
         if let Some(d) = skip_delim {
             if line.contains(d) {
@@ -295,10 +306,11 @@ fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
         if trimmed.starts_with('[') {
             in_section = true;
         }
-        if !in_section && !replaced && is_lang_key_line(trimmed) {
-            skip_delim = trimmed
-                .split_once('=')
-                .and_then(|(_, r)| multiline_delim(r));
+        if !in_section && !replaced && is_lang(trimmed) {
+            let rhs = trimmed.split_once('=').map_or("", |(_, r)| r.trim_start());
+            skip_delim = ["\"\"\"", "'''"]
+                .into_iter()
+                .find(|&d| rhs.strip_prefix(d).is_some_and(|r| !r.contains(d)));
             out.push(entry.clone());
             replaced = true;
         } else {
@@ -315,17 +327,14 @@ fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
     }
     Ok(candidate)
 }
-
 fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
     let fail = |c: u8, m: &str| {
         op::error(m)?;
         Ok(ExitCode::from(c))
     };
     let Some(lang) = Lang::parse(raw) else {
-        return fail(
-            2,
-            &tf1("lang.err.invalid", "value", &output::sanitize(raw, false)),
-        );
+        let s = output::sanitize(raw, false);
+        return fail(2, &tf1("lang.err.invalid", "value", &s));
     };
     let (path, parent) = match check_config_chain() {
         Ok(v) => v,
@@ -341,11 +350,8 @@ fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
             let doc = json!({"action": "lang_set", "preview": true, "path": disp, "lang": lang.code(), "content": content});
             return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
         }
-        writeln!(
-            io::stdout(),
-            "{}",
-            tf("lang.preview", &[("path", &disp), ("lang", lang.code())])
-        )?;
+        let msg = tf("lang.preview", &[("path", &disp), ("lang", lang.code())]);
+        writeln!(io::stdout(), "{msg}")?;
         write!(io::stdout(), "{content}")?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -353,14 +359,11 @@ fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
     let tmp = parent.join(format!(".config.toml.{}.tmp", std::process::id()));
     fs::write(&tmp, &content)?;
     fs::rename(&tmp, &path)?;
-    if source() != Source::Flag {
+    if !matches!(source(), Source::Flag | Source::Env) {
         set(lang);
         SOURCE.store(Source::Config as u8, Ordering::Relaxed);
     }
-    writeln!(
-        io::stdout(),
-        "{}",
-        tf("lang.updated", &[("lang", lang.code()), ("path", &disp)])
-    )?;
+    let msg = tf("lang.updated", &[("lang", lang.code()), ("path", &disp)]);
+    writeln!(io::stdout(), "{msg}")?;
     Ok(ExitCode::SUCCESS)
 }

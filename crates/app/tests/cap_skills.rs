@@ -2258,3 +2258,289 @@ fn round3_p1_9_p2_15_vercel_recheck_collision_and_gh_member_swap() -> io::Result
     );
     Ok(())
 }
+
+#[test]
+fn round4_p1_3_4_9_gh_manual_skill_doctor_case_symlink_and_pack_unverified_project()
+-> io::Result<()> {
+    let fixture = Fixture::new()?;
+    // P1 #3: `gh skill list` returns BOTH a sourced gh skill AND a manual/Vercel skill with `"sourceURL":""`.
+    fixture.skill("manual")?;
+    fixture.skill("gh-one")?;
+    let gh_json = format!(
+        r#"[{{"skillName":"gh-one","sourceURL":"https://github.com/owner/ghpack","version":"v1","path":"{}"}},{{"skillName":"manual","sourceURL":"","version":"","path":"{}"}}]"#,
+        fixture.home().join(".agents/skills/gh-one").display(),
+        fixture.home().join(".agents/skills/manual").display()
+    );
+    fs::write(fixture.home().join("gh-list.json"), &gh_json)?;
+    fixture.script(
+        "gh",
+        "#!/bin/sh\ncase \"$2\" in\nlist) cat \"$HOME/gh-list.json\" ;;\ninstall) if [ \"$4\" = \"--help\" ]; then printf 'gh-one\\tdesc\\n'; else exit 0; fi ;;\n*) exit 0 ;;\nesac\n",
+    )?;
+    let ls = fixture.mo(&["skill", "ls", "--scope", "user", "--json"])?;
+    assert!(ls.status.success(), "{}", text(&ls));
+    let jls: serde_json::Value = serde_json::from_slice(&ls.stdout).map_err(io::Error::other)?;
+    assert!(jls.as_array().is_some_and(|a| a.len() == 2), "{jls}");
+    let pls = fixture.mo(&["pack", "ls", "--scope", "user"])?;
+    assert!(
+        pls.status.success() && text(&pls).contains("owner/ghpack"),
+        "{}",
+        text(&pls)
+    );
+
+    // P1 #4: case-variant chezmoi-managed dangling symlink (`Kept` vs `kept`) preserved by `doctor --fix`,
+    // while unrelated dangling symlink `stray` is cleaned.
+    let sk_dir = fixture.home().join(".agents/skills");
+    let cz_link = sk_dir.join("Kept");
+    let stray = sk_dir.join("stray");
+    symlink(fixture.home().join("missing-a"), &cz_link)?;
+    symlink(fixture.home().join("missing-b"), &stray)?;
+    let cz_src = fixture.home().join("cz-src");
+    fs::create_dir_all(&cz_src)?;
+    fixture.script(
+        "chezmoi",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *source-path*) printf '%s\\n' '{}' ;;\n  *target-path*) printf '%s\\n' '{}' ;;\n  *managed*) printf '%s\\0' '{}' ;;\nesac\nexit 0\n",
+            cz_src.display(),
+            fixture.home().display(),
+            sk_dir.join("kept").display()
+        ),
+    )?;
+    let doc = fixture.mo(&["skill", "doctor", "--fix"])?;
+    assert!(doc.status.success(), "{}", text(&doc));
+    assert!(
+        cz_link.symlink_metadata().is_ok(),
+        "case-variant chezmoi link must stay"
+    );
+    assert!(
+        stray.symlink_metadata().is_err(),
+        "unmanaged dangling link must be cleaned"
+    );
+
+    // P1 #9: `pack uninstall owner/pack` with user pack present AND unverified project `demo/SKILL.md`
+    // (project lockfile deleted) MUST refuse with exit 4 and 0 writes; explicit `--scope user` succeeds.
+    fixture.skill("demo")?;
+    fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+    let proj = fixture.0.join("proj-r4");
+    fs::create_dir_all(proj.join(".agents/skills/demo"))?;
+    fs::write(
+        proj.join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n",
+    )?;
+    let gi = Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&proj)
+        .status()?;
+    assert!(gi.success());
+    let blk = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap_or(""),
+        "pack",
+        "uninstall",
+        "owner/pack",
+        "--manager",
+        "skills",
+    ])?;
+    assert_eq!(blk.status.code(), Some(4), "{}", text(&blk));
+    assert!(!fixture.home().join("npx.log").exists());
+    let ok = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap_or(""),
+        "pack",
+        "uninstall",
+        "owner/pack",
+        "--manager",
+        "skills",
+        "--scope",
+        "user",
+        "--preview",
+    ])?;
+    assert!(ok.status.success(), "{}", text(&ok));
+    Ok(())
+}
+
+#[test]
+fn round4_p1_10_vercel_pack_upgrade_pty_collision_and_symlink_kills_mutation2() -> io::Result<()> {
+    // Runs real PTY `pack upgrade owner/pack --scope user --manager skills`, mutating lockfile/root
+    // AFTER the selection screen opens and BEFORE Enter confirms, killing Mutation 2.
+    let run_case = |case: &str| -> io::Result<(i32, bool, String)> {
+        let fixture = Fixture::new()?;
+        fixture.skill("demo")?;
+        fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+        fixture.script(
+            "npx",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/npx.log\"\nexit 0\n",
+        )?;
+        let py = r#"
+import json, os, pty, select, shutil, subprocess, sys, time
+mo, home, path, case = sys.argv[1:]
+lock = os.path.join(home, ".agents/.skill-lock.json")
+sk = os.path.join(home, ".agents/skills")
+m, s = pty.openpty()
+env = {"HOME": home, "PATH": path, "TERM": "xterm-256color", "NO_COLOR": "1"}
+p = subprocess.Popen([mo, "pack", "upgrade", "owner/pack", "--scope", "user", "--manager", "skills"], cwd=home, stdin=s, stdout=s, stderr=s, env=env)
+os.close(s)
+buf, mutated, sent = bytearray(), False, False
+end = time.monotonic() + 8
+while time.monotonic() < end and p.poll() is None:
+    if select.select([m], [], [], 0.1)[0]:
+        try:
+            c = os.read(m, 4096)
+            if not c: break
+            buf.extend(c)
+        except OSError: break
+    if not mutated and b"owner/pack" in buf:
+        if case == "member-collision":
+            open(lock, "w").write(json.dumps({"version":3,"skills":{"demo":{"source":"owner/pack"},"Demo":{"source":"other/pack"}}}))
+        elif case == "new-peer-collision":
+            open(lock, "w").write(json.dumps({"version":3,"skills":{"demo":{"source":"owner/pack"},"peer":{"source":"owner/pack"},"Peer":{"source":"other/pack"}}}))
+        elif case == "member-symlink":
+            shutil.rmtree(os.path.join(sk, "demo"))
+            os.symlink(os.path.join(home, "elsewhere"), os.path.join(sk, "demo"))
+        elif case == "unrelated-ok":
+            open(lock, "w").write(json.dumps({"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":"other/other"}}}))
+        mutated = True
+        os.write(m, b"\r")
+        sent = True
+    elif sent:
+        try: os.write(m, b"\r")
+        except OSError: pass
+rc = p.wait(timeout=3); os.close(m); sys.stdout.buffer.write(buf); sys.exit(rc)
+"#;
+        let path = format!("{}:/usr/bin:/bin", fixture.0.join("bin").display());
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                py,
+                env!("CARGO_BIN_EXE_macops"),
+                fixture.home().to_str().unwrap_or(""),
+                &path,
+                case,
+            ])
+            .output()?;
+        Ok((
+            out.status.code().unwrap_or(-1),
+            fixture.home().join("npx.log").exists(),
+            text(&out),
+        ))
+    };
+
+    for bad in ["member-collision", "new-peer-collision", "member-symlink"] {
+        let (code, wrote, out) = run_case(bad)?;
+        assert_eq!(code, 4, "{bad} must exit 4:\n{out}");
+        assert!(!wrote, "{bad} must execute 0 writes:\n{out}");
+    }
+    let (ok_code, ok_wrote, ok_out) = run_case("unrelated-ok")?;
+    assert_eq!(ok_code, 0, "unrelated-ok must succeed:\n{ok_out}");
+    assert!(ok_wrote, "unrelated-ok must run native upgrade:\n{ok_out}");
+    Ok(())
+}
+
+#[test]
+fn round4_p1_11_p2_19_skill_install_collision_disk_manager_claude_proj_and_doctor_include()
+-> io::Result<()> {
+    let fixture = Fixture::new()?;
+    // P1 #11 (shared): pre-existing `demo`/`Demo` collision refuses `skill install` with 0 writes (exit 4).
+    fixture.lock(
+        r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"Demo":{"source":"other/pack"}}}"#,
+    )?;
+    let pre = fixture.mo(&[
+        "skill",
+        "install",
+        "demo",
+        "--source",
+        "owner/pack",
+        "--scope",
+        "user",
+    ])?;
+    assert_eq!(pre.status.code(), Some(4), "{}", text(&pre));
+    assert!(!fixture.home().join("npx.log").exists());
+
+    // P1 #11 (shared readback): post-write `demo`/`Demo` collision exits 5 (never `Verified 2`).
+    fixture.lock(r#"{"version":3,"skills":{}}"#)?;
+    fixture.script(
+        "npx",
+        "#!/bin/sh\nmkdir -p \"$HOME/.agents/skills/demo\"\nprintf '%s\\n' '---' 'name: demo' '---' > \"$HOME/.agents/skills/demo/SKILL.md\"\nprintf '{\"version\":3,\"skills\":{\"demo\":{\"source\":\"owner/pack\"},\"Demo\":{\"source\":\"other/pack\"}}}' > \"$HOME/.agents/.skill-lock.json\"\nexit 0\n",
+    )?;
+    let post = fixture.mo(&[
+        "skill",
+        "install",
+        "demo",
+        "--source",
+        "owner/pack",
+        "--scope",
+        "user",
+    ])?;
+    assert_eq!(post.status.code(), Some(5), "{}", text(&post));
+    assert!(!text(&post).contains("Verified 2"), "{}", text(&post));
+
+    // P2 #19a: `skill ls --json` emits round-trippable `"disk"` manager for unmanaged disk skills.
+    fixture.lock(r#"{"version":3,"skills":{}}"#)?;
+    fixture.skill("manual")?;
+    let ls = fixture.mo(&["skill", "ls", "--scope", "user", "--json"])?;
+    let jls: serde_json::Value = serde_json::from_slice(&ls.stdout).map_err(io::Error::other)?;
+    let row = jls
+        .as_array()
+        .and_then(|a| a.iter().find(|r| r["Skill"] == "manual"))
+        .unwrap();
+    assert_eq!(row["Channel"], "disk", "{jls}");
+    let sh_disk = fixture.mo(&[
+        "skill",
+        "show",
+        "manual",
+        "--manager",
+        "disk",
+        "--scope",
+        "user",
+    ])?;
+    assert!(sh_disk.status.success(), "{}", text(&sh_disk));
+
+    // P2 #19b: project `.claude/settings.json` override & dangling link visible even when `~/.claude` does NOT exist.
+    let _ = fs::remove_dir_all(fixture.home().join(".claude"));
+    let proj = fixture.0.join("proj-cl");
+    fs::create_dir_all(proj.join(".agents/skills/demo"))?;
+    fs::write(
+        proj.join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n",
+    )?;
+    fs::create_dir_all(proj.join(".claude/skills"))?;
+    fs::write(
+        proj.join(".claude/settings.json"),
+        r#"{"skillOverrides":{"demo":"off"}}"#,
+    )?;
+    symlink(
+        proj.join("missing-target"),
+        proj.join(".claude/skills/demo"),
+    )?;
+    let gi = Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&proj)
+        .status()?;
+    assert!(gi.success());
+    let sh_cl = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap_or(""),
+        "skill",
+        "show",
+        "demo",
+        "--scope",
+        "project",
+    ])?;
+    let cl_out = text(&sh_cl);
+    assert!(
+        sh_cl.status.success() && cl_out.contains("demo = off") && cl_out.contains("dangling"),
+        "{cl_out}"
+    );
+
+    // P2 #19c: `skill doctor --fix` emits unverified diagnostic & exits 5 when project `.git/config` has `[include]`.
+    fs::write(proj.join(".git/config"), "[include]\n\tpath = extra\n")?;
+    let doc = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap_or(""),
+        "skill",
+        "doctor",
+        "--fix",
+    ])?;
+    assert_eq!(doc.status.code(), Some(5), "{}", text(&doc));
+    assert!(text(&doc).contains("Unverified"), "{}", text(&doc));
+    Ok(())
+}

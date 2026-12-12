@@ -613,3 +613,105 @@ esac
         text(&wiped)
     );
 }
+
+#[test]
+fn round4_p1_5_p2_22_global_unuse_excludes_project_symlink_and_exit_codes() {
+    let env = TestEnv::new("mise-r4-global");
+    let proj = env.root.join("proj");
+    let cfg_dir = env.home.join(".config/mise");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let global_cfg = cfg_dir.join("config.toml");
+    let unused_global = cfg_dir.join("never-loaded.toml");
+    let proj_link = proj.join("mise.toml");
+    fs::write(&global_cfg, "[tools]\nnode = \"20.1.0\"\n").unwrap();
+    fs::write(&unused_global, "[tools]\nnode = \"22.14.0\"\n").unwrap();
+    symlink(&unused_global, &proj_link).unwrap();
+    let log = env.root.join("mise-writes.log");
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+  *"--cd {proj}"*"config ls --json"*)
+    printf '[{{"path":"{pl}","tools":["node"],"override":false}},{{"path":"{gc}","tools":["node"],"override":false}}]\n' ;;
+  *"config ls --json"*)
+    printf '[{{"path":"{gc}","tools":["node"],"override":false}}]\n' ;;
+  *"ls --current --json node"*) printf '[]\n' ;;
+  *"unuse"*) printf '%s\n' "$*" >> '{log}'; exit 0 ;;
+  *) exit 2 ;;
+esac
+"#,
+            proj = proj.display(),
+            pl = proj_link.display(),
+            gc = global_cfg.display(),
+            log = log.display(),
+        ),
+    );
+    let run = |args: &[&str]| {
+        env.mo()
+            .env("MISE_CONFIG_DIR", &cfg_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P1 #5: `app unuse --scope global --id node@22.14.0 --project-dir proj` MUST NOT treat
+    // project symlink into `$MISE_CONFIG_DIR/never-loaded.toml` as a global config (0 writes, file intact).
+    let denied = run(&[
+        "--project-dir",
+        proj.to_str().unwrap(),
+        "app",
+        "unuse",
+        "--manager",
+        "mise",
+        "--scope",
+        "global",
+        "--id",
+        "node@22.14.0",
+    ]);
+    assert_eq!(denied.status.code(), Some(4), "{}", text(&denied));
+    assert!(!log.exists(), "must execute 0 writes");
+    assert_eq!(
+        fs::read_to_string(&unused_global).unwrap(),
+        "[tools]\nnode = \"22.14.0\"\n"
+    );
+
+    // P2 #22a: multi-alias refusal exits 4 (not 1).
+    fs::write(
+        &global_cfg,
+        "[tools]\nnode = \"20.1.0\"\nnodejs = \"22.14.0\"\n",
+    )
+    .unwrap();
+    let multi = run(&[
+        "app",
+        "unuse",
+        "--manager",
+        "mise",
+        "--scope",
+        "global",
+        "--id",
+        "node@20.1.0",
+    ]);
+    assert_eq!(multi.status.code(), Some(4), "{}", text(&multi));
+    assert!(!log.exists());
+
+    // P2 #22b: missing `mise` binary exits 6 (not 1).
+    let miss = std::process::Command::new(env!("CARGO_BIN_EXE_macops"))
+        .env("HOME", &env.home)
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--scope",
+            "global",
+            "--id",
+            "node@20.1.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(6), "{}", text(&miss));
+}

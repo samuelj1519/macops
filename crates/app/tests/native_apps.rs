@@ -783,3 +783,251 @@ fn round3_p1_13_brew_install_rejects_cross_tap_receipt_on_readback() {
         text(&out)
     );
 }
+
+#[test]
+fn round4_p1_2_6_p2_17_user_agent_collision_mise_link_and_standalone_list() {
+    let env = TestEnv::new("apps-r4-am");
+    let (brew_prefix, _, _, base_path) = seed_brew_and_node_stubs(&env);
+    let mise_data = env.root.join("mise-data");
+    let mise_log = env.root.join("mise-writes.log");
+    let brew_log = env.root.join("brew-writes.log");
+    env.write_exec(
+        "brew/bin/brew",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            brew_log.display()
+        ),
+    );
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *\" config ls \"*) printf '[]\\n' ;; *\" ls --current \"*) printf '[]\\n' ;; *\" ls \"*) printf '{{}}\\n' ;; *) printf '%s\\n' \"$*\" >> '{}'; exit 0 ;; esac\n",
+            mise_log.display()
+        ),
+    );
+    // Seed Homebrew `codex` + `node`, mise standalone `aqua:openai/codex@0.20.0`,
+    // mise external symlink `installs/node/22.14.0`, and UserAgent `mise_id="codex"`.
+    let cellar = brew_prefix.join("Cellar");
+    for (pkg, ver) in [("codex", "1.0"), ("node", "20.1.0")] {
+        fs::create_dir_all(cellar.join(format!("{pkg}/{ver}"))).unwrap();
+        fs::write(
+            cellar.join(format!("{pkg}/{ver}/INSTALL_RECEIPT.json")),
+            r#"{"source":{"tap":"homebrew/core"}}"#,
+        )
+        .unwrap();
+    }
+    env.write_exec(
+        "mise-data/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let ext_node = env.root.join("ext-node");
+    fs::create_dir_all(ext_node.join("bin")).unwrap();
+    fs::create_dir_all(mise_data.join("installs/node")).unwrap();
+    symlink(&ext_node, mise_data.join("installs/node/22.14.0")).unwrap();
+    let cfg_dir = env.root.join("xdg/config/mo");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("agents.json"),
+        r#"{"schema_version":1,"agents":[{"name":"MyCodex","executable":"mycodex","mise_id":"codex"}]}"#,
+    )
+    .unwrap();
+    let path = format!("{}:{base_path}", env.bin.display());
+    let run = |args: &[&str]| {
+        env.mo()
+            .env("PATH", &path)
+            .env("MISE_DATA_DIR", &mise_data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P1 #2: bare `codex` collides across UserAgent + BuiltinAgent + Homebrew -> exit 3, 0 writes;
+    // exact `homebrew/core/codex` still resolves to Homebrew.
+    for sub in ["show", "upgrade", "uninstall"] {
+        let out = run(&["app", sub, "--id", "codex"]);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "app {sub} codex:\n{}",
+            text(&out)
+        );
+    }
+    assert!(!brew_log.exists() && !mise_log.exists());
+    let brew_exact = run(&["app", "show", "--id", "homebrew/core/codex"]);
+    assert!(brew_exact.status.success(), "{}", text(&brew_exact));
+
+    // P1 #6a: external `mise link` node symlink is listed by `app ls --manager mise --json`
+    // and blocks bare `app uninstall --id node` (exit 3, 0 brew writes).
+    let mise_ls = run(&["app", "ls", "--manager", "mise", "--json"]);
+    assert!(mise_ls.status.success(), "{}", text(&mise_ls));
+    let jls: serde_json::Value = serde_json::from_str(&stdout(&mise_ls)).unwrap();
+    let arr = jls.as_array().unwrap();
+    assert!(arr.iter().any(|r| r["ID"] == "node@22.14.0"), "{jls}");
+    // P2 #17a: `app ls --manager mise --json` also includes standalone agent `aqua:openai/codex@0.20.0`.
+    assert!(
+        arr.iter().any(|r| r["ID"] == "aqua:openai/codex@0.20.0"),
+        "{jls}"
+    );
+    let ls_id = run(&["app", "ls", "--id", "aqua:openai/codex", "--json"]);
+    let jid: serde_json::Value = serde_json::from_str(&stdout(&ls_id)).unwrap();
+    assert!(
+        jid.is_array() && jid[0]["ID"] == "aqua:openai/codex@0.20.0",
+        "{jid}"
+    );
+    let bare_node = run(&["app", "uninstall", "--id", "node"]);
+    assert_eq!(bare_node.status.code(), Some(3), "{}", text(&bare_node));
+    assert!(!brew_log.exists() && !mise_log.exists());
+}
+
+#[test]
+fn round4_p1_6b_12_p2_22_agent_chmod_nlink_node_exact_ver_and_missing_bin() {
+    let env = TestEnv::new("apps-r4-ver");
+    let (_, _, _, base_path) = seed_brew_and_node_stubs(&env);
+    let mise_data = env.root.join("mise-data");
+    let codex_bin = env.write_exec(
+        "mise-data/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let hardlink = env.root.join("codex-hardlink");
+    let mode = env.root.join("rm.mode");
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            r#"#!/bin/sh
+m=$(cat '{m}')
+if [ "$m" = chmod ]; then chmod 644 '{cb}'; else ln '{cb}' '{hl}'; fi
+exit 0
+"#,
+            m = mode.display(),
+            cb = codex_bin.display(),
+            hl = hardlink.display(),
+        ),
+    );
+    let path = format!("{}:{base_path}", env.bin.display());
+    let run = |args: &[&str]| {
+        env.mo()
+            .env("PATH", &path)
+            .env("MISE_DATA_DIR", &mise_data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P1 #6b: Agent binary chmod 0644 or extra hardlink (`nlink=2`) during uninstall -> exits 5 (never `none`).
+    fs::write(&mode, "chmod").unwrap();
+    let r_ch = run(&["agent", "uninstall", "--id", "aqua:openai/codex@0.20.0"]);
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(r_ch.status.code(), Some(5), "{}", text(&r_ch));
+    assert!(
+        !text(&r_ch).contains("change observed · none"),
+        "{}",
+        text(&r_ch)
+    );
+
+    fs::write(&mode, "hardlink").unwrap();
+    let r_hl = run(&["agent", "uninstall", "--id", "aqua:openai/codex@0.20.0"]);
+    let _ = fs::remove_file(&hardlink);
+    assert_eq!(r_hl.status.code(), Some(5), "{}", text(&r_hl));
+}
+
+#[test]
+fn round4_p1_12_p2_22_node_exact_ver_readback_and_missing_binaries() {
+    let env = TestEnv::new("apps-r4-npm");
+    let mise_data = env.root.join("mise-data");
+    env.write_exec(
+        "mise-data/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    // P1 #12: `app install --manager npm --id demo@1.2.3` where stub installs `9.9.9` exits 5
+    // mentioning both `1.2.3` and `9.9.9`; exact `1.2.3` exits 0; range `demo@^1.0.0` exits 0.
+    let npm_pre = env.root.join("npm-pre");
+    fs::create_dir_all(npm_pre.join("lib/node_modules")).unwrap();
+    fs::create_dir_all(npm_pre.join("bin")).unwrap();
+    let ver_file = env.root.join("npm.ver");
+    env.write_exec(
+        "npm-stub/bin/node",
+        &format!(
+            r#"#!/bin/sh
+v=$(cat '{vf}')
+mkdir -p '{pre}/lib/node_modules/demo'
+printf '{{"name":"demo","version":"%s"}}' "$v" > '{pre}/lib/node_modules/demo/package.json'
+exit 0
+"#,
+            vf = ver_file.display(),
+            pre = npm_pre.display(),
+        ),
+    );
+    fs::create_dir_all(env.root.join("npm-stub/lib/node_modules/npm/bin")).unwrap();
+    let cli = env
+        .root
+        .join("npm-stub/lib/node_modules/npm/bin/npm-cli.js");
+    fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&cli, env.root.join("npm-stub/bin/npm")).unwrap();
+    let npath = format!("{}:/usr/bin:/bin", env.root.join("npm-stub/bin").display());
+    let run_npm = |id: &str| {
+        env.mo()
+            .env("PATH", &npath)
+            .env("npm_config_prefix", &npm_pre)
+            .args([
+                "app",
+                "install",
+                "--manager",
+                "npm",
+                "--id",
+                id,
+                "--scope",
+                npm_pre.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    };
+    fs::write(&ver_file, "9.9.9").unwrap();
+    let mis = run_npm("demo@1.2.3");
+    assert_eq!(mis.status.code(), Some(5), "{}", text(&mis));
+    assert!(
+        text(&mis).contains("1.2.3") && text(&mis).contains("9.9.9"),
+        "{}",
+        text(&mis)
+    );
+    fs::remove_dir_all(npm_pre.join("lib/node_modules/demo")).unwrap();
+    let rng = run_npm("demo@^1.0.0");
+    assert!(rng.status.success(), "{}", text(&rng));
+    fs::remove_dir_all(npm_pre.join("lib/node_modules/demo")).unwrap();
+    fs::write(&ver_file, "1.2.3").unwrap();
+    let exact = run_npm("demo@1.2.3");
+    assert!(exact.status.success(), "{}", text(&exact));
+
+    // P2 #22: missing `npm` or `mise` exits 6.
+    let miss_npm = std::process::Command::new(env!("CARGO_BIN_EXE_macops"))
+        .env("HOME", &env.home)
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "app",
+            "install",
+            "--manager",
+            "npm",
+            "--id",
+            "demo",
+            "--scope",
+            npm_pre.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss_npm.status.code(), Some(6), "{}", text(&miss_npm));
+    let miss_mise = std::process::Command::new(env!("CARGO_BIN_EXE_macops"))
+        .env("HOME", &env.home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("MISE_DATA_DIR", &mise_data)
+        .args([
+            "app",
+            "uninstall",
+            "--manager",
+            "mise",
+            "--id",
+            "aqua:openai/codex@0.20.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss_mise.status.code(), Some(6), "{}", text(&miss_mise));
+}

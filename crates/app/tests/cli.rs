@@ -373,6 +373,55 @@ fn round3_p2_22_lang_config_symlink_chain_and_flag_output_lang() {
 }
 
 #[test]
+fn round4_p2_20_xdg_ancestor_symlink_and_mo_lang_env_output() {
+    use std::os::unix::fs::symlink;
+    let env = TestEnv::new("cli-r4-lang");
+    let target = env.root.join("real-target");
+    let sym_base = env.root.join("sym-base");
+    std::fs::create_dir_all(&target).unwrap();
+    symlink(&target, &sym_base).unwrap();
+
+    // 1. Existing child under symlinked XDG_CONFIG_HOME ancestor -> refused (exit 4, 0 writes).
+    let existing = sym_base.join("child-exists");
+    std::fs::create_dir_all(target.join("child-exists")).unwrap();
+    let r1 = env
+        .mo()
+        .env("XDG_CONFIG_HOME", &existing)
+        .args(["lang", "zh"])
+        .output()
+        .unwrap();
+    assert_eq!(r1.status.code(), Some(4), "{}", text(&r1));
+    assert!(!target.join("child-exists/macops/config.toml").exists());
+
+    // 2. Non-existent child under symlinked XDG_CONFIG_HOME ancestor -> refused (exit 4, 0 writes).
+    let missing = sym_base.join("child-missing");
+    let r2 = env
+        .mo()
+        .env("XDG_CONFIG_HOME", &missing)
+        .args(["lang", "zh"])
+        .output()
+        .unwrap();
+    assert_eq!(r2.status.code(), Some(4), "{}", text(&r2));
+    assert!(!target.join("child-missing").exists());
+
+    // 3. `MO_LANG=en mo lang zh` persists `zh-CN` while keeping output in English.
+    let r3 = env
+        .mo()
+        .env("MO_LANG", "en")
+        .args(["lang", "zh"])
+        .output()
+        .unwrap();
+    assert!(r3.status.success(), "{}", text(&r3));
+    let out = stdout(&r3);
+    assert!(
+        out.contains("Language set to") && !out.contains("语言已设为"),
+        "MO_LANG=en must govern output:\n{out}"
+    );
+    let saved = std::fs::read_to_string(env.root.join("xdg/config/macops/config.toml")).unwrap();
+    assert!(saved.contains("zh-CN"), "must persist zh-CN:\n{saved}");
+}
+
+#[test]
 #[ignore = "native"]
 fn interactive_main_menu_opens_and_cancels_in_real_pty() {
     let env = TestEnv::new("cli-pty");

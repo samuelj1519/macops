@@ -3,17 +3,15 @@ use super::execution::{
 };
 use super::{Action, Kind, Manager, Record, Result, Scope, Snapshot, ensure, is_exec, leaf};
 use super::{path_text, plain_component, read_json, strict_child};
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf1};
 use crate::{object::ObjectKey, util};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::{env, ffi::OsStr};
-
 const SAFE_KEYS: &str = "registry cache loglevel logs-dir logs-max update-notifier userconfig \
     ignore-scripts strict-ssl fund audit color progress offline prefix globalconfig";
 const PNPM_KEYS: &str = "global-dir global-bin-dir store-dir globalDir globalBinDir storeDir";
-
 pub(super) fn npm(entry: &Path, ws: &Workspace) -> Result<Snapshot> {
     let cli = entry.canonicalize().map_err(|e| e.to_string())?;
     let vendor = util::need(cli.parent().and_then(Path::parent), "node.err.npm_cli")?;
@@ -49,10 +47,8 @@ pub(super) fn npm(entry: &Path, ws: &Workspace) -> Result<Snapshot> {
 fn npm_prefix(env: &Environment, vendor: &Path, npre: &Path) -> Result<PathBuf> {
     let home = util::need(env_path(env, "HOME")?, "node.err.user_config_dir")?;
     let up = env_path(env, "npm_config_userconfig")?.unwrap_or_else(|| home.join(".npmrc"));
-    let (bi, us) = (
-        read_cfg(&vendor.join("npmrc"), '=', false)?,
-        read_cfg(&up, '=', false)?,
-    );
+    let bi = read_cfg(&vendor.join("npmrc"), '=', false)?;
+    let us = read_cfg(&up, '=', false)?;
     let ep = env_path(env, "npm_config_prefix")?;
     let cfg_g = us
         .get("globalconfig")
@@ -136,17 +132,17 @@ fn pnpm_paths(env: &Environment) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> 
     let root = physical(&gdir.join("v11"))?;
     let gbin = get("globalBinDir", "global-bin-dir")?.unwrap_or_else(|| ph.join("bin"));
     let bin = physical(&gbin)?;
-    let store = match get("storeDir", "store-dir")? {
-        Some(p) => {
-            let p = physical(&p)?;
-            Some(if p.ends_with("v11") {
-                p
-            } else {
-                physical(&p.join("v11"))?
+    let store = get("storeDir", "store-dir")?
+        .map(|p| {
+            physical(&p).and_then(|q| {
+                if q.ends_with("v11") {
+                    Ok(q)
+                } else {
+                    physical(&q.join("v11"))
+                }
             })
-        }
-        None => None,
-    };
+        })
+        .transpose()?;
     Ok((root, bin, store))
 }
 fn pnpm_scan(root: &Path, bin: &Path, store: Option<&Path>) -> Result<Vec<Record>> {
@@ -189,15 +185,10 @@ fn package(
     pe: Option<&Path>,
 ) -> Result<(Record, String)> {
     let data = read_json(&path.join("package.json"))?;
-    let v_ok = |v: &&str| !v.chars().any(char::is_control);
-    let ver = util::need(
-        util::jstr(&data, "version").filter(v_ok),
-        "node.err.invalid_version",
-    )?;
-    let real = util::need(
-        util::jstr(&data, "name").filter(|n| package_name(n)),
-        "node.err.invalid_pkg_name",
-    )?;
+    let v = util::jstr(&data, "version").filter(|v| !v.chars().any(char::is_control));
+    let ver = util::need(v, "node.err.invalid_version")?;
+    let rn = util::jstr(&data, "name").filter(|n| package_name(n));
+    let real = util::need(rn, "node.err.invalid_pkg_name")?;
     ensure(package_name(alias), t("node.err.invalid_pkg_id"))?;
     let mgr = ["pnpm", "npm"][usize::from(kind == Kind::Npm)];
     let key = ObjectKey::new(mgr, alias, path_text(sc)?);
@@ -221,10 +212,10 @@ fn package(
                 .as_ref()
                 .is_ok_and(|e| entry.canonicalize().ok().as_ref() == Some(e));
             if !linked && !pe.is_some_and(|dir| pnpm_shim(&entry, &dir.join(&norm))) {
-                row.blocked = Some(tf("node.err.bin_owner_pending", &[("name", name)]));
+                row.blocked = Some(tf1("node.err.bin_owner_pending", "name", name));
             }
         } else if pe.is_some() {
-            row.blocked = Some(tf("node.err.pnpm_bin_missing", &[("name", name)]));
+            row.blocked = Some(tf1("node.err.pnpm_bin_missing", "name", name));
         }
     }
     Ok((row, real.to_owned()))
@@ -274,6 +265,15 @@ pub(crate) fn package_spec(spec: &str) -> Result<(&str, Option<&str>)> {
     ensure(ok, t("node.err.invalid_spec"))?;
     Ok((name, ver))
 }
+pub(crate) fn exact_version(spec: &str) -> Option<&str> {
+    let ver = package_spec(spec).ok()?.1?;
+    let s = ver.strip_prefix('v').unwrap_or(ver);
+    let core = s.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let dig = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let ok = (0..3).all(|_| parts.next().is_some_and(dig)) && parts.next().is_none();
+    ok.then_some(s)
+}
 pub(super) fn command(sc: &Scope, act: Action, id: &str) -> Vec<String> {
     let npm = sc.1 == Kind::Npm;
     let verb = match (npm, act) {
@@ -309,19 +309,17 @@ fn node_env(cwd: &Path, pnpm: bool) -> Result<Environment> {
             || low.starts_with("ld_");
         ensure(
             !inj || val.is_empty(),
-            &tf("node.err.preload_env", &[("key", k)]),
+            &tf1("node.err.preload_env", "key", k),
         )?;
-        let Some(name) = low
+        let pre = low
             .strip_prefix("npm_config_")
-            .or_else(|| low.strip_prefix("pnpm_"))
-        else {
-            continue;
-        };
+            .or_else(|| low.strip_prefix("pnpm_"));
+        let Some(name) = pre else { continue };
         if low == "pnpm_home" && pnpm {
             out.insert(k.into(), val);
         } else if !low.starts_with("pnpm_") || pnpm {
             let ok = safe_key(&name.replace('_', "-"), pnpm) && seen.insert(low.clone());
-            ensure(ok, &tf("node.err.env_var", &[("key", k)]))?;
+            ensure(ok, &tf1("node.err.env_var", "key", k))?;
             out.insert(low.into(), val);
         }
     }
@@ -360,7 +358,7 @@ pub(crate) fn parse_settings(text: &str, sep: char, pnpm: bool) -> Result<Settin
         let bad = v.contains(['$', '\\', '"', '\'', '#', ';', '{', '}', '[', ']'])
             || v.starts_with(['&', '*', '!', '>', '|']);
         let ok = safe_key(k, pnpm) && !out.contains_key(k) && !bad;
-        ensure(ok, &tf("node.err.setting_key", &[("key", k)]))?;
+        ensure(ok, &tf1("node.err.setting_key", "key", k))?;
         out.insert(k.into(), v.into());
     }
     Ok(out)

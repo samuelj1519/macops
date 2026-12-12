@@ -1099,3 +1099,78 @@ fn round3_p1_12_p2_14_destdir_change_attr_rename_and_batched_dir_readd() {
         text(&fg)
     );
 }
+
+#[test]
+fn round4_p1_14_destdir_child_to_parent_on_no_and_yes_kills_mutation4() {
+    let env = TestEnv::new("cfg-r4-dest");
+    let sub = env.home.join("sub");
+    let src = env.home.join("src");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    let target = sub.join(".demo");
+    fs::write(&target, "same\n").unwrap();
+    fs::write(src.join("dot_demo"), "same\n").unwrap();
+    let dest_file = env.root.join("dest.txt");
+    let mode_file = env.root.join("mode.txt");
+    env.write_exec(
+        "bin/chezmoi",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+dest=$(cat '{df}')
+src="$HOME/src"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --destination) shift 2 ;;
+    --color=*|--no-pager|--exclude=*|--path-style=*|--nul-path-separator|--use-builtin-diff|--recursive=*|--include=*) shift ;;
+    *) break ;;
+  esac
+done
+sub="$1"; shift
+[ "${{1:-}}" = "--" ] && shift
+case "$sub" in
+  source-path)
+    if [ "$#" -eq 0 ]; then printf '%s\n' "$src"
+    elif [ -f "$src/dot_demo" ]; then printf '%s\n' "$src/dot_demo"
+    else exit 1; fi ;;
+  target-path) printf '%s\n' "$dest" ;;
+  managed) [ -f "$src/dot_demo" ] && printf '%s\0' '{tgt}' || true ;;
+  status) true ;;
+  forget)
+    printf '%s\n' "$HOME" > '{df}'
+    if [ "$(cat '{mf}')" = "yes" ]; then rm -f "$src/dot_demo"; fi ;;
+esac
+"#,
+            df = dest_file.display(),
+            mf = mode_file.display(),
+            tgt = target.display(),
+        ),
+    );
+    let tgt_s = target.to_str().unwrap();
+
+    // Case 1 (kills Mutation 4): `destDir` moves from child `~/sub` to parent `~` (target stays under new root)
+    // and user answers `no` (source still exists) -> MUST exit 5 (`readback unverified`), NOT exit 0!
+    fs::write(&dest_file, format!("{}\n", sub.display())).unwrap();
+    fs::write(&mode_file, "no").unwrap();
+    let no = env.mo().args(["config", "forget", tgt_s]).output().unwrap();
+    assert_eq!(no.status.code(), Some(5), "{}", text(&no));
+    assert!(
+        text(&no).contains("readback unverified") && !text(&no).contains("nothing was written"),
+        "{}",
+        text(&no)
+    );
+
+    // Case 2 (#14): `destDir` moves from child `~/sub` to parent `~` and user answers `yes` (source removed)
+    // -> MUST exit 5 and MUST NOT claim `nothing was written`!
+    fs::write(&dest_file, format!("{}\n", sub.display())).unwrap();
+    fs::write(&mode_file, "yes").unwrap();
+    let yes = env.mo().args(["config", "forget", tgt_s]).output().unwrap();
+    assert_eq!(yes.status.code(), Some(5), "{}", text(&yes));
+    let out = text(&yes);
+    assert!(
+        out.contains("readback unverified")
+            && !out.contains("nothing was written")
+            && !out.contains("未执行写入"),
+        "{out}"
+    );
+}

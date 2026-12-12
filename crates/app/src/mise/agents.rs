@@ -1,5 +1,4 @@
 //! mise installation inventory and upgrade/uninstall execution for terminal agents.
-
 use super::{Res, Session, claude, err, find_mise, unverified, valid_version, verified};
 use crate::catalog::{self, BuiltinAgent, UserAgent};
 use crate::i18n::{t, tf1};
@@ -10,10 +9,8 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io, process::ExitCode};
-
 pub(crate) type Installed = (String, claude::Program);
 pub(crate) type Inventory = BTreeMap<String, Vec<Installed>>;
-
 pub(crate) fn managed(id: &str) -> Option<&'static BuiltinAgent> {
     catalog::builtin()
         .ok()?
@@ -21,53 +18,45 @@ pub(crate) fn managed(id: &str) -> Option<&'static BuiltinAgent> {
         .iter()
         .find(|s| s.id == id && s.mise_directory.is_some())
 }
-pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs, String> {
-    let ok_m = sel.manager.as_deref().is_none_or(|m| m == "mise");
-    let Some(tok) = sel.id.as_deref().filter(|_| ok_m) else {
-        return Ok(sel.clone());
-    };
-    let builtin = catalog::builtin().map_err(str::to_owned)?;
-    let users = catalog::user(builtin).0;
-    let base_tok = versioned
-        .then(|| tok.rsplit_once('@').map(|(b, _)| b))
+fn strip_ver(tok: &str, ver: bool) -> &str {
+    ver.then(|| tok.rsplit_once('@').map(|(b, _)| b))
         .flatten()
-        .unwrap_or(tok);
-    let u_hit = |u: &UserAgent| {
-        u.mise_id
-            .as_deref()
-            .is_some_and(|m| m == tok || m == base_tok)
+        .unwrap_or(tok)
+}
+pub(crate) fn hit_builtin(s: &BuiltinAgent, t: &str) -> bool {
+    s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
+}
+fn hit_user_id(u: &UserAgent, tok: &str, base: &str) -> bool {
+    u.mise_id.as_deref().is_some_and(|m| m == tok || m == base)
+}
+fn find_builtin_rec(
+    agents: &[BuiltinAgent],
+    sel: &ObjectArgs,
+    tok: &str,
+    ver_ok: bool,
+) -> Result<Option<ObjectArgs>, String> {
+    let split = || {
+        tok.rsplit_once('@')
+            .filter(|(n, v)| ver_ok && !v.is_empty() && agents.iter().any(|s| hit_builtin(s, n)))
     };
-    if users.iter().any(u_hit) {
-        return Ok(sel.clone());
-    }
-    let agents = &builtin.agents;
-    let hit = |s: &BuiltinAgent, t: &str| {
-        s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
-    };
-    let (name, ver) = if agents.iter().any(|s| hit(s, tok)) {
+    let (name, ver) = if agents.iter().any(|s| hit_builtin(s, tok)) {
         (tok, None)
+    } else if let Some((n, v)) = split() {
+        (n, Some(v))
     } else {
-        match tok.rsplit_once('@') {
-            Some((n, v)) if versioned && !v.is_empty() && agents.iter().any(|s| hit(s, n)) => {
-                (n, Some(v))
-            }
-            _ => (tok, None),
-        }
+        (tok, None)
     };
-    let hits: Vec<_> = agents.iter().filter(|s| hit(s, name)).collect();
+    let hits: Vec<_> = agents.iter().filter(|s| hit_builtin(s, name)).collect();
     let [spec] = hits.as_slice() else {
         if hits.is_empty() {
-            return Ok(sel.clone());
+            return Ok(None);
         }
         let xs: Vec<_> = hits
             .iter()
             .map(|s| format!("{} · {}", s.name, s.id))
             .collect();
-        return Err(tf1(
-            "mise_agents.err.ambiguous_target",
-            "matches",
-            &xs.join("\n"),
-        ));
+        let ms = xs.join("\n");
+        return Err(tf1("mise_agents.err.ambiguous_target", "matches", &ms));
     };
     let mut out = sel.clone();
     out.id = Some(ver.map_or_else(|| spec.id.clone(), |v| format!("{}@{v}", spec.id)));
@@ -75,73 +64,176 @@ pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs,
         out.manager.get_or_insert_with(|| "mise".into());
         out.scope.get_or_insert_with(|| "global".into());
     }
-    Ok(out)
+    Ok(Some(out))
+}
+pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs, String> {
+    let ok_m = sel.manager.as_deref().is_none_or(|m| m == "mise");
+    let Some(tok) = sel.id.as_deref().filter(|_| ok_m) else {
+        return Ok(sel.clone());
+    };
+    let builtin = catalog::builtin().map_err(str::to_owned)?;
+    let (users, base) = (catalog::user(builtin).0, strip_ver(tok, versioned));
+    if users.iter().any(|u| hit_user_id(u, tok, base)) {
+        return Ok(sel.clone());
+    }
+    Ok(find_builtin_rec(&builtin.agents, sel, tok, versioned)?.unwrap_or_else(|| sel.clone()))
+}
+fn base_id(rid: &str) -> &str {
+    managed(rid).map_or_else(|| rid.rsplit_once('@').map_or(rid, |(b, _)| b), |_| rid)
+}
+fn collect_mise_keys(
+    users: &[UserAgent],
+    u_hits: &[&UserAgent],
+    rec: Option<&ObjectArgs>,
+    (ver, wr): (bool, bool),
+) -> Result<(Vec<ObjectKey>, bool, bool), (u8, String)> {
+    let (mut keys, mut has_u, mut has_b) = (Vec::new(), false, false);
+    let mut add_u = |u: &UserAgent| {
+        has_u = true;
+        keys.push(ObjectKey::new(
+            "mise",
+            u.mise_id.as_deref().unwrap_or(&u.executable),
+            "global",
+        ));
+    };
+    let s = match super::open(None) {
+        Ok(s) => s,
+        Err(e) if wr && !matches!(e, super::MiseError::NotFound) => {
+            return Err((4, claude::reason(&e)));
+        }
+        Err(_) => {
+            u_hits
+                .iter()
+                .filter(|u| launcher(&u.executable).is_some())
+                .for_each(|u| add_u(u));
+            return Ok((keys, has_u, has_b));
+        }
+    };
+    if !u_hits.is_empty() {
+        let (uinv, uerrs) = s.agent_inventory(users);
+        if wr && !uerrs.is_empty() {
+            return Err((4, uerrs.join(" / ")));
+        }
+        let seen = |u: &UserAgent| {
+            u.mise_id
+                .as_deref()
+                .and_then(|k| uinv.get(k))
+                .is_some_and(|v| !v.is_empty())
+                || launcher(&u.executable).is_some()
+        };
+        u_hits.iter().filter(|u| seen(u)).for_each(|u| add_u(u));
+    }
+    if let Some(rid) = rec.and_then(|r| r.id.as_deref())
+        && let base = base_id(rid)
+        && let Some(spec) = managed(base)
+    {
+        let inst = s.agent_checked(spec).map_err(|e| (4, claude::reason(&e)))?;
+        let cl = base == claude::ID && s.claude().map_err(|e| (4, claude::reason(&e)))?.is_some();
+        if !inst.is_empty() || cl {
+            has_b = true;
+            if ver && !inst.is_empty() {
+                keys.extend(
+                    inst.iter()
+                        .map(|r| ObjectKey::new("mise", &format!("{base}@{}", r.0), "global")),
+                );
+            } else {
+                keys.push(ObjectKey::new("mise", rid, "global"));
+            }
+        }
+    }
+    Ok((keys, has_u, has_b))
 }
 pub(crate) fn resolve_app_target(
     raw: &ObjectArgs,
-    versioned: bool,
+    ver: bool,
     force_mise: bool,
-    is_write: bool,
+    wr: bool,
 ) -> Result<ObjectArgs, (u8, String)> {
-    let rec = recognize(raw, versioned).map_err(|e| (3, e))?;
-    if force_mise || raw.manager.as_deref() == Some("mise") || rec == *raw {
-        return Ok(rec);
+    if force_mise || raw.manager.as_deref() == Some("mise") {
+        return recognize(raw, ver).map_err(|e| (3, e));
     }
-    let (Some(tok), Some(rid)) = (raw.id.as_deref(), rec.id.as_deref()) else {
-        return Ok(rec);
+    let Some(tok) = raw.id.as_deref().filter(|_| raw.manager.is_none()) else {
+        return Ok(raw.clone());
     };
-    let base = managed(rid).map_or_else(|| rid.rsplit_once('@').map_or(rid, |(b, _)| b), |_| rid);
-    if tok == base || tok == rid {
-        return Ok(rec);
-    }
-    let inv = crate::native_app::Inventory::scan(None);
-    let nat_any = inv.rows(Some(tok), raw.scope.as_deref());
-    if nat_any.iter().any(|(s, i)| s.records[*i].key.id == tok) {
+    let builtin = catalog::builtin().map_err(|e| (4, e.to_owned()))?;
+    let (users, base) = (catalog::user(builtin).0, strip_ver(tok, ver));
+    let u_match = |u: &&UserAgent| {
+        hit_user_id(u, tok, base)
+            || u.executable.eq_ignore_ascii_case(tok)
+            || u.name.eq_ignore_ascii_case(tok)
+    };
+    let u_hits: Vec<_> = users.iter().filter(u_match).collect();
+    let rec = find_builtin_rec(&builtin.agents, raw, tok, ver).map_err(|e| (3, e))?;
+    if u_hits.is_empty() && rec.is_none() {
         return Ok(raw.clone());
     }
-    let mise_sc = raw.scope.as_deref().is_none_or(|s| s == "global");
-    let mut mise_vers = Vec::new();
-    let has_mise = if let Some(spec) = managed(base).filter(|_| mise_sc) {
-        match super::open(None) {
-            Ok(s) => {
-                let inst = s.agent_checked(spec).map_err(|e| (4, claude::reason(&e)))?;
-                mise_vers = inst.iter().map(|r| r.0.clone()).collect();
-                !inst.is_empty()
-                    || (base == claude::ID
-                        && s.claude().map_err(|e| (4, claude::reason(&e)))?.is_some())
-            }
-            Err(e) if is_write && !matches!(e, super::MiseError::NotFound) => {
-                return Err((4, claude::reason(&e)));
-            }
-            Err(_) => false,
-        }
+    if u_hits.is_empty()
+        && let Some(r) = &rec
+        && r.id
+            .as_deref()
+            .is_some_and(|rid| tok == base_id(rid) || tok == rid)
+    {
+        return Ok(r.clone());
+    }
+    let inv = crate::native_app::Inventory::scan(None);
+    let nat = inv.rows(Some(tok), raw.scope.as_deref());
+    if nat.iter().any(|(s, i)| s.records[*i].key.id == tok) {
+        return Ok(raw.clone());
+    }
+    let (mut keys, has_u, has_b) = if raw.scope.as_deref().is_none_or(|s| s == "global") {
+        collect_mise_keys(&users, &u_hits, rec.as_ref(), (ver, wr))?
     } else {
-        false
+        (Vec::new(), false, false)
     };
-    if !nat_any.is_empty() {
-        if !has_mise {
-            return Ok(raw.clone());
-        }
-        let mut ls: Vec<_> = if versioned && !mise_vers.is_empty() {
-            mise_vers
-                .iter()
-                .map(|v| ObjectKey::new("mise", &format!("{base}@{v}"), "global"))
-                .collect()
-        } else {
-            vec![ObjectKey::new("mise", rid, "global")]
-        };
-        ls.extend(nat_any.iter().map(|(s, i)| s.records[*i].key.clone()));
+    keys.extend(nat.iter().map(|(s, i)| s.records[*i].key.clone()));
+    if keys.len() > 1 {
         let fmt = |k: &ObjectKey| format!("{}  {}  {}  {}", k.manager, k.id, k.scope, k.flags());
-        let joined = ls.iter().map(fmt).collect::<Vec<_>>().join("\n");
+        let joined = keys.iter().map(fmt).collect::<Vec<_>>().join("\n");
         return Err((3, tf1("app.err.ambiguous", "items", &joined)));
     }
-    if is_write && inv.notices.iter().any(|n| n.2) {
+    if has_u && !has_b && nat.is_empty() {
+        return if wr {
+            Err((4, t("mise_agents.err.not_managed").into()))
+        } else {
+            Ok(raw.clone())
+        };
+    }
+    if !nat.is_empty() {
+        return Ok(raw.clone());
+    }
+    if wr && inv.notices.iter().any(|n| n.2) {
         return Err((4, t("app.err.query_incomplete").into()));
     }
-    Ok(rec)
+    Ok(rec.unwrap_or_else(|| raw.clone()))
+}
+pub(crate) type StandaloneRow = (&'static BuiltinAgent, ObjectKey, String);
+pub(crate) fn standalone_list(ses: Option<&Session>) -> (Vec<StandaloneRow>, Option<String>) {
+    let (mut out, mut err) = (Vec::new(), None);
+    let owned = ses.is_none().then(|| super::open(None).ok()).flatten();
+    let Some((ms, cat)) = ses.or(owned.as_ref()).zip(catalog::builtin().ok()) else {
+        return (out, err);
+    };
+    for sp in cat
+        .agents
+        .iter()
+        .filter(|s| s.id != claude::ID && s.mise_directory.is_some())
+    {
+        match ms.agent_checked(sp) {
+            Ok(vs) => {
+                for (v, _) in vs {
+                    out.push((
+                        sp,
+                        ObjectKey::new("mise", &format!("{}@{v}", sp.id), "global"),
+                        v,
+                    ));
+                }
+            }
+            Err(e) => _ = err.get_or_insert_with(|| format!("{} · {}", sp.id, claude::reason(&e))),
+        }
+    }
+    (out, err)
 }
 const SHIM_DIRS: &[&str] = &["shims", "cmux-cli-shims"];
-
 fn is_shim_path(path: &Path) -> bool {
     path.components()
         .any(|c| SHIM_DIRS.iter().any(|s| c.as_os_str() == *s))
@@ -164,12 +256,6 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
         return Ok(None);
     }
     let rerr = |at: &Path, e: &io::Error| err(super::read_file_msg(at, e));
-    let miss = |e: &io::Error| {
-        matches!(
-            e.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        )
-    };
     if p.symlink_metadata().map_err(|e| rerr(p, &e))?.is_symlink()
         || p.canonicalize().map_err(|e| rerr(p, &e))? != p
     {
@@ -179,14 +265,13 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
         let cand = d.join(exe);
         let c = match cand.symlink_metadata().and_then(|_| cand.canonicalize()) {
             Ok(c) => c,
-            Err(e) if miss(&e) => continue,
+            Err(e) if crate::skill::doctor::is_dangling_err(&e) => continue,
             Err(e) => return Err(rerr(&cand, &e)),
         };
-        if c.starts_with(p)
-            && let Ok(prog) = claude::Program::at(&c)
-        {
-            return Ok(Some((version, prog)));
+        if c.starts_with(p) {
+            return Ok(Some((version, claude::Program::at(&c)?)));
         }
+        return Err(unverified(t("mise_claude.err.not_regular_exec")));
     }
     Ok(None)
 }
@@ -214,47 +299,59 @@ impl Session {
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(rows)
     }
-    pub(crate) fn agent_inventory(&self, users: &[UserAgent]) -> Res<Inventory> {
-        let (installs, mut inv) = (self.4.join("installs"), Inventory::new());
-        for spec in &catalog::builtin().map_err(err)?.agents {
-            if spec.mise_directory.is_some() {
-                inv.insert(
-                    spec.id.clone(),
-                    self.agent_checked(spec).unwrap_or_default(),
-                );
+    pub(crate) fn agent_inventory(&self, users: &[UserAgent]) -> (Inventory, Vec<String>) {
+        let (installs, mut inv, mut errs) = (self.4.join("installs"), Inventory::new(), Vec::new());
+        if let Ok(cat) = catalog::builtin() {
+            for spec in &cat.agents {
+                if spec.mise_directory.is_some() {
+                    match self.agent_checked(spec) {
+                        Ok(v) => _ = inv.insert(spec.id.clone(), v),
+                        Err(e) => errs.push(format!("{} · {}", spec.id, claude::reason(&e))),
+                    }
+                }
             }
         }
         let um: Vec<_> = users
             .iter()
             .filter_map(|u| Some((u.mise_id.as_deref()?, u.executable.as_str())))
             .collect();
-        if !um.is_empty() {
-            let val = self.json(&["--no-config", "ls", "--installed", "--json"])?;
-            let map = val
-                .as_object()
-                .ok_or_else(|| unverified(t("mise_agents.err.inventory_format")))?;
-            for (id, exe) in um {
-                let mut rows = Vec::new();
-                let list = map.get(id).and_then(serde_json::Value::as_array);
-                for r in list.into_iter().flatten() {
-                    if let (Some(true), Some(ver), Some(ip)) = (
-                        r["installed"].as_bool(),
-                        r["version"].as_str(),
-                        r["install_path"].as_str(),
-                    ) {
-                        let p = Path::new(ip);
-                        if p.parent().and_then(Path::parent) == Some(installs.as_path())
-                            && p.file_name() == Some(OsStr::new(ver))
-                            && let Ok(Some(item)) = scan_one(p, ver.into(), exe)
-                        {
-                            rows.push(item);
-                        }
-                    }
-                }
-                inv.insert(id.to_owned(), rows);
-            }
+        if um.is_empty() {
+            return (inv, errs);
         }
-        Ok(inv)
+        let val = match self.json(&["--no-config", "ls", "--installed", "--json"]) {
+            Ok(v) => v,
+            Err(e) => {
+                errs.push(claude::reason(&e));
+                return (inv, errs);
+            }
+        };
+        let Some(map) = val.as_object() else {
+            errs.push(t("mise_agents.err.inventory_format").into());
+            return (inv, errs);
+        };
+        for (id, exe) in um {
+            let mut rows = Vec::new();
+            let list = map.get(id).and_then(serde_json::Value::as_array);
+            for r in list.into_iter().flatten() {
+                let Some(ver) = r["version"].as_str().filter(|_| r["installed"] == true) else {
+                    continue;
+                };
+                let Some(p) = r["install_path"].as_str().map(Path::new) else {
+                    continue;
+                };
+                let under = p.parent().and_then(Path::parent) == Some(installs.as_path());
+                if !under || p.file_name() != Some(OsStr::new(ver)) {
+                    continue;
+                }
+                match scan_one(p, ver.into(), exe) {
+                    Ok(Some(item)) => rows.push(item),
+                    Ok(None) => {}
+                    Err(e) => errs.push(format!("{id} · {}", claude::reason(&e))),
+                }
+            }
+            inv.insert(id.to_owned(), rows);
+        }
+        (inv, errs)
     }
 }
 pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::Result<ExitCode> {
@@ -284,14 +381,13 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
         let ok = !before.is_empty()
             && ver.is_none_or(|v| before.iter().filter(|r| r.0 == v).count() == 1);
         verified(ok, t("mise_agents.err.target_unverified"))?;
-        let vstr = vers(&before);
-        Ok((s, bin, before, vstr))
+        Ok((s, bin, before))
     };
-    let (s, bin, before, vstr) = match prep() {
+    let (s, bin, before) = match prep() {
         Ok(v) => v,
         Err(e) => return app::adapt(e),
     };
-    let mut args = vec!["--cd".into(), crate::util::disp(&s.1)];
+    let (vstr, mut args) = (vers(&before), vec!["--cd".into(), crate::util::disp(&s.1)]);
     let (action, impact) = if let Some(v) = ver {
         args.extend([
             "--no-config".into(),
@@ -309,13 +405,16 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
             t("mise_agents.impact.upgrade"),
         )
     };
-    let key = ObjectKey::new("mise", id, "global");
-    let pair = (OsString::from("MISE_CEILING_PATHS"), s.0.clone().into());
+    let (key, pair) = (
+        ObjectKey::new("mise", id, "global"),
+        (OsString::from("MISE_CEILING_PATHS"), s.0.clone().into()),
+    );
     let launch = Launch::with_env(s.2.clone(), BTreeMap::from([pair]));
+    let env_k: &[&str] = &["MISE_CEILING_PATHS"];
     let op = Operation::new(
         (action, &key, impact),
         (&launch, &s.1, &args),
-        (false, &["MISE_CEILING_PATHS"]),
+        (false, env_k),
     );
     let check = || {
         let ok = find_mise().is_ok_and(|p| p == s.2)
@@ -325,8 +424,15 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
     };
     let read = || {
         let after = s.agent_checked(spec).map_err(|e| claude::reason(&e))?;
+        let gone = ver.is_some_and(|v| !after.iter().any(|r| r.0 == v));
+        if gone
+            && let Some((v, dir)) = ver.zip(spec.mise_directory.as_deref())
+            && crate::util::present(&s.4.join("installs").join(dir).join(v))?
+        {
+            return Err(t("mise_agents.err.target_unverified").into());
+        }
         let cur = vers(&after);
-        let chg = ver.map_or_else(|| cur != vstr, |v| !after.iter().any(|r| r.0 == v));
+        let chg = ver.map_or_else(|| cur != vstr, |_| gone);
         let disp = [cur.as_str(), t("mise_agents.none")][usize::from(cur.is_empty())].into();
         Ok((chg, disp))
     };

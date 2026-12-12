@@ -1,6 +1,5 @@
 //! mise adapter: read-only queries invoke native mise or read its data directory directly; writes verify before execution.
-
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf1};
 use crate::object::ObjectKey;
 use crate::util::{self, canon_or, disp as d, env_path as ep};
 use serde::Deserialize;
@@ -11,15 +10,14 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, ffi::OsStr, fs, io};
 use toml::Value as Tv;
-
 pub(crate) mod agents;
 pub(crate) mod claude;
 pub(crate) type FileId = (u64, u64);
 type Res<T> = Result<T, MiseError>;
-
 #[derive(Debug)]
 pub(crate) enum MiseError {
     Text(String),
+    Refused(String),
     Native(Output),
     NotFound,
     Start(io::Error),
@@ -31,10 +29,7 @@ fn unverified(r: impl std::fmt::Display) -> MiseError {
     err(tf1("mise.err.unverified", "reason", &r.to_string()))
 }
 pub(super) fn read_file_msg(p: &Path, e: &io::Error) -> String {
-    tf(
-        "mise.err.read_file",
-        &[("path", &d(p)), ("err", &e.to_string())],
-    )
+    crate::i18n::tf2("mise.err.read_file", "path", &d(p), "err", &e.to_string())
 }
 fn rb_err(r: &str) -> MiseError {
     err(tf1("mise.err.readback_unverified", "reason", r))
@@ -56,15 +51,14 @@ pub(crate) enum Class {
 }
 impl Class {
     pub(crate) fn label(self) -> &'static str {
-        const KS: [&str; 6] = [
+        t([
             "mise.class.project",
             "mise.class.global",
             "mise.class.system",
             "mise.class.override",
             "mise.class.version_file",
             "mise.class.unknown",
-        ];
-        t(KS[self as usize])
+        ][self as usize])
     }
     pub(crate) fn note(self) -> &'static str {
         match self {
@@ -147,11 +141,10 @@ pub(crate) fn resolve(
     let ok = !prj.is_some_and(|p| p.trim().is_empty());
     ok_or(ok, t("mise.err.empty_project_dir"))?;
     let dir = |p: &Path| {
-        let bad = || err(tf1("mise.err.invalid_dir", "path", &d(p)));
         fs::canonicalize(p)
             .ok()
             .filter(|x| x.is_dir())
-            .ok_or_else(bad)
+            .ok_or_else(|| err(tf1("mise.err.invalid_dir", "path", &d(p))))
     };
     let base = match cal {
         None => Some(dir(cwd)?),
@@ -162,10 +155,10 @@ pub(crate) fn resolve(
     match (need, prj.map(Path::new)) {
         (false, None) => Ok(None),
         (_, Some(p)) if p.is_absolute() => dir(p).map(Some),
-        (_, Some(r)) => {
-            let b = base.ok_or_else(|| err(t("mise.err.need_abs_project_dir")))?;
-            dir(&b.join(r)).map(Some)
-        }
+        (_, Some(r)) => dir(&base
+            .ok_or_else(|| err(t("mise.err.need_abs_project_dir")))?
+            .join(r))
+        .map(Some),
         (true, None) => base
             .ok_or_else(|| err(t("mise.err.project_op_needs_abs_dir")))
             .map(Some),
@@ -190,25 +183,30 @@ pub(crate) fn open(proj: Option<&Path>) -> Res<Session> {
 impl Session {
     pub(crate) fn discover(&self) -> Res<World> {
         let (cs, mut parsed) = (ceilings()?, Vec::new());
+        let mut gbase = HashSet::new();
+        if self.3.is_some() {
+            for g in self.config_ls_at(&self.1, true)? {
+                gbase.insert(g.entry.clone());
+                if let Ok(c) = fs::canonicalize(&g.entry) {
+                    gbase.insert(c);
+                }
+            }
+        }
         for l in self.config_ls()? {
             let es = d(&l.entry);
             let canon = fs::canonicalize(&l.entry).map_err(|x| unverified(format!("{es}: {x}")))?;
             let id = file_id(&canon).ok_or_else(|| unverified(d(&canon)))?;
             let text = read_config(&canon)?;
             if let Some(r) = dynamic_reason(&text) {
-                return Err(err(tf(
-                    "mise.err.dynamic_config",
-                    &[("reason", r), ("path", &es)],
-                )));
+                let m = crate::i18n::tf2("mise.err.dynamic_config", "reason", r, "path", &es);
+                return Err(err(m));
             }
             let (reqs, multi_alias) = node_requests_meta(&canon, &l.entry, &text)?;
             let net = |t: &String| {
                 t.contains("://") || matches!(t.as_str(), "latest" | "lts") || t.starts_with("lts-")
             };
-            ok_or(
-                !reqs.iter().any(net),
-                &tf1("mise.err.network_node_version", "path", &es),
-            )?;
+            let nmsg = tf1("mise.err.network_node_version", "path", &es);
+            ok_or(!reqs.iter().any(net), &nmsg)?;
             parsed.push((l, canon, id, reqs, multi_alias));
         }
         let val = self.json(&["ls", "--current", "--json", "node"])?;
@@ -216,10 +214,8 @@ impl Session {
         let mut cur = Vec::new();
         for r in val.as_array().ok_or_else(bad_f)? {
             let p = r["source"]["path"].as_str().ok_or_else(bad_f)?;
-            cur.push((
-                canon_or(p.into()),
-                r["requested_version"].as_str().unwrap_or("").to_owned(),
-            ));
+            let rv = r["requested_version"].as_str().unwrap_or("").to_owned();
+            cur.push((canon_or(p.into()), rv));
         }
         let mut requests = Vec::new();
         for (l, canon, id, reqs, multi_alias) in &parsed {
@@ -227,7 +223,7 @@ impl Session {
             if !l.tools.iter().any(is_n) {
                 continue;
             }
-            let (class, blk) = self.classify(l, canon, &cs);
+            let (class, blk) = self.classify(l, canon, &cs, &gbase);
             let edit = matches!(class, Class::Project | Class::Global);
             let (scope, mut seen) = (d(&l.entry), HashSet::new());
             for lit in reqs.iter().filter(|x| seen.insert(*x)) {
@@ -260,7 +256,13 @@ impl Session {
             ins_err,
         ))
     }
-    fn classify(&self, l: &Listed, canon: &Path, cs: &[PathBuf]) -> (Class, Option<&'static str>) {
+    fn classify(
+        &self,
+        l: &Listed,
+        canon: &Path,
+        cs: &[PathBuf],
+        gbase: &HashSet<PathBuf>,
+    ) -> (Class, Option<&'static str>) {
         if l.override_flag {
             return (Class::Override, None);
         }
@@ -272,7 +274,8 @@ impl Session {
         let in_cfg = |p: &Path| {
             cdir.as_deref().is_some_and(|c| p.starts_with(c)) || gfile.as_deref() == Some(p)
         };
-        if in_cfg(&l.entry) || in_cfg(canon) {
+        let in_base = self.3.is_none() || gbase.contains(&l.entry) || gbase.contains(canon);
+        if in_base && (in_cfg(&l.entry) || in_cfg(canon)) {
             let bad = !is_toml(&l.entry) || !is_toml(canon) || (l.entry != canon && !in_cfg(canon));
             return (Class::Global, bad.then(|| t("mise.note.no_remove")));
         }
@@ -331,28 +334,45 @@ impl Session {
         let Some(entries) = util::read_dir_checked(&dir).map_err(|e| rd_e(&dir, &e))? else {
             return Ok(Vec::new());
         };
+        let root_c = canon_or(dir);
         let mut rows = Vec::new();
         for e in entries {
             let p = e.path();
-            if p.symlink_metadata().map_err(|x| rd_e(&p, &x))?.is_dir()
-                && let Ok(version) = e.file_name().into_string()
-                && valid_version(&version)
-            {
-                let canonical = canon_or(p);
-                let key = ObjectKey::new("mise", &format!("node@{version}"), &d(&canonical));
-                rows.push(Install {
-                    key,
-                    version,
-                    canonical,
-                    installed: true,
-                });
+            let meta = p.symlink_metadata().map_err(|x| rd_e(&p, &x))?;
+            let Ok(version) = e.file_name().into_string() else {
+                continue;
+            };
+            if !valid_version(&version) {
+                continue;
             }
+            let (canonical, installed) = if meta.is_dir() {
+                (canon_or(p), true)
+            } else if meta.is_symlink() {
+                match p.canonicalize() {
+                    Ok(t) if t.is_dir() && !t.starts_with(&root_c) => (t, false),
+                    Ok(_) => continue,
+                    Err(x) if crate::skill::doctor::is_dangling_err(&x) => continue,
+                    Err(x) => return Err(rd_e(&p, &x)),
+                }
+            } else {
+                continue;
+            };
+            let key = ObjectKey::new("mise", &format!("node@{version}"), &d(&canonical));
+            rows.push(Install {
+                key,
+                version,
+                canonical,
+                installed,
+            });
         }
         rows.sort_by(|a, b| a.version.cmp(&b.version));
         Ok(rows)
     }
     fn config_ls(&self) -> Res<Vec<Listed>> {
-        let val = self.json(&["config", "ls", "--json"])?;
+        self.config_ls_at(self.3.as_deref().unwrap_or(&self.1), self.3.is_none())
+    }
+    fn config_ls_at(&self, cd: &Path, ceiling: bool) -> Res<Vec<Listed>> {
+        let val = self.json_in(cd, ceiling, &["config", "ls", "--json"])?;
         let rows: Vec<Listed> =
             serde_json::from_value(val).map_err(|_| err(t("mise.err.source_unverified")))?;
         let all_abs = rows.iter().all(|r| r.entry.is_absolute());
@@ -360,15 +380,17 @@ impl Session {
         Ok(rows)
     }
     pub(super) fn json(&self, args: &[&str]) -> Res<serde_json::Value> {
+        self.json_in(self.3.as_deref().unwrap_or(&self.1), self.3.is_none(), args)
+    }
+    fn json_in(&self, cd: &Path, ceiling: bool, args: &[&str]) -> Res<serde_json::Value> {
         let mut cmd = Command::new(&self.2);
-        let cd = self.3.as_deref().unwrap_or(&self.1);
         cmd.args(["--no-env", "--no-hooks", "--cd"]).arg(cd);
         cmd.args(args).stdin(Stdio::null());
         cmd.envs([("MISE_SAFE", "1"), ("MISE_OFFLINE", "1"), ("NO_COLOR", "1")]);
         if env::var_os("MISE_DISABLE_BACKENDS").is_none() {
             cmd.env("MISE_DISABLE_BACKENDS", "asdf,vfox");
         }
-        if self.3.is_none() {
+        if ceiling {
             cmd.env("MISE_CEILING_PATHS", &self.0);
         }
         let map_e = |e: io::Error| match e.kind() {
@@ -391,18 +413,15 @@ pub(super) fn is_system(path: &Path) -> bool {
     hit(path) || hit(&canon_or(path.to_path_buf()))
 }
 pub(crate) fn unuse_plan(cd: &Path, req: &Request, all: &[Request]) -> Res<NodePlan> {
-    let msg = tf(
-        "mise.err.cannot_unuse",
-        &[("note", req.note()), ("path", &d(&req.4))],
-    );
-    ok_or(req.note().is_empty(), &msg)?;
+    if !req.note().is_empty() {
+        let p = d(&req.4);
+        let m = crate::i18n::tf2("mise.err.cannot_unuse", "note", req.note(), "path", &p);
+        return Err(MiseError::Refused(m));
+    }
     let (cds, cs, n) = (d(cd), d(&req.4), format!("node@{}", req.1));
     let args = ["--cd", &cds, "unuse", "--no-prune", "--path", &cs, &n].map(String::from);
-    let sibs = all
-        .iter()
-        .filter(|r| r.4 == req.4 && r.1 != req.1)
-        .map(|r| r.1.clone())
-        .collect();
+    let sib = |r: &Request| (r.4 == req.4 && r.1 != req.1).then(|| r.1.clone());
+    let sibs = all.iter().filter_map(sib).collect();
     Ok(NodePlan(
         cd.into(),
         args.into(),
@@ -413,12 +432,13 @@ pub(crate) fn unuse_plan(cd: &Path, req: &Request, all: &[Request]) -> Res<NodeP
     ))
 }
 pub(crate) fn uninstall_plan(cd: &Path, i: &Install, all: &[Install]) -> Res<NodePlan> {
-    ok_or(i.installed, t("mise.err.not_installed"))?;
+    if !i.installed {
+        return Err(MiseError::Refused(t("mise.err.not_installed").into()));
+    }
     let hit = |x: &&Install| x.installed && x.version == i.version;
-    ok_or(
-        all.iter().filter(hit).count() == 1,
-        t("mise.err.multi_install_paths"),
-    )?;
+    if all.iter().filter(hit).count() != 1 {
+        return Err(MiseError::Refused(t("mise.err.multi_install_paths").into()));
+    }
     let (cds, n) = (d(cd), format!("node@{}", i.version));
     let args = ["--cd", &cds, "uninstall", &n].map(String::from);
     Ok(NodePlan(
@@ -514,18 +534,21 @@ fn ceilings() -> Res<Vec<PathBuf>> {
     let cs: Vec<_> = env::split_paths(&raw)
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
-    let ok = cs.iter().all(|p| p.is_absolute());
-    verified(ok, t("mise.err.relative_ceiling_paths"))?;
+    verified(
+        cs.iter().all(|p| p.is_absolute()),
+        t("mise.err.relative_ceiling_paths"),
+    )?;
     Ok(cs)
 }
 fn find_mise() -> Res<PathBuf> {
-    let miss = || err(t("mise.err.mise_not_found"));
-    let path = env::var_os("PATH").ok_or_else(miss)?;
+    let path = env::var_os("PATH").ok_or(MiseError::NotFound)?;
     let one = |dir: PathBuf| {
         let p = dir.join("mise");
         p.is_file().then(|| canon_or(p)).filter(|c| c.is_file())
     };
-    env::split_paths(&path).find_map(one).ok_or_else(miss)
+    env::split_paths(&path)
+        .find_map(one)
+        .ok_or(MiseError::NotFound)
 }
 fn xdg_dir(env_k: &str, xdg_k: &str, sub: &str) -> Option<PathBuf> {
     let base = || ep(xdg_k).or_else(|| ep("HOME").map(|h| h.join(sub)));

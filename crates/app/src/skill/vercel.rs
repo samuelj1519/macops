@@ -1,26 +1,19 @@
 //! Vercel Skills CLI (`npx skills@1.10.1`), frontmatter parser, lockfile reader, and source matchers.
-
 use crate::cli::NativePack;
 use crate::dispatch::{self, Identity, Operation};
+use crate::i18n::{t, tf1};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::terminal::presentation::tty;
-use crate::{
-    i18n::{t, tf1},
-    object::ObjectKey,
-    util,
-    util::ok_or,
-};
+use crate::{object::ObjectKey, util, util::ok_or};
 use serde_json::Value;
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::{collections::BTreeMap, env, ffi::OsString, fs, process::ExitCode};
-
 pub(crate) const VERCEL_PACKAGE: &str = "skills@1.10.1";
 pub(crate) type Member = (String, String);
 type Res<T = ()> = Result<T, String>;
 type Io = io::Result<ExitCode>;
-
 pub(crate) fn ask_source(inter: bool) -> io::Result<Option<String>> {
     if !inter {
         return Err(io::Error::other(t("cap.err_need_pack_source")));
@@ -178,10 +171,14 @@ pub(crate) fn names(text: &str, mgr: &str) -> Res<Vec<Member>> {
         v.split_once('/')
             .is_some_and(|(a, b)| dispatch::scalar(a) && dispatch::scalar(b))
     };
-    let ok = !items.is_empty() && items.iter().all(|v| dispatch::scalar(v) || pair(v));
-    ok_or(ok, t("cap.err_unverified_members"))?;
-    let mk = |s: &str| (s.into(), s.rsplit('/').next().unwrap_or(s).into());
-    Ok(items.into_iter().map(mk).collect())
+    ok_or(
+        !items.is_empty() && items.iter().all(|v| dispatch::scalar(v) || pair(v)),
+        t("cap.err_unverified_members"),
+    )?;
+    Ok(items
+        .into_iter()
+        .map(|s| (s.into(), s.rsplit('/').next().unwrap_or(s).into()))
+        .collect())
 }
 pub(crate) fn vercel_name(value: &str) -> String {
     let (mut out, mut sep) = (String::new(), false);
@@ -290,11 +287,12 @@ fn check_native_ready(inter: bool, yes: bool, mut missing: Vec<&'static str>) ->
     if missing.is_empty() {
         return Ok(());
     }
-    let key = [
+    let key = crate::i18n::pick(
+        missing.contains(&"--agent <HOST>"),
         "cap.err_non_tty_missing",
         "cap.err_non_tty_missing_with_agent_hint",
-    ][usize::from(missing.contains(&"--agent <HOST>"))];
-    Err(tf1(key, "missing", &missing.join(", ")))
+    );
+    Err(key.replace("{missing}", &missing.join(", ")))
 }
 fn add_native_opts(
     args: &mut Vec<String>,

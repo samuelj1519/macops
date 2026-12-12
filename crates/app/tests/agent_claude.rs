@@ -402,3 +402,55 @@ fn round3_p1_8_user_agent_exact_mise_id_beats_builtin_alias() {
         "user exact mise_id must never mutate builtin codex"
     );
 }
+
+#[test]
+fn round4_p2_17_22_agent_empty_user_mise_stderr_and_missing_mise_exit6() {
+    let env = TestEnv::new("agent-r4-p2");
+    let cfg_dir = env.root.join("xdg/config/mo");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let one_bin = env.write_exec("user-bin/one", "#!/bin/sh\nexit 0\n");
+    // Fake `mise` returning `[]` for user agent's `mise_id`, while builtin codex exists on disk.
+    env.write_exec(
+        "user-bin/mise",
+        "#!/bin/sh\ncase \"$*\" in *ls*) printf '[]\\n' ;; *) exit 0 ;; esac\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    fs::write(
+        cfg_dir.join("agents.json"),
+        r#"{"schema_version":1,"agents":[{"name":"One","executable":"one","mise_id":"npm:@example/one"}]}"#,
+    )
+    .unwrap();
+    let upath = format!("{}:/usr/bin:/bin", one_bin.parent().unwrap().display());
+
+    // P2 #17b: `agent ls --json` still lists builtin agents + user agent cleanly and reports notice on stderr.
+    let ls = env
+        .mo()
+        .env("PATH", &upath)
+        .args(["agent", "ls", "--json"])
+        .output()
+        .unwrap();
+    assert!(ls.status.success(), "{}", text(&ls));
+    let jls: serde_json::Value = serde_json::from_str(&stdout(&ls)).unwrap();
+    assert!(
+        jls.as_array()
+            .is_some_and(|a| a.iter().any(|r| r["Terminal Agent"] == "Codex")),
+        "{jls}"
+    );
+    assert!(
+        !ls.stderr.is_empty(),
+        "expected user-agent mise diagnostic on stderr"
+    );
+
+    // P2 #22: missing `mise` on `agent uninstall` exits 6.
+    let miss = std::process::Command::new(env!("CARGO_BIN_EXE_macops"))
+        .env("HOME", &env.home)
+        .env("XDG_DATA_HOME", env.root.join("xdg/data"))
+        .env("PATH", "/usr/bin:/bin")
+        .args(["agent", "uninstall", "--id", "aqua:openai/codex@0.20.0"])
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(6), "{}", text(&miss));
+}

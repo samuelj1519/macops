@@ -1,11 +1,9 @@
 //! Built-in discovery data and optional read-only Agent registrations.
-
-use crate::i18n::{self, t, tf, tf1};
+use crate::i18n::{self, t, tf1, tf2};
 use crate::{dispatch, output, util};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{io, sync::OnceLock};
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct BuiltinAgent {
     pub(crate) name: String,
@@ -50,12 +48,12 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
         let dup = agents
             .iter()
             .any(|x| x.id == a.id || x.executable.eq_ignore_ascii_case(&a.executable));
-        if dup
+        let bad = dup
             || !valid_name(&a.name)
             || !mise_id(&a.id)
             || !dispatch::scalar(&a.executable)
-            || !a.mise_directory.as_deref().is_none_or(dispatch::scalar)
-        {
+            || !a.mise_directory.as_deref().is_none_or(dispatch::scalar);
+        if bad {
             return None;
         }
         agents.push(a);
@@ -76,10 +74,7 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
         shared.push(name);
     }
     let list = shared.join(t("catalog.list_sep"));
-    let skill_discovery = tf(
-        "catalog.skill_discovery",
-        &[("list", &list), ("separate", sep)],
-    );
+    let skill_discovery = tf2("catalog.skill_discovery", "list", &list, "separate", sep);
     Some(BuiltinCatalog {
         agents,
         skill_discovery,
@@ -110,19 +105,17 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
     for (i, row) in rows.iter().enumerate() {
         let idx = (i + 1).to_string();
         let Ok(a) = serde_json::from_value::<UserAgent>(row.clone()) else {
-            notices.push((
-                key.clone(),
-                tf1("catalog.entry_invalid_fields", "index", &idx),
-            ));
+            let msg = tf1("catalog.entry_invalid_fields", "index", &idx);
+            notices.push((key.clone(), msg));
             continue;
         };
         let same = |e: &str, id: Option<&str>| {
-            let eq_m = a
+            let eq = a
                 .mise_id
                 .as_deref()
                 .zip(id)
                 .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y));
-            a.executable.eq_ignore_ascii_case(e) || eq_m
+            a.executable.eq_ignore_ascii_case(e) || eq
         };
         let clash = builtin
             .agents

@@ -1,5 +1,4 @@
 //! Individual skill commands (`mo skill`), shared inventory, and `gh-skill` installation.
-
 pub(crate) mod doctor;
 mod gh;
 pub(crate) mod hosted;
@@ -7,9 +6,6 @@ pub(crate) mod invocation;
 pub(crate) mod pack;
 mod pack_browse;
 pub(crate) mod vercel;
-
-use gh::install_gh;
-
 use crate::cli::{self, ObjectArgs, SkillCommand, SkillMode};
 use crate::dispatch::{self, Identity, Worktree};
 use crate::i18n::{t, tf, tf1};
@@ -19,17 +15,16 @@ use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::tty;
 use crate::util::{self, disp, jstr, ok_or};
 use crate::{app, catalog, output};
+use gh::install_gh;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::{env, fs, process::ExitCode};
 use vercel::{Member, names, read_head, skill_name, vercel_name};
-
 pub(crate) const GH: &str = "gh-skill";
 pub(crate) const VERCEL: &str = "skills";
 type Ctx<'a> = (Option<&'a str>, Option<&'a str>);
 type Res<T = ()> = Result<T, String>;
 type Io = io::Result<ExitCode>;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scope(
     pub(super) Identity,
@@ -99,16 +94,21 @@ impl Skill {
         }
     }
     fn cells(&self, home: &Path, raw_scope: bool) -> Vec<String> {
-        let ch = [self.1, ".agents"][usize::from(self.1 == "disk")];
+        let ch = if !raw_scope && self.1 == "disk" {
+            ".agents"
+        } else {
+            self.1
+        };
         let ver = [&self.3, "—"][usize::from(self.3.is_empty())];
         let src = [&self.2, "—"][usize::from(self.2 == t("skill.unverified"))];
         let root = if raw_scope {
             disp(&self.5)
         } else {
+            let fmt = |x: &Path| format!("~/{}", x.display());
             self.5
                 .strip_prefix(home)
                 .ok()
-                .map_or_else(|| disp(&self.5), |x| format!("~/{}", x.display()))
+                .map_or_else(|| disp(&self.5), fmt)
         };
         vec![
             self.0.clone(),
@@ -150,19 +150,22 @@ pub(crate) fn run(c: Option<&SkillCommand>, caller: Option<&str>, proj: Option<&
     let res = match inner {
         SkillCommand::List { args, mode } => read_skills(Some(&args.resolve()), false, *mode, ctx),
         SkillCommand::Show(args) => read_skills(Some(&args.resolve()), true, None, ctx),
-        SkillCommand::Install { write, source } => pack::install_cap(
-            &write.args.resolve(),
+        SkillCommand::Install { write: w, source } => pack::install_cap(
+            &w.args.resolve(),
             source.as_deref(),
             &[],
-            (false, write.preview, false),
+            (false, w.preview, false),
             ctx,
         ),
         SkillCommand::Upgrade(w) => {
             pack::change(&w.args.resolve(), (false, false, w.preview, false), ctx)
         }
-        SkillCommand::Uninstall { write, all_agents } => pack::change(
-            &write.args.resolve(),
-            (false, true, write.preview, *all_agents),
+        SkillCommand::Uninstall {
+            write: w,
+            all_agents,
+        } => pack::change(
+            &w.args.resolve(),
+            (false, true, w.preview, *all_agents),
             ctx,
         ),
         SkillCommand::Doctor { fix, preview } => doctor::run(*fix, *preview, ctx),
@@ -206,12 +209,8 @@ fn read_skills(
         (s, ns)
     };
     Ok(view_inventory(
-        tgt,
-        &scopes,
-        &scope_notices,
-        &home.path,
-        show,
-        mode,
+        (tgt, &scopes, &scope_notices),
+        (&home.path, show, mode),
         ctx,
     ))
 }
@@ -251,6 +250,14 @@ pub(super) fn query(ln: &Launch, sc: &Scope, args: &[String], gh: bool) -> Res<S
     }
     dispatch::query(&cmd, &sc.2.path, args)
 }
+pub(super) fn skill_md_ok(p: &Path) -> Res<bool> {
+    let mf = p.join("SKILL.md");
+    match mf.metadata() {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if doctor::is_dangling_err(&e) => Ok(false),
+        Err(e) => Err(format!("{} · {e}", disp(&mf))),
+    }
+}
 pub(super) fn gh_inventory(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
     match sc.1.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -268,23 +275,18 @@ pub(super) fn gh_inventory(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
         .ok_or_else(|| t("skill.err_catalog_not_array"))?
     {
         let n = util::need(jstr(r, "skillName"), "skill.err_catalog_unverified")?;
-        let s = util::need(jstr(r, "sourceURL"), "skill.err_catalog_unverified")?;
-        let raw_p = util::need(jstr(r, "path"), "skill.err_catalog_unverified")?;
-        let mut p = PathBuf::from(raw_p);
+        let s = r.get("sourceURL").and_then(serde_json::Value::as_str);
+        let s = util::need(s, "skill.err_catalog_unverified")?;
+        if s.is_empty() {
+            continue;
+        }
+        let mut p = PathBuf::from(util::need(jstr(r, "path"), "skill.err_catalog_unverified")?);
         if p.file_name().is_some_and(|f| f == "SKILL.md") {
             p.pop();
         }
-        if p.parent() == Some(&sc.1) {
-            let mf = p.join("SKILL.md");
-            match mf.metadata() {
-                Ok(m) if m.is_file() => {
-                    let ver = jstr(r, "version").unwrap_or_default().into();
-                    out.push(Skill(n.into(), GH, s.into(), ver, p, sc.1.clone()));
-                }
-                Ok(_) => {}
-                Err(e) if doctor::is_dangling_err(&e) => {}
-                Err(e) => return Err(format!("{} · {e}", disp(&mf))),
-            }
+        if p.parent() == Some(&sc.1) && skill_md_ok(&p)? {
+            let ver = jstr(r, "version").unwrap_or_default().into();
+            out.push(Skill(n.into(), GH, s.into(), ver, p, sc.1.clone()));
         }
     }
     Ok(out)
@@ -368,10 +370,17 @@ pub(super) fn open_skill(row: &Skill, home: &Path, ctx: Ctx<'_>) -> io::Result<p
     let wr = matches!(row.1, GH | VERCEL) && row.2 != t("skill.unverified");
     let mut acts = Vec::new();
     if wr {
+        let (qn, qr) = (util::quote(&row.0), util::quote(&disp(&row.5)));
         let act = if row.1 == GH {
-            ActionItem::new(t("skill.act_update")).key('u')
+            let cmd = format!("gh skill update {qn} --dir {qr}");
+            ActionItem::new(t("skill.act_update")).key('u').preview(cmd)
         } else {
-            ActionItem::new(t("skill.act_remove")).key('d').danger()
+            let g = ["", " --global"][usize::from(row.5 == home.join(".agents/skills"))];
+            let cmd = format!("npx skills remove {qn} --agent codex{g}");
+            ActionItem::new(t("skill.act_remove"))
+                .key('d')
+                .danger()
+                .preview(cmd)
         };
         acts.push(act);
     }
@@ -398,12 +407,8 @@ pub(super) fn open_skill(row: &Skill, home: &Path, ctx: Ctx<'_>) -> io::Result<p
     Ok(picker::Flow::Stay)
 }
 fn view_inventory(
-    sel: &ObjectArgs,
-    scs: &[Scope],
-    scope_notices: &[String],
-    home: &Path,
-    show: bool,
-    mode: Option<SkillMode>,
+    (sel, scs, scope_notices): (&ObjectArgs, &[Scope], &[String]),
+    (home, show, mode): (&Path, bool, Option<SkillMode>),
     ctx: Ctx<'_>,
 ) -> Io {
     let col_keys = [
@@ -415,12 +420,13 @@ fn view_inventory(
         "skill.col_scope",
     ];
     let cols = col_keys.map(t);
+    let keep = |r: &Skill| r.matches(sel, scs) && r.matches_mode(mode);
     if tty() && !show {
         let load = || {
-            let all = inventory(scs, home, sel.manager.as_deref()).0;
-            Ok(all
+            Ok(inventory(scs, home, sel.manager.as_deref())
+                .0
                 .into_iter()
-                .filter(|r| r.matches(sel, scs) && r.matches_mode(mode))
+                .filter(keep)
                 .collect())
         };
         let cell = |r: &Skill| r.cells(home, false);
@@ -430,10 +436,7 @@ fn view_inventory(
     }
     let (all, mut notices) = inventory(scs, home, sel.manager.as_deref());
     notices.extend(scope_notices.iter().map(|n| ("project".into(), n.clone())));
-    let rows: Vec<_> = all
-        .iter()
-        .filter(|r| r.matches(sel, scs) && r.matches_mode(mode))
-        .collect();
+    let rows: Vec<_> = all.iter().filter(|r| keep(r)).collect();
     for (m, r) in &notices {
         writeln!(
             io::stderr(),
@@ -456,8 +459,7 @@ fn view_inventory(
             same.iter()
                 .map(|o| tf1("skill.same_name_line", "line", &o.line())),
         );
-        out.extend(inv);
-        out.extend(cl);
+        out.extend(inv.into_iter().chain(cl));
         out.iter().try_for_each(|l| dispatch::print(l))?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -467,16 +469,17 @@ fn view_inventory(
             return Ok(ExitCode::SUCCESS);
         }
     }
-    let json_show = show && cli::output_format() == operation::OutputFormat::Json;
-    if !json_show {
+    if !(show && cli::output_format() == operation::OutputFormat::Json) {
         rows.iter().try_for_each(|r| dispatch::print(&r.line()))?;
         if rows.is_empty() {
             dispatch::print(t("skill.empty_local"))?;
         }
     }
     if show {
-        let code = if rows.len() > 1 { 3 } else { 4 };
-        app::stop_code(code, t("skill.err_missing_or_ambiguous"))
+        app::stop_code(
+            if rows.len() > 1 { 3 } else { 4 },
+            t("skill.err_missing_or_ambiguous"),
+        )
     } else {
         Ok(ExitCode::SUCCESS)
     }
@@ -513,14 +516,11 @@ pub(super) fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
         if cli::output_format().emit_keys(&["skill.col_member", "skill.col_skill_name"], &cells)? {
             return Ok(ExitCode::SUCCESS);
         }
-        let header = tf(
-            "skill.pack_header",
-            &[("source", src), ("manager", mgr), ("dir", &disp(&sc.1))],
-        );
-        dispatch::print(&header)?;
-        for (s, _) in &rows {
-            dispatch::print(&tf1("skill.member_line", "member", s))?;
-        }
+        let d = disp(&sc.1);
+        let vs = [("source", src), ("manager", mgr), ("dir", &d)];
+        dispatch::print(&tf("skill.pack_header", &vs))?;
+        rows.iter()
+            .try_for_each(|(s, _)| dispatch::print(&tf1("skill.member_line", "member", s)))?;
         Ok(ExitCode::SUCCESS)
     })())
 }

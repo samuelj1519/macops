@@ -1,5 +1,4 @@
 //! Native marketplace registration, refresh, and removal for Claude Code and Codex.
-
 use super::{CRes, Context, claude, codex};
 use crate::cli::{self, PluginHost};
 use crate::dispatch::{self, Operation};
@@ -10,7 +9,6 @@ use crate::util::{self, disp, ok_or};
 use crate::{app, object::ObjectKey};
 use std::path::{Path, PathBuf};
 use std::{io, process::ExitCode};
-
 type Res<T = ()> = Result<T, String>;
 type Io = io::Result<ExitCode>;
 pub(crate) type Target<'a> = (bool, &'a Path, &'a Path, &'a Launch);
@@ -29,12 +27,17 @@ pub(crate) struct Market {
     pub(crate) root: Option<PathBuf>,
 }
 impl Market {
-    pub(crate) fn new(n: String, k: String, s: Option<String>, r: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        name: String,
+        kind: String,
+        source: Option<String>,
+        root: Option<PathBuf>,
+    ) -> Self {
         Self {
-            name: n,
-            kind: k,
-            source: s,
-            root: r,
+            name,
+            kind,
+            source,
+            root,
         }
     }
 }
@@ -51,9 +54,7 @@ pub(crate) fn line(m: &Market) -> String {
         root_of(m)
     )
 }
-pub(crate) fn valid_source(v: &str) -> bool {
-    crate::skill::vercel::native_value(v)
-}
+pub(crate) use crate::skill::vercel::native_value as valid_source;
 pub(crate) fn source_key(s: &str) -> String {
     util::source_key(s).unwrap_or_default()
 }
@@ -65,7 +66,9 @@ pub(crate) fn run(
     ctx: Context<'_>,
 ) -> Io {
     match act {
-        Action::Add(s) if !valid_source(s) => return app::stop(t("marketplace.err.expect_source")),
+        Action::Add(s) if !valid_source(s) => {
+            return app::stop(t("marketplace.err.expect_source"));
+        }
         Action::Refresh(n) | Action::Remove(n) if !dispatch::scalar(n) => {
             return app::stop(t("marketplace.err.expect_name"));
         }
@@ -133,15 +136,8 @@ fn remove_impact(
 ) -> String {
     let affected = if is_claude {
         let suf = format!("@{mname}");
-        claude::list(scope, ctx).map(|(ps, _)| {
-            (
-                ps.into_iter()
-                    .filter(|p| !p.candidate && p.id.ends_with(&suf))
-                    .map(|p| p.id)
-                    .collect(),
-                None,
-            )
-        })
+        let filt = |p: claude::Plugin| (!p.candidate && p.id.ends_with(&suf)).then_some(p.id);
+        claude::list(scope, ctx).map(|(ps, _)| (ps.into_iter().filter_map(filt).collect(), None))
     } else {
         codex::market_installed_plugins(&disp(scope), mname)
     };
@@ -186,13 +182,13 @@ pub(crate) fn exec(
             let rel = s.starts_with("./") || s.starts_with("../") || matches!(s, "." | "..");
             let a = if Path::new(s).is_absolute() || rel {
                 let p = dispatch::cwd(ctx.0, ctx.1).map_err(e4)?.path.join(s);
-                let uerr = |e: io::Error| {
+                let ue = |e: io::Error| {
                     (
                         4,
                         tf1("marketplace.err.unreadable_path", "err", &e.to_string()),
                     )
                 };
-                let canon = p.canonicalize().map_err(uerr)?;
+                let canon = p.canonicalize().map_err(ue)?;
                 local_pin = Some((p, dispatch::Identity::directory(&canon).map_err(e4)?));
                 disp(&canon)
             } else {
@@ -237,13 +233,14 @@ pub(crate) fn exec(
         Ok((obs != orig, msg))
     };
     let chk = || {
+        let cur = pick_c(inv()?, act, id).map_err(|(_, e)| e)?;
+        ok_or(cur == orig, t("marketplace.err.changed"))?;
         if let Some((orig_p, dir_id)) = &local_pin {
             let same_p = orig_p.canonicalize().ok().as_deref() == Some(dir_id.path.as_path());
             ok_or(same_p, t("marketplace.err.changed"))?;
             dir_id.check()?;
         }
-        let cur = pick_c(inv()?, act, id).map_err(|(_, e)| e)?;
-        ok_or(cur == orig, t("marketplace.err.changed"))
+        Ok(())
     };
     Ok(op.exec(pv, chk, read))
 }

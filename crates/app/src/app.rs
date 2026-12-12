@@ -1,21 +1,17 @@
 //! App listing, selection, detail view, preview, and native handoff.
-
 use crate::cli::{self, AppCommand as AC, ObjectArgs};
-use crate::i18n::{t, tf, tf1};
-use crate::mise::{
-    self, Class, Install, MiseError, Request, World, claude as claude_install, claude::ID,
-};
+use crate::i18n::{pick, t, tf1, tf2};
+pub(crate) use crate::mise::claude::{adapt, claude_err};
+use crate::mise::{self, Class, Install, MiseError, Request, World, claude as cl_i, claude::ID};
 use crate::native_app::{self, Action, Inventory, Snapshot, execution::Launch};
 use crate::object::{ObjectKey, Selector};
-use crate::plugin::{Context, claude as claude_plugin};
+use crate::plugin::{Context, claude as cl_p};
 use crate::terminal::operation::{self as op, OutputFormat};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::{self as ui, PanelLine};
-use crate::{agent, dispatch, output, util::disp};
+use crate::util::{disp, quote};
+use crate::{agent, dispatch, output};
 use std::{env, fs, io, io::Write as _, path::Path, process::ExitCode, sync::Arc};
-
-pub(crate) use crate::util::exit_code;
-
 const COLS: [&str; 6] = [
     "app.col.name",
     "app.col.manager",
@@ -29,7 +25,6 @@ type Opt<'a> = Option<&'a str>;
 type IoCode = io::Result<ExitCode>;
 type ClaudeRes = Result<Option<Arc<mise::claude::ClaudeInstall>>, MiseError>;
 type MiseView = (Option<mise::Session>, World, Option<MiseError>);
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verb {
     Show,
@@ -54,6 +49,7 @@ enum Item {
     Inst(Install, bool),
     Nat(Arc<Snapshot>, usize),
     Claude(Arc<mise::claude::ClaudeInstall>),
+    Agent(&'static crate::catalog::BuiltinAgent, ObjectKey, String),
 }
 impl Item {
     fn key(&self) -> &ObjectKey {
@@ -62,6 +58,7 @@ impl Item {
             Self::Inst(r, _) => &r.key,
             Self::Nat(s, i) => &s.records[*i].key,
             Self::Claude(c) => &c.0,
+            Self::Agent(_, k, _) => k,
         }
     }
     fn fields(&self) -> ([String; 6], Option<String>) {
@@ -69,20 +66,21 @@ impl Item {
         let (name, ver, st, sc): (&str, &str, &str, String) = match self {
             Self::Req(r) => {
                 let note = r.note();
-                let i = usize::from(r.3) * 2 + usize::from(note.is_empty());
                 ex = (!note.is_empty()).then(|| note.into());
-                let st = [
-                    t("app.status.readonly"),
-                    t("app.status.candidate"),
-                    t("app.status.active"),
-                    t("app.status.active"),
-                ][i];
+                let st = if r.3 {
+                    t("app.status.active")
+                } else {
+                    pick(
+                        note.is_empty(),
+                        "app.status.readonly",
+                        "app.status.candidate",
+                    )
+                };
                 ("Node", &r.1, st, format!("{} {}", r.2.label(), key.scope))
             }
             Self::Inst(i, ok) => {
                 ex = (!*ok).then(|| t("app.note.mise_unverified").into());
-                let st =
-                    [t("app.status.installed_only"), t("app.status.installed")][usize::from(*ok)];
+                let st = pick(*ok, "app.status.installed_only", "app.status.installed");
                 let sc = tf1("app.scope.install", "path", &disp(&i.canonical));
                 ("Node", &i.version, st, sc)
             }
@@ -91,16 +89,23 @@ impl Item {
                 ex = lim.map(str::to_owned);
                 let g = rec.group.as_deref().and_then(Path::file_name);
                 let f = |x: &std::ffi::OsStr| tf1("app.scope.group", "name", &x.to_string_lossy());
+                let st = pick(
+                    lim.is_some(),
+                    "app.status.installed",
+                    "app.status.view_only",
+                );
                 let sc = g.map_or_else(|| key.scope.clone(), f);
-                let st = [t("app.status.installed"), t("app.status.view_only")]
-                    [usize::from(lim.is_some())];
                 (&rec.name, &rec.version, st, sc)
             }
             Self::Claude(c) => {
-                let st = [t("app.status.declared_only"), t("app.status.installed")]
-                    [usize::from(c.4.is_some())];
+                let st = pick(
+                    c.4.is_some(),
+                    "app.status.declared_only",
+                    "app.status.installed",
+                );
                 ("Claude Code", &c.3, st, key.scope.clone())
             }
+            Self::Agent(sp, _, v) => (&sp.name, v, t("app.status.installed"), key.scope.clone()),
         };
         let (m, i) = (key.manager.clone(), key.id.clone());
         ([name.into(), m, ver.into(), st.into(), sc, i], ex)
@@ -159,15 +164,13 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         raw
     };
     if matches!(cmd, Some(AC::Pin(_))) {
-        return claude_install::pin(&owned, prev);
+        return cl_i::pin(&owned, prev);
     }
     if let Some(res) = route_agent(cmd, &owned, verb, (prev, tty), ctx) {
         return res;
     }
     let (mgr, id, sc) = owned.parts();
-    if let Some(m) = mgr
-        && !matches!(m, "mise" | "homebrew" | "npm" | "pnpm")
-    {
+    if let Some(m) = mgr.filter(|m| !matches!(*m, "mise" | "homebrew" | "npm" | "pnpm")) {
         return stop(&tf1("app.err.unsupported_manager", "manager", m));
     }
     if verb == Verb::Install {
@@ -188,28 +191,32 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         && mgr.is_none_or(|x| x == "mise")
         && id.is_none_or(|x| x == ID)
         && sc.is_none_or(|x| x == "global");
-    if cl && id == Some(ID) {
-        return open_claude(ctx, tty && !list);
+    if cl && !list && id == Some(ID) {
+        return cl_i::open_app(ctx, tty);
     }
-    let view = load_view(ctx, mgr, sc, cl, verb == Verb::Show);
-    let fl = (prev, tty, list);
-    dispatch(&view, verb, Selector::new(mgr, id, sc), fl, ctx)
+    let (view, sel) = (
+        load_view(ctx, mgr, sc, cl, verb == Verb::Show),
+        Selector::new(mgr, id, sc),
+    );
+    dispatch(&view, verb, sel, (prev, tty, list), ctx)
 }
 type Flags = (bool, bool);
 fn route_agent(
     c: Option<&AC>,
     s: &ObjectArgs,
     v: Verb,
-    f: Flags,
+    (pv, tty): Flags,
     ctx: Context<'_>,
 ) -> Option<IoCode> {
-    let ((pv, tty), (mgr, id, sc)) = (f, s.parts());
+    let (mgr, id, sc) = s.parts();
     let (is_m, may_m) = (mgr == Some("mise"), mgr.is_none_or(|m| m == "mise"));
     let man = id.and_then(mise::agents::managed);
     match v {
-        Verb::Show if may_m && sc.is_none_or(|x| x == "global") => {
-            let (sp, show) = (man.filter(|x| x.id != ID)?, matches!(c, Some(AC::Show(_))));
-            Some(agent::show_application(sp, tty && show, ctx))
+        Verb::Show
+            if matches!(c, Some(AC::Show(_))) && may_m && sc.is_none_or(|x| x == "global") =>
+        {
+            let sp = man.filter(|x| x.id != ID)?;
+            Some(agent::show_application(sp, tty, ctx))
         }
         Verb::Upgrade(lat)
             if (is_m && (man.is_some() || id.is_none())) || (may_m && id == Some(ID)) =>
@@ -219,7 +226,7 @@ fn route_agent(
             } else if man.is_some_and(|x| x.id != ID) {
                 mise::agents::deliver(s, false, pv)
             } else {
-                claude_install::run(mise::claude::Action::Upgrade, s, pv)
+                cl_i::run(mise::claude::Action::Upgrade, s, pv)
             })
         }
         Verb::Uninstall if is_m => {
@@ -229,13 +236,13 @@ fn route_agent(
         _ => None,
     }
 }
-struct View(MiseView, Inventory, Option<ClaudeRes>);
+struct View(MiseView, Inventory, Option<ClaudeRes>, Vec<Item>);
 fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) -> View {
     std::thread::scope(|s| {
         let do_n = mgr.is_none_or(|m| m != "mise");
         let nj = do_n.then(|| s.spawn(move || Inventory::scan(mgr)));
         let cj = cl.then(|| s.spawn(|| mise::open(None)?.claude().map(|v| v.map(Arc::new))));
-        let (mut ses, mut err, mut world) = (None, None, World::empty());
+        let (mut ses, mut err, mut world, mut ags) = (None, None, World::empty(), Vec::new());
         if mgr.is_none_or(|m| m == "mise") {
             let cwde = |e: io::Error| MiseError::Text(tf1("app.err.cwd", "err", &e.to_string()));
             let r = env::current_dir()
@@ -247,7 +254,7 @@ fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) 
                     if res.is_err() && list {
                         match x.installed_node_checked() {
                             Ok(v) => world.3 = v,
-                            Err(ie) => world.4 = Some(claude_install::reason(&ie)),
+                            Err(ie) => world.4 = Some(cl_i::reason(&ie)),
                         }
                     }
                     res.map(|w| (x, w))
@@ -256,9 +263,14 @@ fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) 
                 Ok((x, w)) => (ses, world) = (Some(x), w),
                 Err(e) => err = Some(e),
             }
+            if list {
+                let (rows, note) = mise::agents::standalone_list(ses.as_ref());
+                ags.extend(rows.into_iter().map(|(s, k, v)| Item::Agent(s, k, v)));
+                world.4 = world.4.or(note);
+            }
         }
         let inv = nj.and_then(|j| j.join().ok()).unwrap_or_default();
-        View((ses, world, err), inv, cj.and_then(|j| j.join().ok()))
+        View((ses, world, err), inv, cj.and_then(|j| j.join().ok()), ags)
     })
 }
 fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
@@ -280,53 +292,59 @@ fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
     }
     for i in &v.0.1.3 {
         let keep = ok(&i.key) && sc_ok(None, &i.canonical);
-        out.extend(keep.then(|| Item::Inst(i.clone(), v.0.0.is_some())));
+        out.extend(keep.then(|| Item::Inst(i.clone(), v.0.0.is_some() && i.installed)));
     }
-    if let Some(Ok(Some(c))) = &v.2 {
+    if let Some(Ok(Some(c))) = &v.2
+        && sel.scope.is_none_or(|s| s == "global")
+        && sel.id.is_none_or(|x| x == ID)
+    {
         out.push(Item::Claude(Arc::clone(c)));
+    }
+    for ag in &v.3 {
+        let ok_id = |sp, k: &ObjectKey| {
+            sel.id
+                .is_none_or(|x| k.id == x || mise::agents::hit_builtin(sp, x))
+        };
+        if let Item::Agent(sp, k, _) = ag
+            && sel.manager.is_none_or(|m| m == "mise")
+            && sel.scope.is_none_or(|s| s == "global")
+            && ok_id(sp, k)
+        {
+            out.push(ag.clone());
+        }
     }
     let nat = v.1.rows(sel.id, sel.scope);
     out.extend(nat.into_iter().map(|(s, i)| Item::Nat(s, i)));
     out
 }
-pub(crate) fn claude_err(e: &MiseError) -> io::Result<()> {
-    let msg = output::sanitize(&claude_install::reason(e), false);
-    let line = tf("app.notice.claude", &[("id", ID), ("msg", &msg)]);
-    writeln!(io::stderr(), "{line}")
-}
 fn print_notices(v: &View) -> io::Result<()> {
-    if cli::output_format() != OutputFormat::Text {
-        return Ok(());
-    }
     if let Some(Err(e)) = &v.2 {
         claude_err(e)?;
     }
-    let ms = v.0.2.iter().map(claude_install::reason);
+    let ms = v.0.2.iter().map(cl_i::reason);
     for m in ms.chain(v.0.1.4.iter().cloned()) {
         let _ = stop(&tf1("app.notice.mise", "msg", &m));
     }
     for n in &v.1.notices {
-        let _ = stop(&tf(
-            "app.notice.manager",
-            &[("manager", n.0.name()), ("msg", &n.1)],
-        ));
+        let m = tf2("app.notice.manager", "manager", n.0.name(), "msg", &n.1);
+        let _ = stop(&m);
     }
     Ok(())
 }
 fn query_notices(v: &View) -> Vec<(String, String)> {
-    let m =
-        v.0.2
-            .iter()
-            .map(|e| ("mise".into(), claude_install::reason(e)));
+    let m = v.0.2.iter().map(|e| ("mise".into(), cl_i::reason(e)));
     let i = v.0.1.4.iter().map(|s| ("mise".into(), s.clone()));
-    let ns = &v.1.notices;
-    let p = ns
-        .iter()
-        .filter(|n| n.2 && !n.3)
-        .map(|n| (n.0.name().into(), n.1.clone()));
-    m.chain(i).chain(p).collect()
+    let ns = v.1.notices.iter().filter(|n| n.2 && !n.3);
+    m.chain(i)
+        .chain(ns.map(|n| (n.0.name().into(), n.1.clone())))
+        .collect()
 }
 fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCode {
+    if let Item::Agent(sp, key, _) = item {
+        let rm = verb == Verb::Uninstall;
+        let sel = ObjectArgs::of("mise", if rm { &key.id } else { &sp.id }, "global");
+        return mise::agents::deliver(&sel, rm, prev);
+    }
     if let Item::Nat(snap, idx) = item {
         let act = match verb {
             Verb::Upgrade(latest) => Action::Upgrade { latest },
@@ -363,24 +381,26 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
     } else {
         &[]
     };
-    let oper = dispatch::Operation::new(
-        (verb.title(), item.key(), t("app.impact.mise")),
-        (&launch, &plan.0, &plan.1),
-        (false, ek),
-    );
-    let chk = || ses.recheck(&plan).map_err(|e| claude_install::reason(&e));
+    let head = (verb.title(), item.key(), t("app.impact.mise"));
+    let oper = dispatch::Operation::new(head, (&launch, &plan.0, &plan.1), (false, ek));
+    let chk = || ses.recheck(&plan).map_err(|e| cl_i::reason(&e));
     let rd = || {
-        let rm = ses
-            .read_removed(&plan)
-            .map_err(|e| claude_install::reason(&e))?;
-        let idx = usize::from(verb == Verb::Unuse) * 2 + usize::from(rm);
-        let keys = [
-            "app.verify.install_remains",
-            "app.verify.install_removed",
-            "app.verify.request_remains",
-            "app.verify.request_removed",
-        ];
-        Ok((rm, t(keys[idx]).into()))
+        let rm = ses.read_removed(&plan).map_err(|e| cl_i::reason(&e))?;
+        let un = verb == Verb::Unuse;
+        let k = if un {
+            pick(
+                rm,
+                "app.verify.request_remains",
+                "app.verify.request_removed",
+            )
+        } else {
+            pick(
+                rm,
+                "app.verify.install_remains",
+                "app.verify.install_removed",
+            )
+        };
+        Ok((rm, k.into()))
     };
     let (code, ver) = oper.run_plan(prev, chk, Some(&rd))?;
     if pause {
@@ -391,30 +411,43 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
 type Fl3 = (bool, bool, bool);
 fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) -> IoCode {
     let ((prev, tty, list), mut items) = (fl, view_items(v, sel));
-    let avail = v.0.0.is_some()
-        || !v.0.1.3.is_empty()
-        || v.1.available()
-        || matches!(v.2, Some(Ok(Some(_))));
+    let has_m = v.0.0.is_some() || !v.0.1.3.is_empty() || !v.3.is_empty();
+    let avail = has_m || v.1.available() || matches!(v.2, Some(Ok(Some(_))));
     if list || (verb == Verb::Show && sel.id.is_none() && sel.scope.is_none()) {
         print_notices(v)?;
-        if !avail {
-            return Ok(ExitCode::FAILURE);
-        }
-        return print_world(&v.0.1, &items);
+        return if avail {
+            print_world(&v.0.1, &items)
+        } else {
+            Ok(ExitCode::FAILURE)
+        };
     }
     items.retain(|it| match verb {
-        Verb::Upgrade(_) => matches!(it, Item::Nat(..)),
+        Verb::Upgrade(_) => matches!(it, Item::Nat(..) | Item::Agent(..)),
         Verb::Unuse => matches!(it, Item::Req(_)),
         Verb::Uninstall => !matches!(it, Item::Req(_)),
         _ => true,
     });
+    let nb = t("native_app.err.no_native_bin");
     if items.is_empty() {
         print_notices(v)?;
-        return stop(t("app.err.no_match"));
+        if verb != Verb::Show {
+            let m_miss = sel.manager.is_none_or(|m| m == "mise")
+                && matches!(v.0.2, Some(MiseError::NotFound | MiseError::Start(_)));
+            if m_miss {
+                return stop_code(6, t("app.err.mise_not_found"));
+            }
+            if sel.manager.is_some() && !v.1.available() && v.1.notices.iter().any(|n| n.1 == nb) {
+                return stop_code(6, nb);
+            }
+        }
+        return stop_code(
+            [4, 1][usize::from(verb == Verb::Show)],
+            t("app.err.no_match"),
+        );
     }
     let abs = sel.manager.is_some() && sel.scope.is_some_and(|s| Path::new(s).is_absolute());
-    let mise_pend = (v.0.2.is_some() || v.0.1.4.is_some()) && verb == Verb::Uninstall;
-    let pend = mise_pend || v.1.notices.iter().any(|n| n.2);
+    let pend = ((v.0.2.is_some() || v.0.1.4.is_some()) && verb == Verb::Uninstall)
+        || v.1.notices.iter().any(|n| n.2);
     let one = items.len() == 1 && (verb == Verb::Show || (!pend || abs) && sel.id.is_some());
     let chosen = if one {
         if !tty || !matches!(items.first(), Some(Item::Claude(_))) {
@@ -431,16 +464,15 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
         return stop_code(3, &tf1("app.err.ambiguous", "items", &joined));
     } else {
         let rows: Vec<Vec<String>> = items.iter().map(|i| i.fields().0.into()).collect();
-        let ns = query_notices(v);
-        picker::rows_with_notices(&COLS.map(t), &rows, &ns, t("app.title.multi_objects"), 0)?
-            .map(|i| items[i].clone())
+        let (ns, ttl) = (query_notices(v), t("app.title.multi_objects"));
+        picker::rows_with_notices(&COLS.map(t), &rows, &ns, ttl, 0)?.map(|i| items[i].clone())
     };
     let Some(item) = chosen else {
         return Ok(ExitCode::SUCCESS);
     };
     if verb == Verb::Show {
         if matches!(item, Item::Claude(_)) {
-            return open_claude(ctx, tty);
+            return cl_i::open_app(ctx, tty);
         }
         let acts = actions_for(&v.0.1, &item);
         if cli::output_format() == OutputFormat::Json {
@@ -449,8 +481,11 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
             let doc = serde_json::json!({"name":n,"manager":m,"id":id,"version":ver,"status":st,"scope":item.key().scope,"scope_label":sc,"actions":a});
             return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
         }
-        let ns = item.notes(!acts.is_empty());
-        let ls: Vec<_> = ns.into_iter().map(PanelLine::Item).collect();
+        let ls: Vec<_> = item
+            .notes(!acts.is_empty())
+            .into_iter()
+            .map(PanelLine::Item)
+            .collect();
         return op::panel(t("app.title.detail"), &ls).map(|()| ExitCode::SUCCESS);
     }
     if matches!(item, Item::Inst(..) | Item::Req(_)) && sel.id.is_some_and(|x| x != item.key().id) {
@@ -475,7 +510,8 @@ fn browse(ctx: Context<'_>) -> IoCode {
         };
         sel = Some(items[idx].key().clone());
         let reload = match &items[idx] {
-            Item::Claude(_) => open_claude(ctx, true).map(|_| true)?,
+            Item::Claude(_) => cl_i::open_app(ctx, true).map(|_| true)?,
+            Item::Agent(sp, ..) => agent::show_application(sp, true, ctx).map(|_| true)?,
             other => {
                 let acts = actions_for(&v.0.1, other);
                 let dock: Vec<_> = acts.iter().map(|(_, a)| a.clone()).collect();
@@ -491,49 +527,37 @@ fn browse(ctx: Context<'_>) -> IoCode {
         }
     }
 }
-fn open_claude(ctx: Context<'_>, tty: bool) -> IoCode {
-    if tty && let Some(spec) = mise::agents::managed(ID) {
-        return agent::show_application(spec, true, ctx);
-    }
-    let facts = mise::open(None).and_then(|x| x.claude());
-    if let Err(e) = &facts {
-        claude_err(e)?;
-    }
-    if cli::output_format() == OutputFormat::Json {
-        let f = facts.as_ref().ok().and_then(Option::as_ref);
-        let p = f.and_then(|x| x.4.as_ref().map(|p| disp(&p.path)));
-        let doc = serde_json::json!({"name":"Claude Code","manager":"mise","id":ID,"scope":"global","declared":f.is_some(),"request":f.map(|x| &x.2),"version":f.map(|x| &x.3),"config":f.map(|x| disp(&x.1)),"path":p});
-        op::emit_json(&doc)?;
-    } else if let Ok(f) = &facts {
-        claude_install::print(f.as_ref())?;
-    }
-    let has = claude_plugin::config_dir(None).is_ok_and(|d| d.is_dir());
-    Ok([ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(facts.is_err() && !has)])
-}
 fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
-    let key = item.key();
-    let mk = |vb: Verb, ch: char, dng: bool| {
-        let cmd = format!("{} {} {}", key.manager, vb.title(), key.id);
+    let mk = |vb: Verb, ch: char, dng: bool, cmd: String| {
         let act = ActionItem::new(vb.title()).key(ch).preview(cmd);
         (vb, if dng { act.danger() } else { act })
     };
     let uniq = |v: &str| {
-        world
-            .3
-            .iter()
-            .filter(|x| x.installed && x.version == v)
-            .count()
-            == 1
+        let mut it = world.3.iter().filter(|x| x.installed && x.version == v);
+        it.next().is_some() && it.next().is_none()
     };
+    let up = Verb::Upgrade(false);
     match item {
-        Item::Req(r) if r.note().is_empty() => vec![mk(Verb::Unuse, 'U', true)],
-        Item::Inst(i, true) if i.installed && uniq(&i.version) => {
-            vec![mk(Verb::Uninstall, 'x', true)]
+        Item::Req(r) if r.note().is_empty() => {
+            let (p, v) = (quote(&disp(&r.4)), quote(&r.1));
+            let c = format!("mise unuse --no-prune --path {p} node@{v}");
+            vec![mk(Verb::Unuse, 'U', true, c)]
         }
-        Item::Nat(s, i) if s.listing_limit(*i).is_none() => vec![
-            mk(Verb::Upgrade(false), 'u', false),
-            mk(Verb::Uninstall, 'x', true),
-        ],
+        Item::Inst(i, true) if i.installed && uniq(&i.version) => {
+            let c = format!("mise uninstall node@{}", quote(&i.version));
+            vec![mk(Verb::Uninstall, 'x', true, c)]
+        }
+        Item::Nat(s, i) if s.listing_limit(*i).is_none() => {
+            let pv =
+                |a| native_app::Plan::for_record(s, *i, a).map_or_default(|p| p.preview_line());
+            let (u, d) = (pv(Action::Upgrade { latest: false }), pv(Action::Uninstall));
+            vec![mk(up, 'u', false, u), mk(Verb::Uninstall, 'x', true, d)]
+        }
+        Item::Agent(sp, key, _) => {
+            let u = format!("mise upgrade --global {}", quote(&sp.id));
+            let d = format!("mise --no-config uninstall {}", quote(&key.id));
+            vec![mk(up, 'u', false, u), mk(Verb::Uninstall, 'x', true, d)]
+        }
         _ => vec![],
     }
 }
@@ -552,9 +576,9 @@ fn print_world(w: &World, items: &[Item]) -> IoCode {
         {
             dispatch::print(&format!("{} · {}", r.0.scope, r.note()))?;
         } else if matches!(item, Item::Claude(_))
-            && let Ok(d) = claude_plugin::config_dir(None)
+            && let Ok(d) = cl_p::config_dir(None)
         {
-            let _ = dispatch::print(&claude_plugin::label(&d));
+            let _ = dispatch::print(&cl_p::label(&d));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -565,16 +589,4 @@ pub(crate) fn stop_code(code: u8, reason: &str) -> IoCode {
 }
 pub(crate) fn stop(reason: &str) -> IoCode {
     stop_code(1, reason)
-}
-pub(crate) fn adapt(error: MiseError) -> IoCode {
-    match error {
-        MiseError::Text(m) => stop(&m),
-        MiseError::NotFound => stop(t("app.err.mise_not_found")),
-        MiseError::Start(e) => stop_code(6, &tf1("app.err.start_failed", "err", &e.to_string())),
-        MiseError::Native(out) => {
-            op::query_output("mise", &out)?;
-            let _ = stop(t("app.err.query_incomplete"));
-            Ok([exit_code(out.status), ExitCode::FAILURE][usize::from(out.status.success())])
-        }
-    }
 }

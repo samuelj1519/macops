@@ -15,10 +15,8 @@ mod plugin;
 mod skill;
 pub mod terminal;
 pub(crate) mod util;
-
 use cli::{Cli, Section};
 use std::{io, process::ExitCode};
-
 pub fn main_entry() -> ExitCode {
     i18n::init();
     let req = match help::parse() {
@@ -28,11 +26,8 @@ pub fn main_entry() -> ExitCode {
     if let Some(raw) = req.lang.as_deref()
         && i18n::Lang::parse(raw).is_none()
     {
-        let _ = terminal::operation::error(&i18n::tf1(
-            "lang.err.invalid",
-            "value",
-            &output::sanitize(raw, false),
-        ));
+        let s = output::sanitize(raw, false);
+        let _ = terminal::operation::error(&i18n::tf1("lang.err.invalid", "value", &s));
         return ExitCode::from(2);
     }
     cli::set_output_format(&req);
@@ -88,7 +83,6 @@ fn browse(c: Option<&str>, p: Option<&str>) -> io::Result<ExitCode> {
     terminal::picker::browse_table("mo", hdr, true, || Ok(rows.clone()), Clone::clone, run)?;
     Ok(ExitCode::SUCCESS)
 }
-
 #[cfg(test)]
 #[path = "../tests/unit/help.rs"]
 mod help_tests;

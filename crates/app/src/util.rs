@@ -1,6 +1,5 @@
 //! Shared helpers: shell quoting, command formatting, source keys, bounded file reads, strict JSON, exit codes, fuzzy matching, and home directory resolution.
-
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf1, tf2};
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -8,9 +7,7 @@ use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 use std::{env, fmt, fs::OpenOptions, io, io::Read as _};
-
 type Res<T> = Result<T, String>;
-
 pub(crate) fn ok_or(ok: bool, msg: &str) -> Res<()> {
     if ok { Ok(()) } else { Err(msg.into()) }
 }
@@ -86,8 +83,8 @@ pub(crate) fn command_line(program: &Path, args: &[String]) -> String {
 }
 pub(crate) fn source_key(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    let b = raw.strip_prefix("https://github.com/");
-    let b = b
+    let b = raw
+        .strip_prefix("https://github.com/")
         .or_else(|| raw.strip_prefix("git@github.com:"))
         .unwrap_or(raw);
     if raw.is_empty() || raw.chars().any(char::is_control) || b.split('/').any(|s| s == "..") {
@@ -101,9 +98,8 @@ pub(crate) fn source_key(raw: &str) -> Option<String> {
     (!k.is_empty()).then(|| k.to_ascii_lowercase())
 }
 fn read_regular(path: &Path, limit: usize, exact: bool) -> Res<String> {
-    let dp = disp(path);
+    let (dp, mut opt) = (disp(path), OpenOptions::new());
     let err = |e: io::Error| format!("{dp} · {e}");
-    let mut opt = OpenOptions::new();
     let flg = O_NONBLOCK | O_NOFOLLOW;
     let file = opt.read(true).custom_flags(flg).open(path).map_err(err)?;
     if !file.metadata().map_err(err)?.is_file() {
@@ -116,7 +112,7 @@ fn read_regular(path: &Path, limit: usize, exact: bool) -> Res<String> {
     file.take(cap).read_to_end(&mut bytes).map_err(err)?;
     if exact && bytes.len() > limit {
         let lim = limit.to_string();
-        return Err(tf("util.file_too_large", &[("limit", &lim), ("path", &dp)]));
+        return Err(tf2("util.file_too_large", "limit", &lim, "path", &dp));
     }
     match String::from_utf8(bytes) {
         Ok(text) => Ok(text),
@@ -151,10 +147,8 @@ pub(crate) fn parse_json_depth(raw: &str, max_depth: usize) -> Res<Value> {
 struct Strict(usize);
 impl Strict {
     fn sub<E: de::Error>(self) -> Result<Self, E> {
-        self.0
-            .checked_sub(1)
-            .map(Self)
-            .ok_or_else(|| E::custom(t("util.json_too_deep")))
+        let e = || E::custom(t("util.json_too_deep"));
+        self.0.checked_sub(1).map(Self).ok_or_else(e)
     }
 }
 impl<'de> DeserializeSeed<'de> for Strict {
@@ -174,9 +168,8 @@ impl<'de> Visitor<'de> for Strict {
         fmt.write_str("JSON value")
     }
     fn visit_f64<E: de::Error>(self, val: f64) -> Result<Value, E> {
-        Number::from_f64(val)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom(t("util.json_number_out_of_range")))
+        let e = || E::custom(t("util.json_number_out_of_range"));
+        Number::from_f64(val).map(Value::Number).ok_or_else(e)
     }
     json_leaf!(visit_unit() => Value::Null; visit_bool(v: bool) => Value::Bool(v); visit_i64(v: i64) => Value::from(v); visit_u64(v: u64) => Value::from(v); visit_str(v: &str) => Value::String(v.into()););
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
@@ -235,13 +228,11 @@ pub(crate) fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     prev.into_iter().flatten().max()
 }
 pub(crate) fn home_dir() -> Res<PathBuf> {
-    let raw = env::var_os("HOME").ok_or_else(|| t("util.home_unset").to_owned())?;
-    let home = PathBuf::from(raw);
-    ok_or(home.is_absolute(), t("util.home_not_absolute"))?;
-    home.canonicalize()
-        .map_err(|e| tf1("util.home_invalid", "err", &e.to_string()))
+    let home = PathBuf::from(need(env::var_os("HOME"), "util.home_unset")?);
+    ok_t(home.is_absolute(), "util.home_not_absolute")?;
+    let err = |e: io::Error| tf1("util.home_invalid", "err", &e.to_string());
+    home.canonicalize().map_err(err)
 }
-
 #[cfg(test)]
 #[path = "../tests/unit/util.rs"]
 mod tests;

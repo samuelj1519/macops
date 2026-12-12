@@ -1,8 +1,6 @@
 //! Explicit user-level packs installed by Skills CLI into one host's skill directory.
-
-use super::vercel::{
-    Npx, ask_source, display_source, exact_pack_source, source_id, vercel_lock_at, vercel_name,
-};
+use super::vercel::{Npx, ask_source, display_source, exact_pack_source, source_id};
+use super::vercel::{vercel_lock_at, vercel_name};
 use super::{Io, Res, Skill, VERCEL, invocation};
 use crate::cli::{self, PackCommand, PackHost, PackTarget};
 use crate::dispatch::{self, Identity, Operation};
@@ -16,7 +14,6 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{fs, process::ExitCode, time::UNIX_EPOCH};
-
 const HOSTS: [PackHost; 4] = [
     PackHost::Claude,
     PackHost::Agy,
@@ -33,7 +30,6 @@ struct Host(PackHost, Identity, PathBuf);
 type SMap = BTreeMap<String, String>;
 #[derive(PartialEq, Eq)]
 struct Snap(BTreeMap<String, Value>, SMap, BTreeSet<String>);
-
 fn meta(k: PackHost) -> (&'static str, &'static str, &'static str) {
     match k {
         PackHost::Claude => ("Claude Code", "claude-code", ".claude"),
@@ -104,13 +100,14 @@ impl Host {
         Ok(())
     }
     fn md_map(&self, s: &Snap) -> Res<BTreeMap<String, Vec<u8>>> {
-        let one = |n: &String| {
-            let p = self.skills().join(n).join("SKILL.md");
-            fs::read(&p)
-                .map(|b| (n.clone(), b))
-                .map_err(|e| format!("{} · {e}", disp(&p)))
-        };
-        s.1.keys().map(one).collect()
+        s.1.keys()
+            .map(|n| {
+                let p = self.skills().join(n).join("SKILL.md");
+                fs::read(&p)
+                    .map(|b| (n.clone(), b))
+                    .map_err(|e| format!("{} · {e}", disp(&p)))
+            })
+            .collect()
     }
     fn read_removed(&self, ms: &[String]) -> Res<(bool, bool, String)> {
         let mut rem = Vec::new();
@@ -124,13 +121,18 @@ impl Host {
         let msg = if rem.is_empty() {
             t("hosted_pack.all_removed").into()
         } else {
-            tf1(
-                "hosted_pack.still_kept",
-                "names",
-                &rem.join(t("hosted_pack.list_sep")),
-            )
+            let ns = rem.join(t("hosted_pack.list_sep"));
+            tf1("hosted_pack.still_kept", "names", &ns)
         };
         Ok((rem.len() != ms.len(), !rem.is_empty(), msg))
+    }
+    fn check_unique(s: &Snap) -> Res {
+        for n in s.1.keys() {
+            let cnt = s.0.keys().filter(|k| vercel_name(k) == *n).count();
+            let msg = tf1("hosted_pack.err_skill_not_unique", "name", n);
+            ok_or(dispatch::scalar(n) && cnt == 1, &msg)?;
+        }
+        Ok(())
     }
     fn prepare(&self, act: Act, src: &str, pv: bool) -> Res<Io> {
         let pv = cli::preview_only(pv);
@@ -138,16 +140,10 @@ impl Host {
         let before = self.snap(Some(src))?;
         let ok = act == Act::Install || (before.2.is_empty() && !before.1.is_empty());
         ok_or(ok, t("hosted_pack.err_unverified_members"))?;
+        Self::check_unique(&before)?;
         let mut ms = Vec::new();
         if act == Act::Remove {
-            for n in before.1.keys() {
-                let cnt = before.0.keys().filter(|k| vercel_name(k) == *n).count();
-                ok_or(
-                    dispatch::scalar(n) && cnt == 1,
-                    &tf1("hosted_pack.err_skill_not_unique", "name", n),
-                )?;
-                ms.push(n.clone());
-            }
+            ms.extend(before.1.keys().cloned());
             self.check_remove(&ms)?;
         }
         let mut npx = Npx::open(&self.1.path)?;
@@ -156,10 +152,8 @@ impl Host {
                 .env
                 .insert("CLAUDE_CONFIG_DIR".into(), self.2.clone().into_os_string());
         }
-        npx.0.env.insert(
-            "XDG_STATE_HOME".into(),
-            self.2.join(".local/state").into_os_string(),
-        );
+        let state_dir = self.2.join(".local/state").into_os_string();
+        npx.0.env.insert("XDG_STATE_HOME".into(), state_dir);
         let (lbl, agent, _) = meta(self.0);
         let mut args = match act {
             Act::Remove => [vec!["remove".into()], ms.clone()].concat(),
@@ -170,11 +164,12 @@ impl Host {
             args.extend(["--skill", "*", "--copy"].map(str::to_owned));
         }
         let key = ObjectKey::new("skills", src, &disp(&self.skills()));
-        let action = [
-            t("hosted_pack.act_install_pack"),
-            t("hosted_pack.act_refresh_pack"),
-            t("hosted_pack.act_uninstall_pack"),
-        ][act as usize];
+        let ks = [
+            "hosted_pack.act_install_pack",
+            "hosted_pack.act_refresh_pack",
+            "hosted_pack.act_uninstall_pack",
+        ];
+        let action = t(ks[act as usize]);
         let imp = format!("{lbl} · {action}");
         let env: &[&str] = &["PATH", "CLAUDE_CONFIG_DIR", "XDG_STATE_HOME"];
         let op = Operation::new(
@@ -182,10 +177,11 @@ impl Host {
             (&npx.0, &npx.2.cwd, &args),
             (false, env),
         );
-        let before_md = (!(pv || act == Act::Remove))
-            .then(|| self.md_map(&before))
-            .transpose()?
-            .unwrap_or_default();
+        let before_md = if pv || act == Act::Remove {
+            BTreeMap::new()
+        } else {
+            self.md_map(&before)?
+        };
         let still_kept = Cell::new(false);
         let read = || {
             let after = self.snap(Some(src))?;
@@ -194,9 +190,10 @@ impl Host {
                 still_kept.set(kept);
                 return Ok((chg, msg));
             }
-            if !after.2.is_empty() {
+            if !after.2.is_empty() || (act == Act::Refresh && after.1.is_empty()) {
                 return Err(t("hosted_pack.err_unverified_members").into());
             }
+            Self::check_unique(&after)?;
             let after_md = self.md_map(&after)?;
             let ks: Vec<_> = after.1.keys().cloned().collect();
             let msg = if ks.is_empty() {
@@ -294,15 +291,11 @@ fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
     }
     for (src, ms) in groups {
         let c = ms.len().to_string();
-        let line = tf(
-            "hosted_pack.pack_summary_line",
-            &[("source", &src), ("dir", &sdir), ("count", &c)],
-        );
-        dispatch::print(&line)?;
+        let vs = [("source", src.as_str()), ("dir", &sdir), ("count", &c)];
+        dispatch::print(&tf("hosted_pack.pack_summary_line", &vs))?;
         if detail {
-            for n in &ms {
-                dispatch::print(&tf1("hosted_pack.member_line", "member", n))?;
-            }
+            ms.iter()
+                .try_for_each(|n| dispatch::print(&tf1("hosted_pack.member_line", "member", n)))?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -386,16 +379,24 @@ pub(super) fn browse() -> Io {
         let ((src, ms), sd) = (&gs[pick], host.skills());
         let pairs: Vec<_> = ms.iter().map(|m| (m.clone(), String::new())).collect();
         let ml = tf1("hosted_pack.pack_meta", "count", &ms.len().to_string());
-        let notes =
-            presentation::aligned_members(&disp(&sd), &ml, &pairs, presentation::table_width());
+        let w = presentation::table_width();
+        let notes = presentation::aligned_members(&disp(&sd), &ml, &pairs, w);
+        let (agent, qsrc) = (meta(host.0).1, crate::util::quote(src));
+        let qm: Vec<_> = ms.iter().map(|m| crate::util::quote(m)).collect();
+        let ref_cmd = format!("npx skills add {qsrc} --global --agent {agent} --skill '*' --copy");
+        let rm_cmd = format!(
+            "npx skills remove {} --global --agent {agent}",
+            qm.join(" ")
+        );
+        let mk = |k, ch| ActionItem::new(t(k)).key(ch);
         let mut acts = vec![
-            ActionItem::new(t("hosted_pack.act_refresh_pack")).key('u'),
-            ActionItem::new(t("hosted_pack.act_uninstall_pack"))
-                .key('d')
-                .danger(),
+            mk("hosted_pack.act_refresh_pack", 'u').preview(ref_cmd),
+            mk("hosted_pack.act_uninstall_pack", 'd')
+                .danger()
+                .preview(rm_cmd),
         ];
         let agy = (host.0 == PackHost::Agy).then(|| {
-            acts.push(ActionItem::new(t("hosted_pack.act_agy_status")).key('i'));
+            acts.push(mk("hosted_pack.act_agy_status", 'i'));
             acts.len() - 1
         });
         acts.push(ActionItem::new(t("hosted_pack.act_back")));
@@ -404,12 +405,15 @@ pub(super) fn browse() -> Io {
             Some(1) => go(Act::Remove, src)?,
             Some(j) if Some(j) == agy => {
                 let s = display_source(src);
-                let mk =
-                    |n: &String| Skill::new(n.clone(), VERCEL, s.clone(), (sd.join(n), sd.clone()));
-                let sk: Vec<_> = ms.iter().map(mk).collect();
+                let sk: Vec<_> = ms
+                    .iter()
+                    .map(|n| Skill::new(n.clone(), VERCEL, s.clone(), (sd.join(n), sd.clone())))
+                    .collect();
                 let refs: Vec<_> = sk.iter().collect();
-                let ls = invocation::matrix(&refs, &host.1.path, presentation::table_width());
-                picker::message(t("hosted_pack.title_agy_status"), &ls)?;
+                picker::message(
+                    t("hosted_pack.title_agy_status"),
+                    &invocation::matrix(&refs, &host.1.path, w),
+                )?;
             }
             _ => {}
         }

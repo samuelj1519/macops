@@ -3,17 +3,15 @@ use super::execution::{
 };
 use super::{Action, Issue, Kind, Manager, Record, Result, Scope, Snapshot, ensure, is_exec, leaf};
 use super::{path_text, plain_component, read_json, strict_child};
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf1};
 use crate::{object::ObjectKey, util};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{env, ffi::OsStr};
-
 const ALLOWED: &str = "HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_ANALYTICS HOMEBREW_NO_INSTALL_FROM_API \
     HOMEBREW_CACHE HOMEBREW_LOGS HOMEBREW_TEMP HOMEBREW_XDG_CONFIG_HOME HOMEBREW_CASK_OPTS \
     HOMEBREW_NO_AUTOREMOVE HOMEBREW_NO_INSTALL_CLEANUP HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK";
-
 fn is_allowed(k: &str) -> bool {
     ALLOWED.split_whitespace().any(|x| x == k)
 }
@@ -80,7 +78,7 @@ fn brew_env(cwd: &Path) -> Result<Environment> {
         } else if is_allowed(name) {
             out.insert(k, v);
         } else {
-            return Err(tf("brew.err.env_unverified", &[("name", name)]));
+            return Err(tf1("brew.err.env_unverified", "name", name));
         }
     }
     Ok(out)
@@ -118,10 +116,7 @@ pub(crate) fn audit_env(path: &Path) -> Result<Option<PathBuf>> {
             .split_once('=')
             .ok_or_else(|| t("brew.err.env_format"))?;
         let (k, v) = (k.trim(), v.trim().trim_matches(['"', '\'']));
-        ensure(
-            is_allowed(k),
-            &tf("brew.err.env_key_unverified", &[("key", k)]),
-        )?;
+        ensure(is_allowed(k), &tf1("brew.err.env_key_unverified", "key", k))?;
         if k == "HOMEBREW_XDG_CONFIG_HOME" && !v.is_empty() {
             xdg = Some(absolute(Path::new(v))?.into());
         }
@@ -164,7 +159,7 @@ fn scan_formula(scope: &Path, root: &Path, name: &str) -> Result<Vec<Record>> {
     let paths = visible_dirs(root)?;
     ensure(
         !paths.is_empty(),
-        &tf("brew.err.formula_no_version", &[("name", name)]),
+        &tf1("brew.err.formula_no_version", "name", name),
     )?;
     let (sc, mut out) = (path_text(scope)?, Vec::with_capacity(paths.len()));
     for path in paths {
@@ -183,10 +178,11 @@ fn scan_cask(scope: &Path, root: &Path, name: &str) -> Result<Vec<Record>> {
     ensure(ok, t("brew.err.cask_dir"))?;
     let tab = read_json(&meta.join("INSTALL_RECEIPT.json"))?;
     let (id, vpaths) = (brew_id(&tab, name)?, visible_dirs(&meta)?);
-    let ver_s = tab.pointer("/source/version").and_then(Value::as_str);
-    let tv = ver_s
-        .filter(|v| plain_component(v))
-        .ok_or_else(|| t("brew.err.cask_receipt_version"))?;
+    let tv = tab
+        .pointer("/source/version")
+        .and_then(Value::as_str)
+        .filter(|v| plain_component(v));
+    let tv = tv.ok_or_else(|| t("brew.err.cask_receipt_version"))?;
     let has_v = vpaths.iter().any(|p| leaf(p).ok() == Some(tv));
     ensure(has_v, t("brew.err.cask_version_mismatch"))?;
     let (sc, mut rows) = (path_text(scope)?, Vec::new());
@@ -203,7 +199,7 @@ fn scan_cask(scope: &Path, root: &Path, name: &str) -> Result<Vec<Record>> {
     }
     ensure(
         !rows.is_empty(),
-        &tf("brew.err.cask_no_record", &[("name", name)]),
+        &tf1("brew.err.cask_no_record", "name", name),
     )?;
     Ok(rows)
 }

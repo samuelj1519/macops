@@ -1,9 +1,7 @@
 //! Homebrew and global Node package adapters. Native records are read directly from disk.
-
 pub(crate) mod brew;
 pub(crate) mod execution;
 pub(crate) mod node;
-
 use crate::i18n::{t, tf, tf1};
 use crate::util::{self, ok_or as ensure};
 use crate::{app, dispatch::Operation, object::ObjectKey, terminal::operation as op};
@@ -16,11 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::ExitCode;
 use std::{env, fs, io, sync::Arc};
-
 type Result<T> = std::result::Result<T, String>;
 type Issue = (PathBuf, Option<String>, String);
 type Opt<'a> = Option<&'a str>;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Install,
@@ -244,14 +240,18 @@ impl Inventory {
             hits.next().is_none(),
             t("native_app.err.multi_install_scope"),
         )?;
-        let brew = matches!(sc.1, Kind::Formula | Kind::Cask);
-        let name = if brew {
+        let name = if matches!(sc.1, Kind::Formula | Kind::Cask) {
             brew::qualified_name(spec)?
         } else {
             node::package_spec(spec)?.0
         };
-        let key = ObjectKey::new(mgr, spec, path_text(&sc.0)?);
-        prepare_plan(src, Action::Install, key, name, None)
+        prepare_plan(
+            src,
+            Action::Install,
+            ObjectKey::new(mgr, spec, path_text(&sc.0)?),
+            name,
+            None,
+        )
     }
     pub(crate) fn recheck(&self, plan: &Plan) -> Result<()> {
         let (m, ws) = (plan.before.manager, self.ws(plan.before.manager)?);
@@ -312,16 +312,20 @@ impl Inventory {
         Ok(code)
     }
     pub(crate) fn install_direct(mgr: &str, id: &str, sc: &str, pv: bool) -> io::Result<ExitCode> {
-        let inv = Self::scan(Some(mgr));
+        let (inv, nb) = (Self::scan(Some(mgr)), t("native_app.err.no_native_bin"));
         for n in &inv.notices {
-            let _ = app::stop(&tf(
+            let msg = tf(
                 "native_app.notice.pending",
                 &[("manager", n.0.name()), ("msg", &n.1)],
-            ));
+            );
+            let _ = app::stop(&msg);
+        }
+        if inv.entries.is_empty() && inv.notices.iter().any(|n| n.1 == nb) {
+            return app::stop_code(6, nb);
         }
         match inv.install_plan(mgr, id, sc) {
             Ok(p) => inv.deliver("install", &p, pv, false),
-            Err(r) => app::stop(&r),
+            Err(r) => app::stop_code(4, &r),
         }
     }
 }
@@ -409,6 +413,9 @@ impl Plan {
         let r = &before.records[idx];
         prepare_plan(before, act, r.key.clone(), &r.name, Some(idx))
     }
+    pub(crate) fn preview_line(&self) -> String {
+        self.before.launch.preview(&self.args)
+    }
     #[cfg(test)]
     pub(crate) fn command_line(&self) -> String {
         self.before.launch.line(&self.args)
@@ -434,9 +441,12 @@ fn prepare_plan(
 ) -> Result<Plan> {
     let sc = b.scope(&key)?;
     if let Some(r) = b.issue(&sc.0, (act != Action::Install).then_some(nm)) {
-        return Err(tf(
+        return Err(crate::i18n::tf2(
             "native_app.err.source_pending",
-            &[("scope", &sc.0.display().to_string()), ("reason", r)],
+            "scope",
+            &util::disp(&sc.0),
+            "reason",
+            r,
         ));
     }
     let mut hits = b.matches(sc, nm);
@@ -496,40 +506,43 @@ fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
             if util::present(&p)? {
                 (false, t("native_app.obs.record_removed_path_exists").into())
             } else {
-                let msg = [
-                    t("native_app.obs.removed"),
-                    t("native_app.obs.cask_removed"),
-                ][usize::from(sc.1 == Kind::Cask)];
-                (true, msg.into())
+                let k = ["native_app.obs.removed", "native_app.obs.cask_removed"];
+                (true, t(k[usize::from(sc.1 == Kind::Cask)]).into())
             }
         }
-        (Action::Install, _, Some(r)) => (
-            true,
-            tf1("native_app.obs.installed", "details", &r.details()),
-        ),
+        (Action::Install, _, Some(r)) => {
+            if !matches!(sc.1, Kind::Formula | Kind::Cask)
+                && let Some(want) = node::exact_version(&plan.key.id)
+                && r.version != want
+            {
+                let vs = [("want", want), ("got", r.version.as_str())];
+                return Err(tf("native_app.err.version_mismatch", &vs));
+            }
+            let d = r.details();
+            (true, tf1("native_app.obs.installed", "details", &d))
+        }
         (Action::Install, _, None) => (false, t("native_app.obs.install_missing").into()),
         (Action::Upgrade { .. }, Some(o), Some(r)) if o.version != r.version => {
+            let det = r.details();
             let vs = [
                 ("old", o.version.as_str()),
                 ("new", &r.version),
-                ("details", &r.details()),
+                ("details", &det),
             ];
             (true, tf("native_app.obs.upgraded", &vs))
         }
-        (Action::Upgrade { .. }, _, Some(r)) => (
-            false,
-            tf1("native_app.obs.unchanged", "details", &r.details()),
-        ),
+        (Action::Upgrade { .. }, _, Some(r)) => {
+            let d = r.details();
+            (false, tf1("native_app.obs.unchanged", "details", &d))
+        }
         (Action::Upgrade { .. }, _, None) => (false, t("native_app.obs.upgrade_missing").into()),
         (Action::Uninstall, _, _) => (false, t("native_app.obs.still_present").into()),
     })
 }
 fn is_exec(p: &Path) -> Result<()> {
     let m = p.metadata().map_err(|e| e.to_string())?;
-    ensure(
-        m.is_file() && m.permissions().mode() & 0o111 != 0,
-        t("native_app.err.not_executable"),
-    )
+    let ok = m.is_file() && m.permissions().mode() & 0o111 != 0;
+    ensure(ok, t("native_app.err.not_executable"))
 }
 fn read_json(p: &Path) -> Result<Value> {
     let raw = util::read_regular_limited(p, 2 << 20)?;
@@ -543,22 +556,22 @@ fn path_text(p: &Path) -> Result<&str> {
         .ok_or_else(|| t("native_app.err.invalid_path_chars").into())
 }
 fn leaf(p: &Path) -> Result<&str> {
-    let f = p.file_name().and_then(std::ffi::OsStr::to_str);
-    f.ok_or_else(|| t("native_app.err.read_dir_name").into())
+    p.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| t("native_app.err.read_dir_name").into())
 }
 fn strict_child(p: &Path, root: &Path) -> Result<PathBuf> {
-    let t = fs::canonicalize(p).map_err(|e| e.to_string())?;
+    let c = fs::canonicalize(p).map_err(|e| e.to_string())?;
     ensure(
-        t != root && t.starts_with(root),
-        crate::i18n::t("native_app.err.record_outside_scope"),
+        c != root && c.starts_with(root),
+        t("native_app.err.record_outside_scope"),
     )?;
-    Ok(t)
+    Ok(c)
 }
 fn plain_component(t: &str) -> bool {
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"._+-@,".contains(&b);
     t.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && t.bytes().all(ok)
 }
-
 #[cfg(test)]
 mod cask_tests;
 #[cfg(test)]

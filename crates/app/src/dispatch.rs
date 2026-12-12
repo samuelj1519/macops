@@ -1,5 +1,4 @@
 //! Single preview, native command handoff, and same-key readback.
-
 use crate::i18n::{self, t, tf, tf1};
 use crate::native_app::execution::Launch;
 use crate::terminal::{self, operation as op, presentation::PanelLine};
@@ -9,19 +8,11 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, ffi::OsStr, fmt::Write as _};
-
-const GIT_ENV: [&str; 5] = [
-    "GIT_DIR",
-    "GIT_COMMON_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_PREFIX",
-];
+const GIT_ENV: &str = "GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX";
 type Res<T = ()> = Result<T, String>;
 type ReadFn<'a> = &'a dyn Fn() -> Res<(bool, String)>;
 type Stat = (u64, u64, Option<(u64, i64, i64, i64, i64)>);
 type Out = io::Result<(ExitCode, Option<bool>)>;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
     pub(crate) path: PathBuf,
@@ -59,11 +50,8 @@ impl Identity {
         if Self::at(&self.path).as_ref() == Ok(self) {
             Ok(())
         } else {
-            Err(tf1(
-                "dispatch.preview_path_stale",
-                "path",
-                &util::disp(&self.path),
-            ))
+            let p = util::disp(&self.path);
+            Err(tf1("dispatch.preview_path_stale", "path", &p))
         }
     }
 }
@@ -115,8 +103,9 @@ fn core_overrides(text: &str) -> bool {
             let val = r.split(['#', ';']).next().unwrap_or("").trim();
             let v = val.trim_matches('"').to_ascii_lowercase();
             let bare = matches!(v.as_str(), "true" | "yes" | "on" | "1");
-            let k = k.trim();
-            if k.eq_ignore_ascii_case("worktree") || (k.eq_ignore_ascii_case("bare") && bare) {
+            if k.trim().eq_ignore_ascii_case("worktree")
+                || (k.trim().eq_ignore_ascii_case("bare") && bare)
+            {
                 return true;
             }
         }
@@ -234,10 +223,8 @@ pub(crate) fn query(launch: &Launch, cwd: &Path, args: &[String]) -> Res<String>
     if !res.status.success() || !res.stderr.is_empty() {
         let err = sanitize(String::from_utf8_lossy(&res.stderr).trim(), false);
         let (a, st) = (args.join(" "), res.status.to_string());
-        return Err(tf(
-            "dispatch.query_failed",
-            &[("args", &a), ("status", &st), ("err", &err)],
-        ));
+        let vs = [("args", a.as_str()), ("status", &st), ("err", &err)];
+        return Err(tf("dispatch.query_failed", &vs));
     }
     String::from_utf8(res.stdout).map_err(|_| t("dispatch.query_not_utf8").to_owned())
 }
@@ -325,7 +312,7 @@ impl<'a> Operation<'a> {
             }
         }
         if self.project {
-            for n in GIT_ENV {
+            for n in GIT_ENV.split(' ') {
                 child.env_remove(n);
             }
         }
@@ -364,7 +351,7 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
             }
         }
         if plan.project {
-            for n in GIT_ENV {
+            for n in GIT_ENV.split(' ') {
                 if env::var_os(n).is_some() {
                     env_diff.insert(n.into(), serde_json::Value::Null);
                 }
@@ -401,10 +388,8 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
         fields.push((t("dispatch.field_details"), v.clone()));
     }
     let text = || {
-        print(&tf(
-            "dispatch.preview_header",
-            &[("title", &title), ("scope", &key.scope)],
-        ))?;
+        let vs = [("title", title.as_str()), ("scope", &key.scope)];
+        print(&tf("dispatch.preview_header", &vs))?;
         print(&tf1("dispatch.preview_cwd", "cwd", &cwd))?;
         if let Some(v) = det.as_deref() {
             print(&tf1("dispatch.preview_details", "details", v))?;
@@ -420,10 +405,11 @@ fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out 
     for attempt in 0..2 {
         match read() {
             Ok((chg, facts)) => {
-                let st = [
-                    t("dispatch.readback_unchanged"),
-                    t("dispatch.readback_changed"),
-                ][usize::from(chg)];
+                let st = i18n::pick(
+                    chg,
+                    "dispatch.readback_unchanged",
+                    "dispatch.readback_changed",
+                );
                 let vs = [
                     ("id", key.id.as_str()),
                     ("scope", &key.scope),
@@ -446,6 +432,5 @@ fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out 
     let final_code = if ok { ExitCode::from(5) } else { code };
     Ok((final_code, None))
 }
-
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,4 @@
 //! Entry points for terminal agents and official Claude Code lifecycle.
-
 use crate::catalog::{self, BuiltinAgent};
 use crate::cli::{self, AgentCommand as AC, ObjectArgs, PluginHost};
 use crate::i18n::{t, tf1};
@@ -12,12 +11,10 @@ use crate::{app, config, dispatch, output, util};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
 type Opt<'a> = Option<&'a str>;
 type IoCode = io::Result<ExitCode>;
 type Sp = Option<&'static BuiltinAgent>;
 type Tool<'a> = (&'a str, &'a str, Sp, &'a [inst::Installed], Option<PathBuf>);
-
 pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode {
     let (ctx, is_tty) = ((caller, project), tty());
     match cmd {
@@ -54,22 +51,12 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         }
     }
 }
-fn find_builtin(id: &str) -> Option<&'static BuiltinAgent> {
-    catalog::builtin().ok()?.agents.iter().find(|s| {
-        s.id == id || s.executable.eq_ignore_ascii_case(id) || s.name.eq_ignore_ascii_case(id)
-    })
-}
 fn show_named(name: Opt<'_>, sel: &ObjectArgs, is_tty: bool, ctx: Context<'_>) -> IoCode {
-    let (mgr, id, sc) = sel.parts();
-    let tok = id.or(name);
-    if let Some(t_id) = tok
-        && let Ok(builtin) = catalog::builtin()
-        && let Some(u) = catalog::user(builtin)
-            .0
-            .into_iter()
-            .find(|a| a.mise_id.as_deref() == Some(t_id))
-    {
-        if mgr.is_some_and(|m| m != "mise") || sc.is_some_and(|s| s != "global") {
+    let ((mgr, _, sc), tok) = (sel.parts(), sel.id.as_deref().or(name));
+    let show_u = |u: &catalog::UserAgent| {
+        let bad = mgr.is_some_and(|m| m != "mise" || u.mise_id.is_none())
+            || sc.is_some_and(|s| s != "global");
+        if bad {
             return app::stop(t("agent.err.agent_scope"));
         }
         let info = (
@@ -78,36 +65,42 @@ fn show_named(name: Opt<'_>, sel: &ObjectArgs, is_tty: bool, ctx: Context<'_>) -
             u.mise_id.as_deref(),
             None,
         );
-        return show_tool(info, std::slice::from_ref(&u), is_tty, ctx);
+        show_tool(info, std::slice::from_ref(u), is_tty, ctx)
+    };
+    let users = catalog::builtin().map_or_default(|b| catalog::user(b).0);
+    if let Some(t_id) = tok
+        && let Some(u) = users.iter().find(|a| a.mise_id.as_deref() == Some(t_id))
+    {
+        return show_u(u);
     }
+    let find_b = |id: &str| {
+        catalog::builtin()
+            .ok()?
+            .agents
+            .iter()
+            .find(|s| inst::hit_builtin(s, id))
+    };
     let spec = match tok {
         Some(t_id) => match inst::recognize(&sel.with_target(Some(t_id)), false) {
-            Ok(s) => {
-                s.id.as_deref()
-                    .and_then(find_builtin)
-                    .or_else(|| find_builtin(t_id))
-            }
+            Ok(s) => s.id.as_deref().and_then(find_b).or_else(|| find_b(t_id)),
             Err(r) => return app::stop_code(3, &r),
         },
         None => inst::managed(ID),
     };
     if let Some(s) = spec {
         if s.id == ID {
-            let dir = match claude_plugin::config_dir(sc) {
+            let dir = match claude_plugin::config_dir(sc.filter(|x| *x != "global")) {
                 Ok(d) => d,
-                Err(_) if sc == Some("global") => match claude_plugin::config_dir(None) {
-                    Ok(d) => d,
-                    Err(e) => return app::stop(&e),
-                },
                 Err(r) => return app::stop(&r),
             };
             if mgr.is_some_and(|x| x != "mise") {
                 return app::stop(t("agent.err.claude_scope"));
             }
-            if is_tty {
-                return show_application(s, true, ctx);
-            }
-            return detail(&dir).map(|()| ExitCode::SUCCESS);
+            return if is_tty {
+                show_application(s, true, ctx)
+            } else {
+                detail(&dir).map(|()| ExitCode::SUCCESS)
+            };
         }
         return if mgr.is_none_or(|x| x == "mise") && sc.is_none_or(|s| s == "global") {
             show_application(s, is_tty, ctx)
@@ -115,44 +108,27 @@ fn show_named(name: Opt<'_>, sel: &ObjectArgs, is_tty: bool, ctx: Context<'_>) -
             app::stop(t("agent.err.agent_scope"))
         };
     }
-    if let Some(t_id) = tok
-        && let Ok(builtin) = catalog::builtin()
-    {
-        let hits: Vec<_> = catalog::user(builtin)
-            .0
-            .into_iter()
-            .filter(|a| {
-                (a.executable.eq_ignore_ascii_case(t_id)
-                    || a.name.eq_ignore_ascii_case(t_id)
-                    || a.mise_id.as_deref() == Some(t_id))
-                    && mgr.is_none_or(|m| m == "mise" && a.mise_id.is_some())
-                    && sc.is_none_or(|s| s == "global")
-            })
-            .collect();
+    if let Some(t_id) = tok {
+        let hit = |a: &&catalog::UserAgent| {
+            (a.executable.eq_ignore_ascii_case(t_id) || a.name.eq_ignore_ascii_case(t_id))
+                && mgr.is_none_or(|m| m == "mise" && a.mise_id.is_some())
+                && sc.is_none_or(|s| s == "global")
+        };
+        let hits: Vec<_> = users.iter().filter(hit).collect();
         match hits.as_slice() {
-            [u] => {
-                let info = (
-                    u.name.as_str(),
-                    u.executable.as_str(),
-                    u.mise_id.as_deref(),
-                    None,
-                );
-                return show_tool(info, std::slice::from_ref(u), is_tty, ctx);
-            }
+            [u] => return show_u(u),
             [] => {}
             _ => {
                 let ms: Vec<_> = hits
                     .iter()
                     .map(|u| format!("{} · {}", u.name, u.executable))
                     .collect();
-                return app::stop_code(
-                    3,
-                    &tf1(
-                        "mise_agents.err.ambiguous_target",
-                        "matches",
-                        &ms.join("\n"),
-                    ),
+                let m = tf1(
+                    "mise_agents.err.ambiguous_target",
+                    "matches",
+                    &ms.join("\n"),
                 );
+                return app::stop_code(3, &m);
             }
         }
     }
@@ -182,12 +158,15 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
     loop {
         let (cl_res, inv_res) = std::thread::scope(|s| {
             let c = (!is_tty).then(|| s.spawn(|| mise::open(None).and_then(|x| x.claude())));
-            let inv = mise::open(None).and_then(|x| x.agent_inventory(&u_agents));
+            let inv = mise::open(None).map(|x| x.agent_inventory(&u_agents));
             (c.and_then(|j| j.join().ok()), inv)
         });
         let mut tools: Vec<Tool<'_>> = Vec::new();
         let empty = inst::Inventory::new();
-        let inv = inv_res.as_ref().unwrap_or(&empty);
+        let (inv, inv_errs) = match &inv_res {
+            Ok((m, es)) => (m, es.as_slice()),
+            Err(_) => (&empty, &[][..]),
+        };
         let mut push = |name, exe, id: Opt<'_>, sp| {
             let vs = id.and_then(|k| inv.get(k)).map_or_default(Vec::as_slice);
             let ln = inst::launcher(exe);
@@ -214,7 +193,7 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
                 return dispatch::print(t("agent.empty.agents")).map(|()| ExitCode::SUCCESS);
             }
             let title = [t("agent.title.agents_unverified"), t("agent.title.agents")]
-                [usize::from(inv_res.is_ok())];
+                [usize::from(inv_res.is_ok() && inv_errs.is_empty())];
             let eq = |t: &Tool<'_>| Some(t.1) == focus.as_deref();
             let pos = tools.iter().position(eq).unwrap_or(0);
             let Some(i) = picker::rows_with_notices(&hdr, &rows, &u_notices, title, pos)? else {
@@ -224,13 +203,21 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
             application_detail(&tools[i], ctx)?;
             continue;
         }
-        if cli::output_format().emit_keys(&hdr_keys, &rows)? {
-            return Ok(ExitCode::SUCCESS);
-        }
         let mut err = io::stderr();
         for (src, r) in &u_notices {
             let clean = output::sanitize(&format!("{src} · {r}"), false);
             writeln!(err, "{}", tf1("agent.notice.config", "msg", &clean))?;
+        }
+        let inv_err = inv_res.as_ref().err().map(claude_install::reason);
+        for why in inv_err.iter().chain(inv_errs) {
+            writeln!(
+                err,
+                "{}",
+                tf1("agent.notice.mise_unverified", "reason", why)
+            )?;
+        }
+        if cli::output_format().emit_keys(&hdr_keys, &rows)? {
+            return Ok(ExitCode::SUCCESS);
         }
         let has_claude_tool = tools.iter().any(|t| t.2.is_some_and(|s| s.id == ID));
         let ok = match &cl_res {
@@ -240,14 +227,6 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
             Some(Err(e)) => app::claude_err(e).map(|()| false)?,
             None => false,
         };
-        if let Err(e) = &inv_res {
-            let why = claude_install::reason(e);
-            writeln!(
-                err,
-                "{}",
-                tf1("agent.notice.mise_unverified", "reason", &why)
-            )?;
-        }
         rows.iter()
             .try_for_each(|r| dispatch::print(&r.join(" · ")))?;
         let any = ok || !tools.is_empty();
@@ -269,8 +248,15 @@ fn show_tool(
     ctx: Context<'_>,
 ) -> IoCode {
     let ln = inst::launcher(exe);
-    let inv = match mise::open(None).and_then(|s| s.agent_inventory(users)) {
-        Ok(i) => i,
+    let inv = match mise::open(None) {
+        Ok(s) => {
+            let (m, errs) = s.agent_inventory(users);
+            for why in errs {
+                let msg = tf1("agent.notice.mise_unverified", "reason", &why);
+                let _ = writeln!(io::stderr(), "{msg}");
+            }
+            m
+        }
         Err(e) if ln.is_none() && sp.is_some() => return app::adapt(e),
         Err(_) => inst::Inventory::new(),
     };
@@ -282,11 +268,8 @@ fn show_tool(
     if !tty {
         if cli::output_format() == op::OutputFormat::Json {
             let [agent, version, status, source] = tool_cells(&tool);
-            let installs: Vec<_> = tool
-                .3
-                .iter()
-                .map(|(v, p)| serde_json::json!({"version": v, "path": util::disp(&p.path)}))
-                .collect();
+            let row = |(v, p): &inst::Installed| serde_json::json!({"version": v, "path": util::disp(&p.path)});
+            let installs: Vec<_> = tool.3.iter().map(row).collect();
             let doc = serde_json::json!({"agent":agent,"id":id,"executable":exe,"version":version,"status":status,"source":source,"launcher":tool.4.as_deref().map(util::disp),"installs":installs});
             return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
         }
@@ -302,38 +285,33 @@ fn application_detail(tool: &Tool<'_>, ctx: Context<'_>) -> io::Result<()> {
     let (mut keys, mut items) = (Vec::new(), Vec::new());
     let mut add = |k: u8, it| (keys.push(k), items.push(it));
     let claude_dir = claude_plugin::config_dir(None).ok();
+    let act = |k, ch| ActionItem::new(t(k)).key(ch);
     if tool.2.is_some_and(|s| s.id == ID) {
-        add(
-            0,
-            ActionItem::new(t("agent.action.installed_plugins")).key('p'),
-        );
-        add(5, ActionItem::new(t("agent.action.view_markets")).key('m'));
+        add(0, act("agent.action.installed_plugins", 'p'));
+        add(5, act("agent.action.view_markets", 'm'));
         if claude_dir
             .as_deref()
             .is_some_and(|d| claude_plugin::settings_path(d).is_file())
         {
-            add(6, ActionItem::new(t("agent.action.view_settings")).key('s'));
+            add(6, act("agent.action.view_settings", 's'));
         }
     } else if tool.2.is_some_and(|s| s.id == "aqua:openai/codex") {
-        add(1, ActionItem::new(t("agent.action.view_plugins")).key('l'));
-        add(2, ActionItem::new(t("agent.action.view_markets")).key('m'));
+        add(1, act("agent.action.view_plugins", 'l'));
+        add(2, act("agent.action.view_markets", 'm'));
     }
     let spec = tool
         .2
         .filter(|s| s.mise_directory.is_some() && !tool.3.is_empty());
     if let Some(s) = spec {
-        let cmd = format!("mise upgrade {}", s.id);
-        add(
-            3,
-            ActionItem::new(t("agent.action.upgrade_global"))
-                .key('u')
-                .preview(cmd),
-        );
+        let qid = util::quote(&s.id);
+        let up = format!("mise upgrade --global {qid}");
+        let rm = format!("mise --no-config uninstall {qid}@<version>");
+        add(3, act("agent.action.upgrade_global", 'u').preview(up));
         add(
             4,
-            ActionItem::new(t("agent.action.uninstall_version"))
-                .key('x')
-                .danger(),
+            act("agent.action.uninstall_version", 'x')
+                .danger()
+                .preview(rm),
         );
     }
     let [_, ver, st, src] = tool_cells(tool);
@@ -357,9 +335,8 @@ fn application_detail(tool: &Tool<'_>, ctx: Context<'_>) -> io::Result<()> {
                     let row = |(v, p): &inst::Installed| vec![v.clone(), util::disp(&p.path)];
                     let vs: Vec<_> = tool.3.iter().map(row).collect();
                     let hdr = [t("agent.col.version"), t("agent.col.path")];
-                    let Some(vi) =
-                        picker::choose_row(&hdr, &vs, t("agent.title.choose_uninstall"))?
-                    else {
+                    let ttl = t("agent.title.choose_uninstall");
+                    let Some(vi) = picker::choose_row(&hdr, &vs, ttl)? else {
                         continue;
                     };
                     format!("{}@{}", s.id, tool.3[vi].0)

@@ -1,8 +1,6 @@
 //! Shared object key across all entry points (config, app, and plugin); no entry-specific keys.
-
 use crate::util::quote;
 use std::fmt;
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub(crate) struct ObjectKey {
     pub(crate) manager: String,
@@ -32,12 +30,12 @@ pub(crate) struct Selector<'a> {
 }
 #[allow(dead_code, reason = "shared selector helpers tested by unit/object.rs")]
 impl<'a> Selector<'a> {
-    pub(crate) fn new(m: Option<&'a str>, id: Option<&'a str>, sc: Option<&'a str>) -> Self {
-        Self {
-            manager: m,
-            id,
-            scope: sc,
-        }
+    pub(crate) fn new(
+        manager: Option<&'a str>,
+        id: Option<&'a str>,
+        scope: Option<&'a str>,
+    ) -> Self {
+        Self { manager, id, scope }
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.manager.is_none() && self.id.is_none() && self.scope.is_none()
@@ -63,7 +61,6 @@ impl<'a> Selector<'a> {
         xs.iter().filter(move |x| s.matches(key(x)))
     }
 }
-
 #[cfg(test)]
 #[path = "../tests/unit/object.rs"]
 mod tests;

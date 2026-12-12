@@ -1182,3 +1182,470 @@ fn round3_p1_3_claude_tui_respects_project_scope_and_locks_mismatched_rows() {
         text(&p2)
     );
 }
+
+#[test]
+fn round4_p1_1_claude_marketplace_add_refresh_remove_keeps_scratch_alive() {
+    let env = TestEnv::new("plug-r4-mkt");
+    let claude_dir = env.home.join(".claude");
+    let fresh = env.root.join("fresh-mkt");
+    let existing = claude_dir.join("plugins/marketplaces/mkt");
+    fs::create_dir_all(fresh.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(existing.join(".claude-plugin")).unwrap();
+    fs::write(
+        claude_dir.join("plugins/installed_plugins.json"),
+        r#"{"plugins":{}}"#,
+    )
+    .unwrap();
+    let km = claude_dir.join("plugins/known_marketplaces.json");
+    fs::write(
+        &km,
+        format!(
+            r#"{{"mkt":{{"source":{{"source":"path","path":"{}"}},"installLocation":"{}"}}}}"#,
+            existing.display(),
+            existing.display()
+        ),
+    )
+    .unwrap();
+    let (data_dir, cfg_dir, _, claude_log) = seed_fake_mise_claude(&env);
+    let claude_bin = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
+    fs::write(
+        &claude_bin,
+        format!(
+            r#"#!/bin/sh
+set -eu
+[ -d "$PWD" ] || exit 88
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  *"marketplace add"*)
+    printf '{{"mkt":{{"source":{{"source":"path","path":"{ex}"}},"installLocation":"{ex}"}},"fresh":{{"source":{{"source":"path","path":"{fr}"}},"installLocation":"{fr}"}}}}' > '{km}' ;;
+  *"marketplace remove"*)
+    printf '{{"mkt":{{"source":{{"source":"path","path":"{ex}"}},"installLocation":"{ex}"}}}}' > '{km}' ;;
+esac
+exit 0
+"#,
+            log = claude_log.display(),
+            ex = existing.display(),
+            fr = fresh.display(),
+            km = km.display(),
+        ),
+    )
+    .unwrap();
+    let run_cl = |args: &[&str]| {
+        env.mo()
+            .env("MISE_DATA_DIR", &data_dir)
+            .env("MISE_CONFIG_DIR", &cfg_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let fresh_s = fresh.to_str().unwrap();
+    let pv = run_cl(&["market", "add", fresh_s, "--host", "claude", "--preview"]);
+    assert!(pv.status.success(), "{}", text(&pv));
+    assert!(!claude_log.exists(), "preview must not invoke claude");
+
+    let add = run_cl(&["market", "add", fresh_s, "--host", "claude"]);
+    assert!(add.status.success(), "{}", text(&add));
+    let ref_out = run_cl(&["market", "refresh", "fresh", "--host", "claude"]);
+    assert!(ref_out.status.success(), "{}", text(&ref_out));
+    let rm = run_cl(&["market", "remove", "fresh", "--host", "claude"]);
+    assert!(rm.status.success(), "{}", text(&rm));
+    assert_eq!(fs::read_to_string(&claude_log).unwrap().lines().count(), 3);
+}
+
+#[test]
+fn round4_p1_7_codex_market_source_mutation_during_first_and_second_query() {
+    let env = TestEnv::new("plug-r4-mkt-mut");
+    let codex_home = env.home.join(".codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    let mkt = env.root.join("local-mkt");
+    let alt = env.root.join("alt-mkt");
+    fs::create_dir_all(mkt.join(".codex-plugin")).unwrap();
+    fs::create_dir_all(alt.join(".codex-plugin")).unwrap();
+    let cnt = env.root.join("q-count");
+    let mode = env.root.join("q-mode");
+    let log = env.root.join("codex-writes.log");
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = plugin ] && [ "$2" = marketplace ] && [ "$3" = list ]; then
+  n=$(cat '{cnt}' 2>/dev/null || echo 0)
+  n=$((n + 1)); echo "$n" > '{cnt}'
+  m=$(cat '{mode}')
+  if [ "$m" = "first" ] && [ "$n" = "1" ]; then rm -rf '{mkt}'; printf 'file\n' > '{mkt}'; fi
+  if [ "$m" = "second" ] && [ "$n" = "2" ]; then rm -rf '{mkt}'; ln -s '{alt}' '{mkt}'; fi
+  printf '{{"marketplaces":[]}}\n'; exit 0
+fi
+printf '%s\n' "$*" >> '{log}'
+exit 0
+"#,
+            cnt = cnt.display(),
+            mode = mode.display(),
+            mkt = mkt.display(),
+            alt = alt.display(),
+            log = log.display(),
+        ),
+    );
+    let run_cx = |args: &[&str]| {
+        env.mo()
+            .env("CODEX_HOME", &codex_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Mutate local source during 2nd `marketplace list` query (kills Mutation 3).
+    fs::write(&mode, "second").unwrap();
+    let r2 = run_cx(&["market", "add", mkt.to_str().unwrap(), "--host", "codex"]);
+    assert_eq!(r2.status.code(), Some(4), "{}", text(&r2));
+    assert!(!log.exists(), "2nd-query source swap must not write");
+
+    // Reset and mutate local source during 1st `marketplace list` query.
+    let _ = fs::remove_file(&mkt);
+    fs::create_dir_all(mkt.join(".codex-plugin")).unwrap();
+    let _ = fs::remove_file(&cnt);
+    fs::write(&mode, "first").unwrap();
+    let r1 = run_cx(&["market", "add", mkt.to_str().unwrap(), "--host", "codex"]);
+    assert_eq!(r1.status.code(), Some(4), "{}", text(&r1));
+    assert!(!log.exists(), "1st-query source replacement must not write");
+}
+
+#[test]
+fn round4_p1_8_claude_project_layer_pinned_blocks_parent_fallback() {
+    let env = TestEnv::new("plug-r4-pin");
+    let claude_dir = env.home.join(".claude");
+    let parent = env.root.join("parent");
+    let sub = parent.join("sub");
+    init_git_repo(&parent);
+    init_git_repo(&sub);
+    let (data_dir, cfg_dir, _, claude_log) = seed_fake_mise_claude(&env);
+    let claude_mkt = claude_dir.join("plugins/marketplaces/mkt");
+    fs::create_dir_all(claude_mkt.join(".claude-plugin")).unwrap();
+    fs::write(
+        claude_mkt.join(".claude-plugin/marketplace.json"),
+        r#"{"plugins":[{"name":"demo"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("plugins/known_marketplaces.json"),
+        format!(
+            r#"{{"mkt":{{"source":{{"source":"path","path":"{}"}},"installLocation":"{}"}}}}"#,
+            claude_mkt.display(),
+            claude_mkt.display()
+        ),
+    )
+    .unwrap();
+    for r in [&claude_dir, &parent.join(".claude"), &sub.join(".claude")] {
+        fs::create_dir_all(r).unwrap();
+        fs::write(
+            r.join("settings.json"),
+            r#"{"enabledPlugins":{"demo@mkt":true}}"#,
+        )
+        .unwrap();
+    }
+    fs::write(
+        claude_dir.join("plugins/installed_plugins.json"),
+        format!(
+            r#"{{"plugins":{{"demo@mkt":[{{"scope":"project","projectPath":"{}","version":"1.0"}},{{"scope":"project","projectPath":"{}","version":"1.0"}}]}}}}"#,
+            parent.display(),
+            sub.display()
+        ),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", env.bin.display());
+    let py = r#"
+import os, pty, select, shutil, subprocess, sys, time
+mo, sub, home, path, md, mc = sys.argv[1:]
+m, s = pty.openpty()
+env = {"HOME": home, "PATH": path, "MISE_DATA_DIR": md, "MISE_CONFIG_DIR": mc, "TERM": "xterm-256color", "NO_COLOR": "1"}
+p = subprocess.Popen([mo, "plugin", "ls", "--host", "claude", "--layer", "project", "--project-dir", sub], cwd=sub, stdin=s, stdout=s, stderr=s, env=env)
+os.close(s)
+buf, stage = bytearray(), 0
+end = time.monotonic() + 8
+while time.monotonic() < end and p.poll() is None:
+    if select.select([m], [], [], 0.1)[0]:
+        try:
+            c = os.read(m, 4096)
+            if not c: break
+            buf.extend(c)
+        except OSError: break
+    try:
+        if stage == 0 and b"demo@mkt" in buf:
+            os.write(m, b"\r"); stage = 1; time.sleep(0.15)
+        elif stage == 1:
+            shutil.rmtree(os.path.join(sub, ".git"))
+            os.write(m, b"\r"); stage = 2; time.sleep(0.25)
+        elif stage == 2:
+            os.write(m, b"\rq"); stage = 3; time.sleep(0.15)
+        elif stage == 3:
+            os.write(m, b"q"); stage = 4
+    except OSError: break
+rc = p.wait(timeout=3); os.close(m); sys.stdout.buffer.write(buf); sys.exit(rc)
+"#;
+    let out = Command::new("python3")
+        .args([
+            "-c",
+            py,
+            env!("CARGO_BIN_EXE_macops"),
+            sub.to_str().unwrap(),
+            env.home.to_str().unwrap(),
+            &path,
+            data_dir.to_str().unwrap(),
+            cfg_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !claude_log.exists(),
+        "subrepo .git removal must block parent switch:\n{}",
+        text(&out)
+    );
+    assert!(
+        fs::read_to_string(parent.join(".claude/settings.json"))
+            .unwrap()
+            .contains("true")
+    );
+}
+
+#[test]
+fn round4_mutation1_claude_cli_fallback_locks_project_row_in_user_tui() {
+    let env = TestEnv::new("plug-r4-m1");
+    let claude_dir = env.home.join(".claude");
+    let repo = env.root.join("repo");
+    init_git_repo(&repo);
+    let (data_dir, cfg_dir, _, claude_log) = seed_fake_mise_claude(&env);
+    let claude_mkt = claude_dir.join("plugins/marketplaces/mkt");
+    fs::create_dir_all(claude_mkt.join(".claude-plugin")).unwrap();
+    fs::write(
+        claude_dir.join("plugins/known_marketplaces.json"),
+        format!(
+            r#"{{"mkt":{{"source":{{"source":"path","path":"{}"}},"installLocation":"{}"}}}}"#,
+            claude_mkt.display(),
+            claude_mkt.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"enabledPlugins":{"proj@mkt":true}}"#,
+    )
+    .unwrap();
+    let claude_bin = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
+    fs::write(
+        &claude_bin,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *"--available"*) exit 21 ;;
+  *"plugin list --json"*)
+    printf '[{{"id":"proj@mkt","scope":"project","projectPath":"{p}","enabled":true}},{{"id":"proj@mkt","scope":"user","enabled":true}}]\n'
+    exit 0 ;;
+  *) printf '%s\n' "$*" >> '{log}'; exit 0 ;;
+esac
+"#,
+            p = repo.display(),
+            log = claude_log.display(),
+        ),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", env.bin.display());
+    let out = Command::new("python3")
+        .args([
+            "-c",
+            R3_CLAUDE_PTY_PY,
+            env!("CARGO_BIN_EXE_macops"),
+            repo.to_str().unwrap(),
+            env.home.to_str().unwrap(),
+            &path,
+            data_dir.to_str().unwrap(),
+            cfg_dir.to_str().unwrap(),
+            "plugin",
+            "ls",
+            "--host",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        !claude_log.exists(),
+        "Mutation 1: project row in CLI-fallback user TUI must remain read-only:\n{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn round4_p2_13_15_codex_show_best_effort_and_missing_installed_key() {
+    let env = TestEnv::new("plug-r4-cx");
+    let codex_home = env.home.join(".codex");
+    let side_dir = env.root.join("side-mkt");
+    let plugin_dir = side_dir.join("plugins/demo");
+    fs::create_dir_all(side_dir.join(".codex-plugin")).unwrap();
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(side_dir.join(".codex-plugin/marketplace.json"), "{}").unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            "[marketplaces.side]\nsource = \"{}\"\n[plugins.\"demo@side\"]\nenabled = true\n",
+            side_dir.display()
+        ),
+    )
+    .unwrap();
+    let mode = env.root.join("cx.mode");
+    fs::write(&mode, "partial").unwrap();
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            r#"#!/bin/sh
+m=$(cat '{m}')
+if [ "$1" = plugin ] && [ "$2" = marketplace ] && [ "$3" = list ]; then
+  if [ "$m" = partial ]; then exit 21; fi
+  printf '{{"marketplaces":[{{"name":"side","root":"{sd}","marketplaceSource":{{"sourceType":"local","source":"{sd}"}}}}]}}'; exit 0
+fi
+if [ "$1" = plugin ] && [ "$2" = list ]; then
+  if [ "$m" = partial ]; then
+    printf '{{"installed":[],"available":[{{"pluginId":"demo@side","marketplaceName":"side","source":{{"source":"local","path":"{pd}"}},"installed":false,"enabled":false}}]}}\n'
+    exit 0
+  fi
+  printf '{{"available":[]}}\n'; exit 0
+fi
+exit 0
+"#,
+            m = mode.display(),
+            sd = side_dir.display(),
+            pd = plugin_dir.display(),
+        ),
+    );
+    let run = |args: &[&str]| {
+        env.mo()
+            .env("CODEX_HOME", &codex_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P2 #13: `plugin show` matches `plugin ls` when `marketplace list` fails (exit 21) and single-market query succeeds.
+    let ls = run(&["plugin", "ls", "--host", "codex", "--json"]);
+    let sh = run(&["plugin", "show", "demo@side", "--host", "codex", "--json"]);
+    assert!(
+        ls.status.success() && sh.status.success(),
+        "{}\n{}",
+        text(&ls),
+        text(&sh)
+    );
+    let jsh: serde_json::Value = serde_json::from_str(&stdout(&sh)).unwrap();
+    assert_eq!(jsh["installed"], false, "{jsh}");
+    assert!(!sh.stderr.is_empty(), "expected stderr warning");
+
+    // P2 #15a: `{"available":[]}` (missing `installed`) preserves configured plugin + unverified note in `market remove`.
+    fs::write(&mode, "no-installed").unwrap();
+    let pv_rm = run(&["market", "remove", "side", "--host", "codex", "--preview"]);
+    assert!(pv_rm.status.success(), "{}", text(&pv_rm));
+    assert!(
+        stdout(&pv_rm).contains("demo@side") && stdout(&pv_rm).contains("could not be verified"),
+        "{}",
+        text(&pv_rm)
+    );
+}
+
+#[test]
+fn round4_p2_15_16_21_claude_non_array_sibling_cli_corrupt_settings_and_preview() {
+    let env = TestEnv::new("plug-r4-cl");
+    let claude_dir = env.home.join(".claude");
+    let claude_mkt = claude_dir.join("plugins/marketplaces/mkt");
+    let (data_dir, cfg_dir, _, _) = seed_fake_mise_claude(&env);
+    fs::create_dir_all(claude_mkt.join(".claude-plugin")).unwrap();
+    fs::write(
+        claude_mkt.join(".claude-plugin/marketplace.json"),
+        r#"{"plugins":[{"name":"good"},{"name":"other"},{"name":"proj"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("plugins/known_marketplaces.json"),
+        format!(
+            r#"{{"mkt":{{"source":{{"source":"path","path":"{}"}},"installLocation":"{}"}}}}"#,
+            claude_mkt.display(),
+            claude_mkt.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("plugins/installed_plugins.json"),
+        r#"{"plugins":{"bad@mkt":{},"good@mkt":[{"scope":"user","version":"1.0"}],"proj@mkt":[{"scope":"project","version":"1.0"}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"enabledPlugins":{"good@mkt":true}}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        env.mo()
+            .env("MISE_DATA_DIR", &data_dir)
+            .env("MISE_CONFIG_DIR", &cfg_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P2 #15b: non-array `bad@mkt` preserves `good@mkt`; missing `projectPath` blocks `proj@mkt` from installable candidates.
+    let good = run(&["plugin", "show", "good@mkt", "--host", "claude"]);
+    assert!(
+        good.status.success() && stdout(&good).contains("good@mkt"),
+        "{}",
+        text(&good)
+    );
+    let repo = env.root.join("repo");
+    init_git_repo(&repo);
+    let args_proj = [
+        "--project-dir",
+        repo.to_str().unwrap(),
+        "plugin",
+        "ls",
+        "--host",
+        "claude",
+        "--layer",
+        "project",
+        "--json",
+    ];
+    let ls_proj = run(&args_proj);
+    assert!(ls_proj.status.success(), "{}", text(&ls_proj));
+    let jproj: serde_json::Value = serde_json::from_str(&stdout(&ls_proj)).unwrap();
+    let has_proj = jproj
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["Plugin"] == "proj@mkt");
+    assert!(
+        !has_proj,
+        "missing projectPath must not be installable: {jproj}"
+    );
+
+    // P2 #21: install preview mentions dependencies; upgrade preview mentions restart.
+    let pv_in = run(&["plugin", "install", "other@mkt", "--preview"]);
+    assert!(stdout(&pv_in).contains("dependencies"), "{}", text(&pv_in));
+    let pv_up = run(&["plugin", "upgrade", "good@mkt", "--preview"]);
+    assert!(stdout(&pv_up).contains("restart"), "{}", text(&pv_up));
+
+    // P2 #16: CLI fallback (no installed_plugins.json) + corrupt `settings.json` -> disable readback exits 5.
+    fs::remove_file(claude_dir.join("plugins/installed_plugins.json")).unwrap();
+    let claude_bin = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
+    fs::write(
+        &claude_bin,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *"plugin list --json"*) printf '[{{"id":"good@mkt","scope":"user","enabled":true}}]\n' ;;
+  *"plugin disable"*) printf '[]\n' > '{}' ;;
+esac
+exit 0
+"#,
+            claude_dir.join("settings.json").display()
+        ),
+    )
+    .unwrap();
+    let dis = run(&["plugin", "disable", "good@mkt"]);
+    assert_eq!(dis.status.code(), Some(5), "{}", text(&dis));
+}

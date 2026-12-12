@@ -611,6 +611,57 @@ fn round3_p2_15_hosted_missing_source_and_unreadable_skill_md_readback() -> io::
     Ok(())
 }
 
+#[test]
+fn round4_p1_11_p2_18_hosted_collision_and_missing_lock_readback() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.put(&format!("{CLAUDE}/settings.json"), "{}")?;
+    fixture.cli(&["install", PACK, "--host", "claude"])?;
+
+    // P1 #11 (hosted pre-write): colliding `demo` / `Demo` lock entries refuse `pack upgrade` with 0 writes.
+    fixture.put(
+        &format!("{CLAUDE}/{LOCK}"),
+        r#"{"version":3,"skills":{"demo":{"source":"owner/pack","installMode":"copy"},"Demo":{"source":"other/pack","installMode":"copy"}}}"#,
+    )?;
+    let before_calls = fixture.calls()?;
+    let col = fixture.run(&["upgrade", PACK, "--host", "claude"])?;
+    assert!(!col.status.success(), "{}", outcome(&col));
+    assert_eq!(fixture.calls()?, before_calls);
+
+    // P1 #11 (hosted post-write): collision appearing after upgrade exits 5 (`readback unverified`).
+    fixture.put(&format!("{CLAUDE}/{LOCK}"), INITIAL)?;
+    let runner = fixture.0.join("bin/npx");
+    fs::write(
+        &runner,
+        format!(
+            "#!/bin/sh\nprintf '%s' '{{\"version\":3,\"skills\":{{\"demo\":{{\"source\":\"owner/pack\",\"installMode\":\"copy\"}},\"Demo\":{{\"source\":\"other/pack\",\"installMode\":\"copy\"}}}}}}' > \"$HOME/{CLAUDE}/{LOCK}\"\nexit 0\n"
+        ),
+    )?;
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700))?;
+    let post = fixture.run(&["upgrade", PACK, "--host", "claude"])?;
+    assert_eq!(post.status.code(), Some(5), "{}", outcome(&post));
+    assert!(
+        outcome(&post).contains("readback unverified"),
+        "{}",
+        outcome(&post)
+    );
+
+    // P2 #18: `pack upgrade` where lockfile vanishes while `SKILL.md` stays exits 5 (never 0).
+    fixture.put(&format!("{CLAUDE}/{LOCK}"), INITIAL)?;
+    fs::write(
+        &runner,
+        format!("#!/bin/sh\nrm -f \"$HOME/{CLAUDE}/{LOCK}\"\nexit 0\n"),
+    )?;
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700))?;
+    let vanished = fixture.run(&["upgrade", PACK, "--host", "claude"])?;
+    assert_eq!(vanished.status.code(), Some(5), "{}", outcome(&vanished));
+    assert!(
+        outcome(&vanished).contains("readback unverified"),
+        "{}",
+        outcome(&vanished)
+    );
+    Ok(())
+}
+
 fn run_menu(fixture: &Fixture, scenario: &str) -> io::Result<()> {
     let driver = include_str!("fixtures/hosted-pack-pty.py");
     let output = Command::new("/usr/bin/python3")

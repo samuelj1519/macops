@@ -5,12 +5,10 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::BTreeMap, env, ffi::OsString, fs, process::Command};
-
 pub(super) type Environment = BTreeMap<OsString, OsString>;
 pub(super) use crate::util::present;
 const PASS: &str = "USER LOGNAME TERM LANG LC_ALL LC_CTYPE \
     XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME";
-
 pub(super) fn entries(p: &Path) -> Result<Vec<PathBuf>> {
     let dir = fs::read_dir(p).map_err(|e| e.to_string())?;
     let mut rows: Vec<_> = dir
@@ -43,10 +41,9 @@ impl Launch {
         Self::with_env(program, Environment::new())
     }
     pub(crate) fn with_env(program: impl Into<PathBuf>, env: Environment) -> Self {
-        let (program, leading) = (program.into(), Vec::new());
         Self {
-            program,
-            leading,
+            program: program.into(),
+            leading: Vec::new(),
             env,
         }
     }
@@ -59,10 +56,13 @@ impl Launch {
             .args(args);
         c
     }
-    #[cfg(test)]
-    pub(crate) fn line(&self, args: &[String]) -> String {
+    pub(crate) fn preview(&self, args: &[String]) -> String {
         let parts: Vec<_> = self.leading.iter().chain(args).cloned().collect();
         util::command_line(&self.program, &parts)
+    }
+    #[cfg(test)]
+    pub(crate) fn line(&self, args: &[String]) -> String {
+        self.preview(args)
     }
 }
 #[derive(Debug)]

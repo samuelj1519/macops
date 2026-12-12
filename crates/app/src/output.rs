@@ -10,7 +10,6 @@ pub(crate) fn sanitize(value: &str, multiline: bool) -> String {
     }
     clean
 }
-
 #[cfg(test)]
 #[path = "../tests/unit/output.rs"]
 mod tests;

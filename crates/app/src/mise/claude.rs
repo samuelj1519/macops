@@ -1,15 +1,13 @@
 //! Verify Claude Code global requests and resolved executables via mise.
-
 use super::{FileId, MiseError, Res, Session, ceilings, dynamic_reason, file_id, find_mise};
 use super::{is_system, is_toml, read_config, unverified, verified};
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf, tf1, tf2};
 use crate::{app, chezmoi, cli::ObjectArgs, dispatch, dispatch::Operation, output, util};
 use crate::{native_app::execution::Launch, object::ObjectKey, terminal::operation};
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, ffi::OsString, fs, process::ExitCode};
-
 pub(crate) const ID: &str = "aqua:anthropics/claude-code";
 // 0: key, 1: config, 2: request, 3: version, 4: program, 5: source, 6: config_text
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,19 +62,22 @@ impl Session {
         let Some(src) = srcs.next() else {
             return Ok(None);
         };
+        let has_alias = src
+            .tools
+            .iter()
+            .any(|t| matches!(t.as_str(), "claude" | "claude-code"));
         let bad = srcs.next().is_some()
             || src.override_flag
             || src.tools.iter().filter(|t| t.as_str() == ID).count() != 1
-            || src
-                .tools
-                .iter()
-                .any(|t| matches!(t.as_str(), "claude" | "claude-code"))
+            || has_alias
             || is_system(&src.entry)
             || !is_toml(&src.entry);
         verified(!bad, t("mise_claude.err.global_source_invalid"))?;
         let cfg = fs::canonicalize(&src.entry).map_err(unverified)?;
-        let ok_c = cfg == src.entry && cfg.is_file() && !is_system(&cfg);
-        verified(ok_c, t("mise_claude.err.global_file_invalid"))?;
+        verified(
+            cfg == src.entry && cfg.is_file() && !is_system(&cfg),
+            t("mise_claude.err.global_file_invalid"),
+        )?;
         let source =
             file_id(&cfg).ok_or_else(|| unverified(t("mise_claude.err.global_file_id")))?;
         let text = read_config(&cfg)?;
@@ -109,15 +110,8 @@ impl Session {
             _ => return Err(unverified(t("mise_claude.err.install_state_invalid"))),
         };
         let key = ObjectKey::new("mise", ID, "global");
-        Ok(Some(ClaudeInstall(
-            key,
-            cfg,
-            req.into(),
-            ver.into(),
-            prog,
-            source,
-            text,
-        )))
+        let rec = ClaudeInstall(key, cfg, req.into(), ver.into(), prog, source, text);
+        Ok(Some(rec))
     }
     pub(crate) fn installed_claude_program(&self) -> Res<Program> {
         let mut progs = Vec::new();
@@ -153,10 +147,8 @@ impl Session {
                 verified(exact_ver(ver), t("mise_claude.err.pin_exact_ver"))?;
                 let doc = toml::from_str::<toml::Value>(&facts.6).ok();
                 let lit = doc.and_then(|v| v.get("tools")?.get(ID)?.as_str().map(str::to_owned));
-                verified(
-                    lit.as_deref() == Some(facts.2.as_str()),
-                    t("mise_claude.err.literal_decl"),
-                )?;
+                let ok = lit.as_deref() == Some(facts.2.as_str());
+                verified(ok, t("mise_claude.err.literal_decl"))?;
                 args.extend(["use", "--global", "--pin"].map(str::to_owned));
                 args.push(format!("{ID}@{ver}"));
             }
@@ -228,9 +220,9 @@ pub(crate) fn run(action: Action<'_>, sel: &ObjectArgs, preview: bool) -> io::Re
     };
     let launch = plan.launch();
     let name = ["upgrade", "pin"][usize::from(matches!(action, Action::Pin(_)))];
-    let imp = t("claude_install.impact.global");
+    let head = (name, &plan.0.0, t("claude_install.impact.global"));
     let op = Operation::new(
-        (name, &plan.0.0, imp),
+        head,
         (&launch, &plan.1, &plan.4),
         (false, &["MISE_CEILING_PATHS"]),
     );
@@ -262,10 +254,7 @@ pub(crate) fn run(action: Action<'_>, sel: &ObjectArgs, preview: bool) -> io::Re
         let mo = format!("mo config re-add {}", util::quote(&util::disp(cfg)));
         let nat = chezmoi::preview_line(&chezmoi::write_args("re-add", Path::new(&key.scope), cfg));
         let text = || {
-            let line = tf(
-                "claude_install.hint.readd_line",
-                &[("mo", &mo), ("nat", &nat)],
-            );
+            let line = tf2("claude_install.hint.readd_line", "mo", &mo, "nat", &nat);
             writeln!(io::stdout(), "{line}")
         };
         operation::suggestion(t("claude_install.hint.readd_title"), None, &mo, &nat, text)?;
@@ -279,19 +268,28 @@ fn clean_diff(p: &Path) -> Result<ObjectKey, String> {
         Ok(_) => Err(tf1("claude_install.err.chezmoi_dirty", "path", &dp)),
         Err(e) => {
             let r = chezmoi::error_reason(&e);
-            Err(tf(
+            Err(tf2(
                 "claude_install.err.chezmoi_diff_failed",
-                &[("path", &dp), ("reason", &r)],
+                "path",
+                &dp,
+                "reason",
+                &r,
             ))
         }
     }
 }
 pub(crate) fn description(f: &ClaudeInstall) -> String {
     let st = match &f.4 {
-        Some(p) => tf(
-            "claude_install.desc.installed",
-            &[("version", &f.3), ("path", &util::disp(&p.path))],
-        ),
+        Some(p) => {
+            let ps = util::disp(&p.path);
+            tf2(
+                "claude_install.desc.installed",
+                "version",
+                &f.3,
+                "path",
+                &ps,
+            )
+        }
         None => t("claude_install.desc.declared_only").to_owned(),
     };
     let (k, cfg) = (&f.0, util::disp(&f.1));
@@ -306,18 +304,63 @@ pub(crate) fn description(f: &ClaudeInstall) -> String {
     tf("claude_install.desc.summary", &vs)
 }
 pub(crate) fn print(facts: Option<&ClaudeInstall>) -> io::Result<()> {
-    let none = || t("claude_install.desc.no_global").to_owned();
-    let line = facts.map_or_else(none, description);
+    let line = facts.map_or_else(|| t("claude_install.desc.no_global").into(), description);
     writeln!(io::stdout(), "{}", output::sanitize(&line, false))
+}
+pub(crate) fn claude_err(e: &MiseError) -> io::Result<()> {
+    let msg = output::sanitize(&reason(e), false);
+    writeln!(
+        io::stderr(),
+        "{}",
+        tf2("app.notice.claude", "id", ID, "msg", &msg)
+    )
+}
+pub(crate) fn adapt(error: MiseError) -> io::Result<ExitCode> {
+    match error {
+        MiseError::Text(m) => app::stop(&m),
+        MiseError::Refused(m) => app::stop_code(4, &m),
+        MiseError::NotFound => app::stop_code(6, t("app.err.mise_not_found")),
+        MiseError::Start(e) => {
+            app::stop_code(6, &tf1("app.err.start_failed", "err", &e.to_string()))
+        }
+        MiseError::Native(out) => {
+            operation::query_output("mise", &out)?;
+            let _ = app::stop(t("app.err.query_incomplete"));
+            let c = util::exit_code(out.status);
+            Ok([c, ExitCode::FAILURE][usize::from(out.status.success())])
+        }
+    }
+}
+pub(crate) fn open_app(ctx: crate::plugin::Context<'_>, tty: bool) -> io::Result<ExitCode> {
+    if tty && let Some(spec) = super::agents::managed(ID) {
+        return crate::agent::show_application(spec, true, ctx);
+    }
+    let facts = super::open(None).and_then(|x| x.claude());
+    if let Err(e) = &facts {
+        app::claude_err(e)?;
+    }
+    if crate::cli::output_format() == operation::OutputFormat::Json {
+        let f = facts.as_ref().ok().and_then(Option::as_ref);
+        let p = f.and_then(|x| x.4.as_ref().map(|p| util::disp(&p.path)));
+        let doc = serde_json::json!({"name":"Claude Code","manager":"mise","id":ID,"scope":"global","declared":f.is_some(),"request":f.map(|x| &x.2),"version":f.map(|x| &x.3),"config":f.map(|x| util::disp(&x.1)),"path":p});
+        operation::emit_json(&doc)?;
+    } else if let Ok(f) = &facts {
+        print(f.as_ref())?;
+    }
+    let has = crate::plugin::claude::config_dir(None).is_ok_and(|d| d.is_dir());
+    Ok([ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(facts.is_err() && !has)])
 }
 pub(crate) fn reason(e: &MiseError) -> String {
     match e {
-        MiseError::Text(m) => m.clone(),
+        MiseError::Text(m) | MiseError::Refused(m) => m.clone(),
         MiseError::Native(o) => {
             let (st, se) = (o.status.to_string(), String::from_utf8_lossy(&o.stderr));
-            tf(
+            tf2(
                 "claude_install.err.mise_exit",
-                &[("status", &st), ("stderr", se.trim())],
+                "status",
+                &st,
+                "stderr",
+                se.trim(),
             )
         }
         MiseError::NotFound => t("claude_install.err.mise_not_found").to_owned(),

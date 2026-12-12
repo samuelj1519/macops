@@ -1,16 +1,13 @@
 //! chezmoi adapter. Queries pass `--color=false` and `--no-pager`; write commands pin `--destination`.
-
 use crate::i18n::{t, tf, tf1};
 use crate::{object::ObjectKey, util, util::disp as d};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::{collections::HashMap, env, fs, io};
-
 type Res<T> = Result<T, AdapterError>;
 const CLEAN: DiffState = DiffState::Known(' ', ' ');
 const ATTRS: &str = "encrypted,modify,script,run,dot,private,readonly,executable,empty,exact,create,remove,symlink,literal";
-
 #[derive(Debug)]
 pub(crate) enum AdapterError {
     Failed(Output),
@@ -48,18 +45,18 @@ impl DiffState {
         if self == CLEAN {
             return t("chezmoi.diff.clean").into();
         }
-        let desc = match (a, b) {
-            (' ', 'M') => t("chezmoi.diff.target_modify"),
-            ('M', ' ') => t("chezmoi.diff.local_modified"),
-            ('M', 'M') => t("chezmoi.diff.both_modified"),
-            (' ', 'A') => t("chezmoi.diff.target_add"),
-            ('A', ' ') => t("chezmoi.diff.local_added"),
-            (' ', 'D') => t("chezmoi.diff.target_delete"),
-            ('D', ' ') => t("chezmoi.diff.local_deleted"),
-            (' ', 'R') => t("chezmoi.diff.run_script"),
-            _ => t("chezmoi.diff.other"),
+        let k = match (a, b) {
+            (' ', 'M') => "chezmoi.diff.target_modify",
+            ('M', ' ') => "chezmoi.diff.local_modified",
+            ('M', 'M') => "chezmoi.diff.both_modified",
+            (' ', 'A') => "chezmoi.diff.target_add",
+            ('A', ' ') => "chezmoi.diff.local_added",
+            (' ', 'D') => "chezmoi.diff.target_delete",
+            ('D', ' ') => "chezmoi.diff.local_deleted",
+            (' ', 'R') => "chezmoi.diff.run_script",
+            _ => "chezmoi.diff.other",
         };
-        format!("{a}{b} · {desc}")
+        format!("{a}{b} · {}", t(k))
     }
     pub(crate) fn suggests_apply(self) -> bool {
         matches!(self, Self::Known(' ', 'A' | 'D' | 'M'))
@@ -174,10 +171,11 @@ impl Session {
             self.1.join(raw)
         };
         let path = lexical(&exp);
-        let msg = [
-            t("chezmoi.err.outside_root"),
-            t("chezmoi.err.unscoped_target"),
-        ][usize::from(path == self.1)];
+        let msg = crate::i18n::pick(
+            path == self.1,
+            "chezmoi.err.outside_root",
+            "chezmoi.err.unscoped_target",
+        );
         ok_or(path != self.1 && path.starts_with(&self.1), msg)?;
         if raw == "~" || raw.starts_with("~/") || raw.contains('/') {
             let ok = !link_inside(&self.1, &exp) && exp.starts_with(&self.1);
@@ -208,8 +206,10 @@ impl Session {
         Ok(out)
     }
     pub(crate) fn diff_text(&self, e: &Entry) -> Res<String> {
-        let safe = !e.7 && !link_inside(e.scope(), &e.0);
-        ok_or(safe, t("chezmoi.err.link_uncertain"))?;
+        ok_or(
+            !e.7 && !link_inside(e.scope(), &e.0),
+            t("chezmoi.err.link_uncertain"),
+        )?;
         if self.2 {
             return Ok(String::new());
         }
@@ -239,22 +239,21 @@ impl Session {
             fs.iter().any(|p| lexical(p) == path),
             ds.iter().any(|p| lexical(p) == path),
         );
-        let sub = |p: &PathBuf| {
+        let ch = fs.iter().chain(&ds).any(|p| {
             let l = lexical(p);
             l.starts_with(path) && l != path
-        };
-        let ch = fs.iter().chain(&ds).any(sub);
+        });
         let dd = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
         let (kind, managed, conflict) = match (ef, ed || ch, dd) {
             (true, _, true) => (Kind::File, true, true),
             (_, true, _) | (_, _, true) => (Kind::Dir, ed || ch, false),
             _ => (Kind::File, ef, false),
         };
-        let source = (ef && !conflict)
+        let src = (ef && !conflict)
             .then(|| self.src_of(path))
             .transpose()?
             .flatten();
-        Ok(self.entry(path, kind, (managed, conflict), source))
+        Ok(self.entry(path, kind, (managed, conflict), src))
     }
     fn entry(&self, path: &Path, k: Kind, (mg, cf): (bool, bool), src: Option<PathBuf>) -> Entry {
         let (a, b) = (self.0.clone(), self.1.clone());
@@ -301,9 +300,8 @@ pub(crate) fn local_file(e: &Entry) -> io::Result<fs::File> {
     let mut opt = fs::OpenOptions::new();
     let flg = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
     let f = opt.read(true).custom_flags(flg).open(&e.0)?;
-    f.metadata()?
-        .is_file()
-        .then_some(f)
+    let ok = f.metadata()?.is_file();
+    ok.then_some(f)
         .ok_or_else(|| io::Error::other(t("chezmoi.err.not_regular_file")))
 }
 pub(crate) fn strict_file_diff(path: &Path) -> Res<(ObjectKey, String)> {
@@ -336,10 +334,10 @@ pub(crate) fn preview_line(args: &[String]) -> String {
 pub(crate) fn error_reason(e: &AdapterError) -> String {
     match e {
         AdapterError::Failed(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
+            let (st, err) = (o.status.to_string(), String::from_utf8_lossy(&o.stderr));
             tf(
                 "chezmoi.err.query_exit",
-                &[("status", &o.status.to_string()), ("err", err.trim())],
+                &[("status", &st), ("err", err.trim())],
             )
         }
         AdapterError::Start(m) | AdapterError::Text(m) => m.clone(),
@@ -387,9 +385,8 @@ fn has_chezmoi_footprint() -> bool {
         h.join(".config/chezmoi"),
         h.join(".local/share/chezmoi"),
     ];
-    let mut ps: Vec<_> = cdirs.into_iter().map(|b| b.join("chezmoi")).collect();
-    ps.extend(ex);
-    ps.iter().any(|p| util::present(p).unwrap_or(true))
+    let ps = cdirs.into_iter().map(|b| b.join("chezmoi")).chain(ex);
+    ps.into_iter().any(|p| util::present(&p).unwrap_or(true))
 }
 pub(crate) fn managed_symlinks() -> Result<Option<Vec<PathBuf>>, String> {
     if crate::dispatch::executable("chezmoi", &[]).is_err() {
@@ -460,12 +457,10 @@ pub(crate) fn scan_source(root: &Path) -> Res<bool> {
             parts.next_back();
             let mut attrs = parts.take_while(|a| ATTRS.split(',').any(|x| x == *a));
             let bad = attrs.any(|a| matches!(a, "encrypted" | "modify" | "script" | "run"));
-            if meta.is_symlink() || bad {
+            if meta.is_symlink() || bad || ((tpl || ext) && (meta.len() > 65_536 || has_tpl())) {
                 risky = true;
             } else if meta.is_dir() {
                 queue.push((path, tpl || name == ".chezmoitemplates"));
-            } else if (tpl || ext) && (meta.len() > 65_536 || has_tpl()) {
-                risky = true;
             }
         }
     }
@@ -510,8 +505,10 @@ fn check_config(home: &Path) -> Res<()> {
         let raw_bad =
             kw.iter().any(|k| low.contains(k)) || (low.contains("diff") && low.contains("command"));
         let bad_t = toml::from_str::<toml::Value>(&text).is_ok_and(|d| unsafe_toml(&d));
-        let safe = !(bad_t || raw_bad || low.contains("\\x"));
-        ok_or(safe, t("chezmoi.err.unsafe_config"))?;
+        ok_or(
+            !(bad_t || raw_bad || low.contains("\\x")),
+            t("chezmoi.err.unsafe_config"),
+        )?;
         return Ok(());
     }
     Ok(())
@@ -563,8 +560,11 @@ fn managed_paths(dest: &Path, inc: &str, path: Option<&Path>) -> Res<Vec<PathBuf
         args.extend(["--", t.as_str()]);
     }
     let raw = run_str(Some(dest), &args)?;
-    let ls = raw.split('\0').filter(|l| !l.is_empty());
-    Ok(ls.map(PathBuf::from).collect())
+    Ok(raw
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 fn run_raw(dest: Option<&Path>, extra: &[&str]) -> Res<Output> {
     let mut cmd = Command::new("chezmoi");
@@ -573,9 +573,10 @@ fn run_raw(dest: Option<&Path>, extra: &[&str]) -> Res<Output> {
         cmd.arg("--destination").arg(dir);
     }
     let map_e = |e: io::Error| {
-        let m = match e.kind() {
-            io::ErrorKind::NotFound => t("chezmoi.err.not_found").into(),
-            _ => e.to_string(),
+        let m = if e.kind() == io::ErrorKind::NotFound {
+            t("chezmoi.err.not_found").into()
+        } else {
+            e.to_string()
         };
         AdapterError::Start(m)
     };

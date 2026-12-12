@@ -1,11 +1,8 @@
 //! Official `~/.claude` single-profile plugin detail and evidence report.
-
 use super::Context;
-use super::claude::{
-    DEFAULT_NAME, Market, Plugin, Target, check_paths, label, layer_cwd, project_root,
-    read_installed, read_markets, select_market, select_plugin, settings_path, valid_id,
-    valid_layer,
-};
+use super::claude::{DEFAULT_NAME, Market, Plugin, Target, check_paths, label, layer_cwd};
+use super::claude::{project_root, read_installed, read_markets, select_market, select_plugin};
+use super::claude::{settings_path, valid_id, valid_layer};
 use crate::dispatch::{self, Identity};
 use crate::i18n::{t, tf, tf1};
 use crate::util::{canon_or, disp, jbool, jstr, need};
@@ -13,14 +10,12 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::{fs, io};
-
 type OptB = Option<bool>;
 type Facts = (
     Result<Option<Value>, String>,
     Result<Option<Market>, String>,
 );
 struct DetailRow(String, OptB, OptB, String, String, Vec<String>);
-
 fn plugin_facts(dir: &Path, ctx: Context<'_>, lay: &str, id: &str) -> Facts {
     let prep = || -> Result<_, String> {
         let (cwd, dir_id) = (layer_cwd(lay, ctx)?, Identity::directory(dir)?);
@@ -32,19 +27,11 @@ fn plugin_facts(dir: &Path, ctx: Context<'_>, lay: &str, id: &str) -> Facts {
         Err(e) => return (Err(e.clone()), Err(e)),
     };
     let mname = id.split_once('@').map_or("", |(_, m)| m);
-    let (fp, fm) = (
-        read_installed(&dir_id.path).transpose(),
-        read_markets(&dir_id.path).transpose(),
-    );
-    if let (Some(pr), Some(mr)) = (&fp, &fm) {
-        let p = pr
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|rs| select_plugin(rs, &cwd.path, lay, id).map_err(|(_, e)| e));
-        let m = mr
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|rs| select_market(rs, mname).map_err(|(_, e)| e));
+    let fp = read_installed(&dir_id.path).transpose();
+    let fm = read_markets(&dir_id.path).transpose();
+    if let (Some(pr), Some(mr)) = (fp, fm) {
+        let p = pr.and_then(|rs| select_plugin(&rs, &cwd.path, lay, id).map_err(|(_, e)| e));
+        let m = mr.and_then(|rs| select_market(&rs, mname).map_err(|(_, e)| e));
         return (p, m);
     }
     match Target::open(&dir_id.path, cwd, true) {
@@ -55,7 +42,6 @@ fn plugin_facts(dir: &Path, ctx: Context<'_>, lay: &str, id: &str) -> Facts {
         Err((_, e)) => (Err(e.clone()), Err(e)),
     }
 }
-
 pub(crate) struct PluginReport(DetailRow);
 impl PluginReport {
     pub(crate) fn status_rows(&self) -> Vec<Vec<String>> {
@@ -75,11 +61,8 @@ impl PluginReport {
     }
 }
 fn yn(v: Option<bool>) -> &'static str {
-    match v {
-        None => t("claude_drift.unverified"),
-        Some(false) => t("claude_drift.no"),
-        Some(true) => t("claude_drift.yes"),
-    }
+    let f = |b| crate::i18n::pick(b, "claude_drift.no", "claude_drift.yes");
+    v.map_or_else(|| t("claude_drift.unverified"), f)
 }
 pub(crate) fn print_detail(dir: &Path, layer: &str, id: &str, ctx: Context<'_>) -> io::Result<()> {
     let r = detail_report(dir, layer, id, ctx).0;
@@ -111,18 +94,14 @@ pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -
         "project" => prj.as_ref().map(|p| p.join(".claude/settings.json")),
         _ => prj.as_ref().map(|p| p.join(".claude/settings.local.json")),
     };
-    let enabled = sf_p.as_ref().and_then(
-        |f| match crate::skill::invocation::read_claude_settings(f) {
-            Ok(None) => Some(false),
-            Ok(Some(v)) => v
-                .as_object()?
-                .get("enabledPlugins")
-                .map_or(Some(false), |x| {
-                    x.as_object()?.get(id).map_or(Some(false), Value::as_bool)
-                }),
-            Err(_) => None,
-        },
-    );
+    let enabled = sf_p.as_ref().and_then(|f| {
+        let doc = crate::skill::invocation::read_claude_settings(f).ok()?;
+        let Some(v) = doc else { return Some(false) };
+        let Some(x) = v.as_object()?.get("enabledPlugins") else {
+            return Some(false);
+        };
+        x.as_object()?.get(id).map_or(Some(false), Value::as_bool)
+    });
     let mut ev = Vec::new();
     if let Err(err) = &plug {
         ev.push(tf1("claude_drift.plugin_readback_unverified", "err", err));
@@ -134,10 +113,8 @@ pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -
             val["version"].as_str().unwrap_or(unk),
             val["installPath"].as_str().unwrap_or(unk),
         );
-        ev.push(tf(
-            "claude_drift.installed_record",
-            &[("version", ver), ("loc", loc)],
-        ));
+        let rec = crate::i18n::tf2("claude_drift.installed_record", "version", ver, "loc", loc);
+        ev.push(rec);
         let (inst, cdir) = (Path::new(loc), canon_or(dir.to_path_buf()));
         let ok = inst.starts_with(cdir.join("plugins"))
             && dispatch::path_chain(&cdir, inst).is_ok()
@@ -146,11 +123,11 @@ pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -
             ev.push(t("claude_drift.member_location_unverified").into());
         } else if Identity::directory(&inst.join("skills")).is_ok() {
             let host = id.split_once('@').map_or("", |(h, _)| h);
-            for e in fs::read_dir(inst.join("skills"))
+            let rd = fs::read_dir(inst.join("skills"))
                 .into_iter()
                 .flatten()
-                .flatten()
-            {
+                .flatten();
+            for e in rd {
                 let sk = e.path().join("SKILL.md");
                 if sk.symlink_metadata().is_ok_and(|m| m.is_file())
                     && Identity::at(&sk).is_ok()
@@ -185,10 +162,12 @@ fn detail_market_path(mkt: &Result<Option<Market>, String>, owner: &Path) -> Str
         return t("claude_drift.market.checkout_unverified").into();
     };
     let od = canon_or(owner.to_path_buf());
-    let st = [
-        t("claude_drift.market.external"),
-        t("claude_drift.market.own_status"),
-    ][usize::from(act.starts_with(od.join("plugins/marketplaces")))];
+    let own = act.starts_with(od.join("plugins/marketplaces"));
+    let st = crate::i18n::pick(
+        own,
+        "claude_drift.market.external",
+        "claude_drift.market.own_status",
+    );
     format!("{} → {} · {st}", reg.display(), act.display())
 }
 #[cfg(test)]
@@ -211,19 +190,20 @@ pub(super) fn parse_lenient(
         if let Some((l, cwd)) = filter
             && sc.is_some_and(valid_layer)
             && (sc != Some(l)
-                || (l != "user" && jstr(i, "projectPath").map(Path::new) != Some(cwd)))
+                || (l != "user" && jstr(i, "projectPath").is_some_and(|p| Path::new(p) != cwd)))
         {
             continue;
         }
         let one = (|| -> Result<Option<Plugin>, String> {
-            let id = need(
-                jstr(i, "id").filter(|x| valid_id(x)),
-                "claude_plugin.err.missing_full_id",
-            )?;
+            let raw_id = jstr(i, "id").filter(|x| valid_id(x));
+            let id = need(raw_id, "claude_plugin.err.missing_full_id")?;
             let sc = need(
                 sc.filter(|s| valid_layer(s)),
                 "claude_plugin.err.missing_scope",
             )?;
+            if filter.is_some() && sc != "user" {
+                need(jstr(i, "projectPath"), "claude_plugin.err.missing_worktree")?;
+            }
             let en = need(jbool(i, "enabled"), "claude_plugin.err.missing_enabled")?;
             Ok((!id.ends_with("@builtin")).then(|| Plugin::new(id.into(), sc, en, false)))
         })();

@@ -1,18 +1,16 @@
 //! GitHub CLI (`gh skill`) single-member and pack installation.
-
 use super::vercel::{read_head, same_source, skill_name};
 use super::{
     GH, Io, Member, Res, Scope, Skill, catalog, dest, gh_inventory, launch, mutation_paths, query,
 };
 use crate::dispatch::{self, Identity, Operation};
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf1, tf2};
 use crate::native_app::execution::Launch;
 use crate::object::ObjectKey;
 use crate::plugin::codex as codex_plugin;
 use crate::util::{disp, need, ok_or, ok_t};
 use std::collections::BTreeSet;
 use std::path::Path;
-
 fn resolve_gh(
     ln: &Launch,
     sc: &Scope,
@@ -42,10 +40,8 @@ fn resolve_gh(
             } else {
                 let args = ["skill", "preview", src, req].map(str::to_owned);
                 let pv = query(ln, sc, &args, true)?;
-                ok_t(
-                    pv.contains("── SKILL.md ──"),
-                    "skill.err_native_preview_incomplete",
-                )?;
+                let ok = pv.contains("── SKILL.md ──");
+                ok_t(ok, "skill.err_native_preview_incomplete")?;
                 let first = pv.lines().find(|x| !x.trim().is_empty());
                 let leaf = first.and_then(|x| x.strip_suffix('/')?.rsplit('/').next());
                 need(
@@ -65,10 +61,8 @@ fn resolve_gh(
     }
     let mut ds = BTreeSet::new();
     let ok_s = |(_, n): &Member| dispatch::scalar(n) && ds.insert(dest(n, GH));
-    ok_t(
-        !sel.is_empty() && sel.iter().all(ok_s),
-        "skill.err_select_members_or_all",
-    )?;
+    let ok = !sel.is_empty() && sel.iter().all(ok_s);
+    ok_t(ok, "skill.err_select_members_or_all")?;
     ok_t(all || sel.len() == 1, "skill.err_gh_single_or_all")?;
     let loc_ok = loc.is_none() || all || cat.iter().filter(|(_, n)| *n == sel[0].1).count() == 1;
     ok_t(loc_ok, "skill.err_local_source_ambiguous")?;
@@ -85,10 +79,8 @@ fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Opt
                 && same_source(&r.2, src)
         });
         let found = it.next().cloned();
-        ok_or(
-            it.next().is_none(),
-            &tf1("skill.err_source_readback_ambiguous", "name", mn),
-        )?;
+        let msg = tf1("skill.err_source_readback_ambiguous", "name", mn);
+        ok_or(it.next().is_none(), &msg)?;
         out.push(found);
     }
     Ok(out)
@@ -119,27 +111,21 @@ pub(super) fn install_gh(
     };
     let key = ObjectKey::new(GH, src, &sc.1.to_string_lossy());
     let sels: Vec<_> = ms.iter().map(|(s, _)| s.as_str()).collect();
-    let tag = [t("skill.tag_member"), t("skill.tag_pack")][usize::from(all)];
+    let tag = crate::i18n::pick(all, "skill.tag_member", "skill.tag_pack");
     let imp = format!("{tag} · {}", sels.join(", "));
     let hd = (t("skill.op_install_skill"), &key, imp.as_str());
     let op = Operation::new(hd, (&ln, &sc.2.path, &args), (sc.3.is_some(), &[]));
     let verify = || {
-        ok_t(
-            resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms,
-            "skill.err_preview_changed",
-        )
+        let same = resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms;
+        ok_t(same, "skill.err_preview_changed")
     };
     let read = || {
         let cur = observed_gh(&ln, sc, src, &ms)?;
-        let (done, tot) = (
-            cur.iter().filter(|s| s.is_some()).count().to_string(),
-            ms.len().to_string(),
-        );
+        let done = cur.iter().filter(|s| s.is_some()).count().to_string();
+        let tot = ms.len().to_string();
         let chg = before.as_ref().is_some_and(|p| *p != cur);
-        Ok((
-            chg,
-            tf("skill.confirmed_ratio", &[("done", &done), ("total", &tot)]),
-        ))
+        let msg = tf2("skill.confirmed_ratio", "done", &done, "total", &tot);
+        Ok((chg, msg))
     };
     Ok(op.run(pv, verify, read, |ok| match (ok, &local) {
         (true, Some(s)) => codex_plugin::hint(&s.path, &sels),
