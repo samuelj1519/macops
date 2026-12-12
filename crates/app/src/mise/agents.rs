@@ -2,7 +2,7 @@
 
 use super::{Res, Session, claude, err, find_mise, unverified, valid_version, verified};
 use crate::catalog::{self, BuiltinAgent, UserAgent};
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf1};
 use crate::native_app::execution::Launch;
 use crate::{app, cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
 use std::collections::BTreeMap;
@@ -26,7 +26,21 @@ pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs,
     let Some(tok) = sel.id.as_deref().filter(|_| ok_m) else {
         return Ok(sel.clone());
     };
-    let agents = &catalog::builtin().map_err(str::to_owned)?.agents;
+    let builtin = catalog::builtin().map_err(str::to_owned)?;
+    let users = catalog::user(builtin).0;
+    let base_tok = versioned
+        .then(|| tok.rsplit_once('@').map(|(b, _)| b))
+        .flatten()
+        .unwrap_or(tok);
+    let u_hit = |u: &UserAgent| {
+        u.mise_id
+            .as_deref()
+            .is_some_and(|m| m == tok || m == base_tok)
+    };
+    if users.iter().any(u_hit) {
+        return Ok(sel.clone());
+    }
+    let agents = &builtin.agents;
     let hit = |s: &BuiltinAgent, t: &str| {
         s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
     };
@@ -49,9 +63,10 @@ pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs,
             .iter()
             .map(|s| format!("{} · {}", s.name, s.id))
             .collect();
-        return Err(tf(
+        return Err(tf1(
             "mise_agents.err.ambiguous_target",
-            &[("matches", &xs.join("\n"))],
+            "matches",
+            &xs.join("\n"),
         ));
     };
     let mut out = sel.clone();
@@ -75,11 +90,7 @@ pub(crate) fn resolve_app_target(
     let (Some(tok), Some(rid)) = (raw.id.as_deref(), rec.id.as_deref()) else {
         return Ok(rec);
     };
-    let base = if managed(rid).is_some() {
-        rid
-    } else {
-        rid.rsplit_once('@').map_or(rid, |(b, _)| b)
-    };
+    let base = managed(rid).map_or_else(|| rid.rsplit_once('@').map_or(rid, |(b, _)| b), |_| rid);
     if tok == base || tok == rid {
         return Ok(rec);
     }
@@ -89,16 +100,19 @@ pub(crate) fn resolve_app_target(
         return Ok(raw.clone());
     }
     let mise_sc = raw.scope.as_deref().is_none_or(|s| s == "global");
-    let has_mise = if mise_sc && let Some(spec) = managed(base) {
+    let mut mise_vers = Vec::new();
+    let has_mise = if let Some(spec) = managed(base).filter(|_| mise_sc) {
         match super::open(None) {
             Ok(s) => {
                 let inst = s.agent_checked(spec).map_err(|e| (4, claude::reason(&e)))?;
-                let cl = base == claude::ID
-                    && s.claude().map_err(|e| (4, claude::reason(&e)))?.is_some();
-                !inst.is_empty() || cl
+                mise_vers = inst.iter().map(|r| r.0.clone()).collect();
+                !inst.is_empty()
+                    || (base == claude::ID
+                        && s.claude().map_err(|e| (4, claude::reason(&e)))?.is_some())
             }
-            Err(super::MiseError::NotFound) => false,
-            Err(e) if is_write => return Err((4, claude::reason(&e))),
+            Err(e) if is_write && !matches!(e, super::MiseError::NotFound) => {
+                return Err((4, claude::reason(&e)));
+            }
             Err(_) => false,
         }
     } else {
@@ -108,20 +122,18 @@ pub(crate) fn resolve_app_target(
         if !has_mise {
             return Ok(raw.clone());
         }
-        let mut ls = vec![format!(
-            "mise  {rid}  global  --manager mise --id {rid} --scope global"
-        )];
-        for (s, i) in &nat_any {
-            let k = &s.records[*i].key;
-            ls.push(format!(
-                "{}  {}  {}  {}",
-                k.manager,
-                k.id,
-                k.scope,
-                k.flags()
-            ));
-        }
-        return Err((3, tf("app.err.ambiguous", &[("items", &ls.join("\n"))])));
+        let mut ls: Vec<_> = if versioned && !mise_vers.is_empty() {
+            mise_vers
+                .iter()
+                .map(|v| ObjectKey::new("mise", &format!("{base}@{v}"), "global"))
+                .collect()
+        } else {
+            vec![ObjectKey::new("mise", rid, "global")]
+        };
+        ls.extend(nat_any.iter().map(|(s, i)| s.records[*i].key.clone()));
+        let fmt = |k: &ObjectKey| format!("{}  {}  {}  {}", k.manager, k.id, k.scope, k.flags());
+        let joined = ls.iter().map(fmt).collect::<Vec<_>>().join("\n");
+        return Err((3, tf1("app.err.ambiguous", "items", &joined)));
     }
     if is_write && inv.notices.iter().any(|n| n.2) {
         return Err((4, t("app.err.query_incomplete").into()));
@@ -147,21 +159,36 @@ pub(crate) fn launcher_in(raw: &OsStr, exe: &str) -> Option<PathBuf> {
 pub(crate) fn launcher(exe: &str) -> Option<PathBuf> {
     launcher_in(&env::var_os("PATH")?, exe)
 }
-fn scan_one(p: &Path, version: String, exe: &str) -> Option<Installed> {
-    if !valid_version(&version)
-        || p.symlink_metadata().ok()?.is_symlink()
-        || p.canonicalize().ok().as_deref() != Some(p)
-    {
-        return None;
+fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
+    if !valid_version(&version) {
+        return Ok(None);
     }
-    let dirs = [p.join("bin"), p.to_path_buf(), p.join("node_modules/.bin")];
-    let can = dirs
-        .into_iter()
-        .filter_map(|d| d.join(exe).canonicalize().ok());
-    let prog = can
-        .filter(|c| c.starts_with(p))
-        .find_map(|c| claude::Program::at(&c).ok())?;
-    Some((version, prog))
+    let rerr = |at: &Path, e: &io::Error| err(super::read_file_msg(at, e));
+    let miss = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    };
+    if p.symlink_metadata().map_err(|e| rerr(p, &e))?.is_symlink()
+        || p.canonicalize().map_err(|e| rerr(p, &e))? != p
+    {
+        return Ok(None);
+    }
+    for d in [p.join("bin"), p.to_path_buf(), p.join("node_modules/.bin")] {
+        let cand = d.join(exe);
+        let c = match cand.symlink_metadata().and_then(|_| cand.canonicalize()) {
+            Ok(c) => c,
+            Err(e) if miss(&e) => continue,
+            Err(e) => return Err(rerr(&cand, &e)),
+        };
+        if c.starts_with(p)
+            && let Ok(prog) = claude::Program::at(&c)
+        {
+            return Ok(Some((version, prog)));
+        }
+    }
+    Ok(None)
 }
 impl Session {
     pub(crate) fn agent_checked(&self, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
@@ -179,7 +206,7 @@ impl Session {
             let p = e.path();
             p.symlink_metadata().map_err(|err| rerr(&p, &err))?;
             if let Ok(v) = e.file_name().into_string()
-                && let Some(r) = scan_one(&p, v, &spec.executable)
+                && let Some(r) = scan_one(&p, v, &spec.executable)?
             {
                 rows.push(r);
             }
@@ -218,7 +245,7 @@ impl Session {
                         let p = Path::new(ip);
                         if p.parent().and_then(Path::parent) == Some(installs.as_path())
                             && p.file_name() == Some(OsStr::new(ver))
-                            && let Some(item) = scan_one(p, ver.into(), exe)
+                            && let Ok(Some(item)) = scan_one(p, ver.into(), exe)
                         {
                             rows.push(item);
                         }
@@ -237,13 +264,10 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
     if sel.manager.as_deref() != Some("mise") || sel.scope.as_deref() != Some("global") {
         return app::stop(t("mise_agents.err.need_manager_scope"));
     }
-    let (tool, ver) = if uninstall {
-        let Some((t_id, v)) = id.rsplit_once('@') else {
-            return app::stop(t("mise_agents.err.uninstall_need_ver"));
-        };
-        (t_id, Some(v))
-    } else {
-        (id, None)
+    let (tool, ver) = match (uninstall, id.rsplit_once('@')) {
+        (true, Some((t_id, v))) => (t_id, Some(v)),
+        (true, None) => return app::stop(t("mise_agents.err.uninstall_need_ver")),
+        (false, _) => (id, None),
     };
     let Some(spec) = managed(tool) else {
         return app::stop(t("mise_agents.err.not_managed"));
@@ -254,7 +278,7 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
             .collect::<Vec<_>>()
             .join(t("mise_agents.list_sep"))
     };
-    let (s, bin, before, vstr) = match (|| -> Res<_> {
+    let prep = || -> Res<_> {
         let (s, bin) = (super::open(None)?, claude::Program::at(&find_mise()?)?);
         let before = s.agent_checked(spec)?;
         let ok = !before.is_empty()
@@ -262,7 +286,8 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
         verified(ok, t("mise_agents.err.target_unverified"))?;
         let vstr = vers(&before);
         Ok((s, bin, before, vstr))
-    })() {
+    };
+    let (s, bin, before, vstr) = match prep() {
         Ok(v) => v,
         Err(e) => return app::adapt(e),
     };
@@ -284,7 +309,7 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
             t("mise_agents.impact.upgrade"),
         )
     };
-    let key = ObjectKey::new("mise", &spec.id, "global");
+    let key = ObjectKey::new("mise", id, "global");
     let pair = (OsString::from("MISE_CEILING_PATHS"), s.0.clone().into());
     let launch = Launch::with_env(s.2.clone(), BTreeMap::from([pair]));
     let op = Operation::new(
@@ -299,13 +324,11 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let cur = vers(&s.agent_checked(spec).map_err(|e| claude::reason(&e))?);
-        let disp = if cur.is_empty() {
-            t("mise_agents.none").to_owned()
-        } else {
-            cur.clone()
-        };
-        Ok((cur != vstr, disp))
+        let after = s.agent_checked(spec).map_err(|e| claude::reason(&e))?;
+        let cur = vers(&after);
+        let chg = ver.map_or_else(|| cur != vstr, |v| !after.iter().any(|r| r.0 == v));
+        let disp = [cur.as_str(), t("mise_agents.none")][usize::from(cur.is_empty())].into();
+        Ok((chg, disp))
     };
     op.exec(preview, check, read)
 }

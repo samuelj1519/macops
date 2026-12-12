@@ -991,3 +991,111 @@ fn round2_regressions_dir_readd_mode_change_missing_chezmoi_and_json_action() {
         text(&miss)
     );
 }
+
+const R3_CHEZMOI_SH: &str = r#"#!/bin/sh
+set -eu
+dest=$(cat "$R3_DEST_FILE")
+src="$HOME/src"
+printf '%s\n' "$*" >> "$R3_CALL_LOG"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --destination) shift 2 ;;
+    --color=*|--no-pager|--exclude=*|--path-style=*|--nul-path-separator|--use-builtin-diff|--recursive=*|--include=*) shift ;;
+    *) break ;;
+  esac
+done
+sub="$1"; shift
+[ "${1:-}" = "--" ] && shift
+case "$sub" in
+  source-path)
+    if [ "$#" -eq 0 ]; then printf '%s\n' "$src"; exit 0; fi
+    for p in "$@"; do
+      if [ "$p" = "$HOME/.demo" ]; then
+        if [ -f "$src/executable_dot_demo" ]; then printf '%s\n' "$src/executable_dot_demo"
+        else printf '%s\n' "$src/private_dot_demo"; fi
+      else
+        b=$(basename "$p")
+        if [ "$b" = "f00.txt" ] && [ -f "$src/dot_dir/executable_f00.txt" ]; then
+          printf '%s\n' "$src/dot_dir/executable_f00.txt"
+        else printf '%s\n' "$src/dot_dir/$b"; fi
+      fi
+    done ;;
+  target-path) printf '%s\n' "$dest" ;;
+  managed)
+    if printf '%s' "$*" | grep -q "dirs" || [ "${1:-}" = "$HOME/.dir" ]; then
+      if [ "${1:-}" = "$HOME/.dir" ]; then
+        for i in $(seq -w 0 19); do printf '%s\0' "$HOME/.dir/f$i.txt"; done
+      else printf '%s\0' "$HOME/.dir"; fi
+    else
+      printf '%s\0' "$HOME/.demo"
+      for i in $(seq -w 0 19); do printf '%s\0' "$HOME/.dir/f$i.txt"; done
+    fi ;;
+  status) true ;;
+  re-add)
+    if [ "$1" = "$HOME/.demo" ]; then mv "$src/private_dot_demo" "$src/executable_dot_demo"
+    else mv "$src/dot_dir/f00.txt" "$src/dot_dir/executable_f00.txt"; fi ;;
+  forget) printf '%s\n' "$R3_ALT_DEST" > "$R3_DEST_FILE" ;;
+esac
+"#;
+
+#[test]
+fn round3_p1_12_p2_14_destdir_change_attr_rename_and_batched_dir_readd() {
+    let env = TestEnv::new("cfg-r3");
+    let src = env.home.join("src");
+    let alt_dest = env.root.join("alt-dest");
+    fs::create_dir_all(src.join("dot_dir")).unwrap();
+    fs::create_dir_all(env.home.join(".dir")).unwrap();
+    fs::create_dir_all(&alt_dest).unwrap();
+    fs::write(src.join("private_dot_demo"), "same\n").unwrap();
+    fs::write(env.home.join(".demo"), "same\n").unwrap();
+    for i in 0..20 {
+        fs::write(src.join(format!("dot_dir/f{i:02}.txt")), "x\n").unwrap();
+        fs::write(env.home.join(format!(".dir/f{i:02}.txt")), "x\n").unwrap();
+    }
+    let dest_file = env.root.join("dest.txt");
+    let call_log = env.root.join("cz-calls.log");
+    fs::write(&dest_file, format!("{}\n", env.home.display())).unwrap();
+    env.write_exec("bin/chezmoi", R3_CHEZMOI_SH);
+    let run_cz = |args: &[&str]| {
+        env.mo()
+            .env("R3_DEST_FILE", &dest_file)
+            .env("R3_CALL_LOG", &call_log)
+            .env("R3_ALT_DEST", &alt_dest)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P2 #14a: single-file `re-add` attribute filename rename (`private_dot_demo` -> `executable_dot_demo`) reports change.
+    let r1 = run_cz(&["config", "re-add", "~/.demo"]);
+    assert!(r1.status.success(), "{}", text(&r1));
+    assert!(
+        text(&r1).contains("· change observed ·") && !text(&r1).contains("no change observed"),
+        "{}",
+        text(&r1)
+    );
+
+    // P2 #14b + Perf: dir `re-add` with 20 files detects attribute rename AND uses batched `source-path` (constant calls).
+    let _ = fs::remove_file(&call_log);
+    let r2 = run_cz(&["config", "re-add", "~/.dir"]);
+    assert!(r2.status.success(), "{}", text(&r2));
+    assert!(
+        text(&r2).contains("· change observed ·") && !text(&r2).contains("no change observed"),
+        "{}",
+        text(&r2)
+    );
+    let calls = fs::read_to_string(&call_log).unwrap().lines().count();
+    assert!(
+        calls <= 22,
+        "20-file dir re-add must batch source-path (got {calls} chezmoi calls)"
+    );
+
+    // P1 #12: `forget` exits 0 while `destDir` changes -> readback MUST exit 5 (`readback unverified`), NOT `Forgotten`.
+    let fg = run_cz(&["config", "forget", "~/.demo"]);
+    assert_eq!(fg.status.code(), Some(5), "{}", text(&fg));
+    assert!(
+        text(&fg).contains("readback unverified") && !text(&fg).contains("Forgotten"),
+        "{}",
+        text(&fg)
+    );
+}

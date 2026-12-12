@@ -2,8 +2,13 @@
 
 use super::Skill;
 use super::vercel::read_frontmatter;
+use crate::i18n::{t, tf, tf1};
 use crate::plugin::claude::{self as claude_plugin, DEFAULT_NAME};
-use crate::{dispatch, i18n, terminal::presentation, util};
+use crate::{
+    dispatch,
+    terminal::presentation,
+    util::{self, disp, quote},
+};
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, env, io};
@@ -31,7 +36,7 @@ impl SkillAgent {
         let env_dir = |var, fb| match env::var_os(var) {
             None => Ok(home.join(fb)),
             Some(v) if Path::new(&v).is_absolute() => Ok(PathBuf::from(v)),
-            Some(_) => Err(i18n::tf("skill_inv.err_env_must_be_abs", &[("var", var)])),
+            Some(_) => Err(tf1("skill_inv.err_env_must_be_abs", "var", var)),
         };
         let (r, cfg) = match self {
             A::Codex => (env_dir("CODEX_HOME", ".codex")?, Some("config.toml")),
@@ -59,21 +64,16 @@ pub(crate) fn frontmatter_mode(skill_dir: &Path) -> &'static str {
         return "unverified";
     };
     let eq = |k: &str| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case("true"));
-    if MANUAL_KEYS.iter().any(|&k| eq(k)) {
-        "manual"
-    } else {
-        "auto"
-    }
+    ["auto", "manual"][usize::from(MANUAL_KEYS.iter().any(|&k| eq(k)))]
 }
 pub(crate) fn lines(row: &Skill, home: &Path) -> Vec<String> {
     let fm = read_frontmatter(&row.4.join("SKILL.md"));
     let one = |ag: A| {
         let (_, sum, cfg) = observe(ag, row, home, &fm);
         let tail = cfg.map_or(String::new(), |p| {
-            let ps = util::disp(&p);
-            let q = util::quote(&ps);
-            let path_part = i18n::tf("skill_inv.config_tail", &[("path", &ps)]);
-            format!("{path_part} · mo config edit {q} / mo config apply {q} --preview")
+            let (ps, q) = (disp(&p), quote(&disp(&p)));
+            let c = tf1("skill_inv.config_tail", "path", &ps);
+            format!("{c} · mo config edit {q} / mo config apply {q} --preview")
         });
         format!("{} · {sum}{tail}", ag.label())
     };
@@ -88,13 +88,9 @@ pub(crate) fn matrix(rows: &[&Skill], home: &Path, budget: usize) -> Vec<String>
         )
     };
     let grid: Vec<_> = rows.iter().map(one).collect();
-    let mut out = presentation::matrix_lines(
-        i18n::t("skill_inv.col_skill"),
-        &A::ALL.map(A::label),
-        &grid,
-        budget,
-    );
-    out.push(i18n::t("skill_inv.legend").into());
+    let hdr = A::ALL.map(A::label);
+    let mut out = presentation::matrix_lines(t("skill_inv.col_skill"), &hdr, &grid, budget);
+    out.push(t("skill_inv.legend").into());
     out
 }
 pub(crate) fn guidance(rows: &[&Skill], home: &Path) -> Result<Vec<String>, String> {
@@ -102,11 +98,10 @@ pub(crate) fn guidance(rows: &[&Skill], home: &Path) -> Result<Vec<String>, Stri
     for a in A::ALL {
         let tail = match a.roots(home)?.1 {
             Some(p) => {
-                let s = util::disp(&p);
-                let q = util::quote(&s);
+                let (s, q) = (disp(&p), quote(&disp(&p)));
                 format!("{s} · mo config edit {q} / mo config apply {q} --preview")
             }
-            None => i18n::t("skill_inv.frontmatter_only").into(),
+            None => t("skill_inv.frontmatter_only").into(),
         };
         out.push(format!("{} · {tail}", a.label()));
     }
@@ -135,29 +130,23 @@ fn observe(
     fm: &Fm,
 ) -> (&'static str, &'static str, Option<PathBuf>) {
     let Ok((pd, cfg)) = ag.roots(home) else {
-        return ("?", i18n::t("skill_inv.state_env_unverified"), None);
+        return ("?", t("skill_inv.state_env_unverified"), None);
     };
     let eq = pd.exists() && pd.canonicalize().ok() == row.5.canonicalize().ok();
     let sh = row.4.starts_with(home.join(".agents/skills")) || row.5.ends_with(".agents/skills");
     if !(sh || row.4.starts_with(&pd) || eq) {
-        return ("—", i18n::t("skill_inv.state_na"), cfg);
+        return ("—", t("skill_inv.state_na"), cfg);
     }
     let mf = row.4.join("SKILL.md");
     let canon = util::canon_or(mf.clone());
-    let enabled = (
-        i18n::t("skill_inv.glyph_enabled"),
-        i18n::t("skill_inv.state_enabled"),
-    );
-    let disabled = (
-        i18n::t("skill_inv.glyph_disabled"),
-        i18n::t("skill_inv.state_disabled"),
-    );
-    let uncfg = ("✓", i18n::t("skill_inv.state_unconfigured"));
+    let enabled = (t("skill_inv.glyph_enabled"), t("skill_inv.state_enabled"));
+    let disabled = (t("skill_inv.glyph_disabled"), t("skill_inv.state_disabled"));
+    let uncfg = ("✓", t("skill_inv.state_unconfigured"));
     let (c, s) = match (ag, cfg.as_deref().and_then(read_opt)) {
         (A::Codex | A::Grok, Some(raw)) => {
             let Ok(doc) = raw.and_then(|t| toml::from_str::<Toml>(&t).map_err(|e| e.to_string()))
             else {
-                return ("?", i18n::t("skill_inv.state_toml_unverified"), cfg);
+                return ("?", t("skill_inv.state_toml_unverified"), cfg);
             };
             let sk = doc.get("skills");
             if ag == A::Codex {
@@ -184,15 +173,15 @@ fn observe(
         }
         (A::Zcode, Some(raw)) => {
             let Ok(doc) = raw.and_then(|t| util::parse_json_strict(&t)) else {
-                return ("?", i18n::t("skill_inv.state_json_unverified"), cfg);
+                return ("?", t("skill_inv.state_json_unverified"), cfg);
             };
             let Some(sk) = doc.get("skills").and_then(Json::as_object) else {
                 return (uncfg.0, uncfg.1, cfg);
             };
             if sk.get("enabled") == Some(&Json::Bool(false)) {
                 (
-                    i18n::t("skill_inv.glyph_global_off"),
-                    i18n::t("skill_inv.state_global_off"),
+                    t("skill_inv.glyph_global_off"),
+                    t("skill_inv.state_global_off"),
                 )
             } else {
                 let mut cur = uncfg;
@@ -216,7 +205,7 @@ fn observe(
 }
 fn fm_state(ag: A, fm: &Fm) -> (&'static str, &'static str) {
     let Ok(f) = fm else {
-        return ("?", i18n::t("skill_inv.state_fm_unverified"));
+        return ("?", t("skill_inv.state_fm_unverified"));
     };
     let eq = |k, v| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case(v));
     let lim = match ag {
@@ -226,18 +215,13 @@ fn fm_state(ag: A, fm: &Fm) -> (&'static str, &'static str) {
         _ => eq("disable-model-invocation", "true") || eq("hidden", "true"),
     };
     let res = (
-        i18n::t("skill_inv.glyph_restricted"),
-        i18n::t("skill_inv.state_restricted"),
+        t("skill_inv.glyph_restricted"),
+        t("skill_inv.state_restricted"),
     );
-    [("✓", i18n::t("skill_inv.state_auto_manual")), res][usize::from(lim)]
+    [("✓", t("skill_inv.state_auto_manual")), res][usize::from(lim)]
 }
 pub(crate) fn read_claude_settings(path: &Path) -> Result<Option<Json>, String> {
-    let unv = |p: &Path| {
-        i18n::tf(
-            "claude_drift.err.unverified_path",
-            &[("path", &util::disp(p))],
-        )
-    };
+    let unv = |p: &Path| tf1("claude_drift.err.unverified_path", "path", &disp(p));
     if let Some(par) = path.parent()
         && par.symlink_metadata().is_ok_and(|m| !m.is_dir())
     {
@@ -249,11 +233,9 @@ pub(crate) fn read_claude_settings(path: &Path) -> Result<Option<Json>, String> 
         Ok(m) if !m.is_file() => Err(unv(path)),
         Ok(_) => {
             let val = util::read_json(path, 1 << 20)?;
-            if val.is_object() {
-                Ok(Some(val))
-            } else {
-                Err(i18n::t("claude_drift.err.invalid_settings").into())
-            }
+            val.is_object()
+                .then_some(Some(val))
+                .ok_or_else(|| t("claude_drift.err.invalid_settings").into())
         }
     }
 }
@@ -270,10 +252,10 @@ pub(crate) fn claude_overrides(
         ]);
     }
     paths.push(CLAUDE_MANAGED.into());
-    let (mut mode, mut ev, mut unk) = (None, Vec::new(), false);
-    let unk_lbl = i18n::t("claude_drift.unverified");
+    let (mut mode, mut ev, mut unk, unk_lbl) =
+        (None, Vec::new(), false, t("claude_drift.unverified"));
     for path in &paths {
-        let dp = path.display().to_string();
+        let dp = disp(path);
         let data = match read_claude_settings(path) {
             Ok(Some(v)) => v,
             Ok(None) => continue,
@@ -288,10 +270,7 @@ pub(crate) fn claude_overrides(
         };
         let Some(fields) = obj.as_object() else {
             unk = true;
-            ev.push(i18n::tf(
-                "claude_drift.override_raw_unverified",
-                &[("path", &dp)],
-            ));
+            ev.push(tf1("claude_drift.override_raw_unverified", "path", &dp));
             continue;
         };
         let Some(raw) = fields.get(name) else {
@@ -306,11 +285,7 @@ pub(crate) fn claude_overrides(
             unk = true;
         }
     }
-    let raw = if ev.is_empty() {
-        i18n::t("claude_drift.not_configured").into()
-    } else {
-        ev.join(" / ")
-    };
+    let raw = util::join_or(&ev, " / ", "claude_drift.not_configured");
     (mode, raw, unk)
 }
 pub(crate) fn claude_skill_lines(
@@ -319,7 +294,7 @@ pub(crate) fn claude_skill_lines(
     project: Option<&str>,
 ) -> Vec<String> {
     if !dispatch::scalar(name) {
-        return vec![i18n::t("claude_drift.skill_id_unverified").into()];
+        return vec![t("claude_drift.skill_id_unverified").into()];
     }
     let Ok(dir) = claude_plugin::config_dir(None) else {
         return Vec::new();
@@ -327,19 +302,21 @@ pub(crate) fn claude_skill_lines(
     if !dir.is_dir() {
         return Vec::new();
     }
-    let root = claude_plugin::project_root((caller, project)).ok();
-    let unk_lbl = i18n::t("claude_drift.unverified");
+    let (root, unk_lbl) = (
+        claude_plugin::project_root((caller, project)).ok(),
+        t("claude_drift.unverified"),
+    );
     let is_lnk = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_symlink());
     let lnk = |p: &Path| {
         let to = p
             .read_link()
             .ok()
-            .map_or_else(|| unk_lbl.into(), |d| util::disp(&d));
+            .map_or_else(|| unk_lbl.into(), |d| disp(&d));
         match p.metadata() {
             Ok(_) => format!("{} → {to}", p.display()),
-            Err(e) if super::doctor::is_dangling_err(&e) => i18n::tf(
+            Err(e) if super::doctor::is_dangling_err(&e) => tf(
                 "claude_drift.dangling_link",
-                &[("path", &util::disp(p)), ("target", &to)],
+                &[("path", &disp(p)), ("target", &to)],
             ),
             Err(_) => format!("{} → {to} ({unk_lbl})", p.display()),
         }
@@ -360,24 +337,20 @@ pub(crate) fn claude_skill_lines(
             .symlink_metadata()
             .is_ok_and(|m| m.is_file())
         {
-            places.push(util::disp(&p));
+            places.push(disp(&p));
         }
     }
     let (_, raw, _) = claude_overrides(&dir, root.as_deref(), name);
-    let loc = if places.is_empty() {
-        i18n::t("claude_drift.no_local_record").into()
-    } else {
-        places.join(" / ")
-    };
-    let dstr = util::disp(&dir);
-    let vars = [
+    let loc = util::join_or(&places, " / ", "claude_drift.no_local_record");
+    let dstr = disp(&dir);
+    let vs = [
         ("name", DEFAULT_NAME),
         ("dir", &dstr),
         ("loc", &loc),
         ("raw", &raw),
     ];
     vec![
-        i18n::tf("claude_drift.skill_line", &vars),
-        i18n::t("claude_drift.native_skills_hint").into(),
+        tf("claude_drift.skill_line", &vs),
+        t("claude_drift.native_skills_hint").into(),
     ]
 }

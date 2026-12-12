@@ -32,12 +32,12 @@ pub(crate) struct Selector<'a> {
 }
 #[allow(dead_code, reason = "shared selector helpers tested by unit/object.rs")]
 impl<'a> Selector<'a> {
-    pub(crate) fn new(
-        manager: Option<&'a str>,
-        id: Option<&'a str>,
-        scope: Option<&'a str>,
-    ) -> Self {
-        Self { manager, id, scope }
+    pub(crate) fn new(m: Option<&'a str>, id: Option<&'a str>, sc: Option<&'a str>) -> Self {
+        Self {
+            manager: m,
+            id,
+            scope: sc,
+        }
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.manager.is_none() && self.id.is_none() && self.scope.is_none()

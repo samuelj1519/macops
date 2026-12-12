@@ -4,7 +4,12 @@ use crate::cli::NativePack;
 use crate::dispatch::{self, Identity, Operation};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::terminal::presentation::tty;
-use crate::{i18n, object::ObjectKey, util, util::ok_or};
+use crate::{
+    i18n::{t, tf1},
+    object::ObjectKey,
+    util,
+    util::ok_or,
+};
 use serde_json::Value;
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -18,10 +23,9 @@ type Io = io::Result<ExitCode>;
 
 pub(crate) fn ask_source(inter: bool) -> io::Result<Option<String>> {
     if !inter {
-        let msg = i18n::t("cap.err_need_pack_source");
-        return Err(io::Error::other(msg));
+        return Err(io::Error::other(t("cap.err_need_pack_source")));
     }
-    writeln!(io::stderr(), "{}", i18n::t("cap.prompt_pack_source"))?;
+    writeln!(io::stderr(), "{}", t("cap.prompt_pack_source"))?;
     let mut buf = String::new();
     io::stdin().read_line(&mut buf)?;
     let t = buf.trim();
@@ -112,19 +116,19 @@ fn frontmatter(text: &str) -> Result<BTreeMap<String, String>, &'static str> {
         }
         let (k, v) = l
             .split_once(':')
-            .ok_or_else(|| i18n::t("cap.err_fm_not_mapping"))?;
+            .ok_or_else(|| t("cap.err_fm_not_mapping"))?;
         let k = k.trim();
         let ok = !k.is_empty()
             && k.chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
         if !ok {
-            return Err(i18n::t("cap.err_fm_not_mapping"));
+            return Err(t("cap.err_fm_not_mapping"));
         }
         if map.insert(k.into(), yaml_scalar(v)?).is_some() {
-            return Err(i18n::t("cap.err_fm_duplicate_field"));
+            return Err(t("cap.err_fm_duplicate_field"));
         }
     }
-    Err(i18n::t("cap.err_fm_unclosed"))
+    Err(t("cap.err_fm_unclosed"))
 }
 fn yaml_scalar(raw: &str) -> Result<String, &'static str> {
     let t = raw.trim_start();
@@ -139,7 +143,7 @@ fn yaml_scalar(raw: &str) -> Result<String, &'static str> {
                 return Ok(t[1..i].into());
             }
         }
-        return Err(i18n::t("cap.err_fm_unclosed_quote"));
+        return Err(self::t("cap.err_fm_unclosed_quote"));
     }
     let mut ws = true;
     for (i, ch) in raw.char_indices() {
@@ -175,7 +179,7 @@ pub(crate) fn names(text: &str, mgr: &str) -> Res<Vec<Member>> {
             .is_some_and(|(a, b)| dispatch::scalar(a) && dispatch::scalar(b))
     };
     let ok = !items.is_empty() && items.iter().all(|v| dispatch::scalar(v) || pair(v));
-    ok_or(ok, i18n::t("cap.err_unverified_members"))?;
+    ok_or(ok, t("cap.err_unverified_members"))?;
     let mk = |s: &str| (s.into(), s.rsplit('/').next().unwrap_or(s).into());
     Ok(items.into_iter().map(mk).collect())
 }
@@ -204,14 +208,14 @@ pub(crate) fn read_json(base: &Path, path: &Path, depth: usize) -> Res<Option<Va
     util::parse_json_depth(&raw, lim).map(Some)
 }
 pub(crate) fn vercel_lock_at(anchor: &Path, path: &Path) -> Res<BTreeMap<String, Value>> {
-    let err = |e: String| i18n::tf("cap.err_read_vercel_lock", &[("err", &e)]);
+    let err = |e: String| tf1("cap.err_read_vercel_lock", "err", &e);
     let Some(v) = read_json(anchor, path, 128).map_err(err)? else {
         return Ok(BTreeMap::new());
     };
-    let o = v
-        .get("skills")
-        .and_then(Value::as_object)
-        .ok_or_else(|| i18n::t("cap.err_vercel_lock_format"))?;
+    let o = util::need(
+        v.get("skills").and_then(Value::as_object),
+        "cap.err_vercel_lock_format",
+    )?;
     Ok(o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 pub(crate) struct Npx(pub(crate) Launch, Identity, pub(crate) Workspace, Identity);
@@ -225,7 +229,7 @@ fn npx_on_path() -> Res<(PathBuf, OsString)> {
         .map(|d| d.join("npx"))
         .find(|p| p.metadata().is_ok_and(exec));
     let jp = env::join_paths(dirs).map_err(|e| e.to_string())?;
-    Ok((bin.ok_or_else(|| i18n::t("cap.err_npx_not_found"))?, jp))
+    Ok((bin.ok_or_else(|| t("cap.err_npx_not_found"))?, jp))
 }
 impl Npx {
     pub(crate) fn open(cwd: &Path) -> Res<Self> {
@@ -236,10 +240,8 @@ impl Npx {
         let id = Identity::directory(&prefix)?;
         let mut env = environment(&ws.cwd)?;
         env.insert("PATH".into(), child_path);
-        let p_s = prefix
-            .to_str()
-            .ok_or_else(|| i18n::t("cap.err_npm_prefix_utf8"))?;
-        let c_s = cwd.to_str().ok_or_else(|| i18n::t("cap.err_dir_utf8"))?;
+        let p_s = util::need(prefix.to_str(), "cap.err_npm_prefix_utf8")?;
+        let c_s = util::need(cwd.to_str(), "cap.err_dir_utf8")?;
         let pkg = format!("--package={VERCEL_PACKAGE}");
         let lead = [
             "--prefix",
@@ -258,10 +260,10 @@ impl Npx {
     pub(crate) fn check(&self) -> Res {
         let (sel, path) = npx_on_path()?;
         let ok = sel == self.0.program && self.0.env.get(&OsString::from("PATH")) == Some(&path);
-        ok_or(ok, i18n::t("cap.err_npx_path_changed"))?;
+        ok_or(ok, t("cap.err_npx_path_changed"))?;
         self.3.check()?;
         let mut rd = fs::read_dir(&self.3.path).map_err(|e| e.to_string())?;
-        ok_or(rd.next().is_none(), i18n::t("cap.err_npm_prefix_changed"))?;
+        ok_or(rd.next().is_none(), t("cap.err_npm_prefix_changed"))?;
         self.1.check()
     }
     pub(crate) fn op<'a>(
@@ -288,13 +290,11 @@ fn check_native_ready(inter: bool, yes: bool, mut missing: Vec<&'static str>) ->
     if missing.is_empty() {
         return Ok(());
     }
-    let joined = missing.join(", ");
-    let key = if missing.contains(&"--agent <HOST>") {
-        "cap.err_non_tty_missing_with_agent_hint"
-    } else {
-        "cap.err_non_tty_missing"
-    };
-    Err(i18n::tf(key, &[("missing", &joined)]))
+    let key = [
+        "cap.err_non_tty_missing",
+        "cap.err_non_tty_missing_with_agent_hint",
+    ][usize::from(missing.contains(&"--agent <HOST>"))];
+    Err(tf1(key, "missing", &missing.join(", ")))
 }
 fn add_native_opts(
     args: &mut Vec<String>,
@@ -302,7 +302,7 @@ fn add_native_opts(
     ag: &[String],
     miss: &mut Vec<&'static str>,
 ) -> Res {
-    push_native(args, Some("--agent"), ag, i18n::t("cap.err_invalid_agent"))?;
+    push_native(args, Some("--agent"), ag, t("cap.err_invalid_agent"))?;
     if g {
         args.push("--global".into());
     } else {
@@ -332,14 +332,9 @@ pub(crate) fn run_native(
                     None => return Ok(Ok(ExitCode::SUCCESS)),
                 },
             };
-            ok_or(native_value(&src), i18n::t("cap.err_invalid_arg"))?;
+            ok_or(native_value(&src), t("cap.err_invalid_arg"))?;
             args.extend(["add".into(), src.clone()]);
-            push_native(
-                &mut args,
-                Some("--skill"),
-                skill,
-                i18n::t("cap.err_invalid_arg"),
-            )?;
+            push_native(&mut args, Some("--skill"), skill, t("cap.err_invalid_arg"))?;
             if skill.is_empty() {
                 miss.push("--skill <SKILL>");
             }
@@ -354,7 +349,7 @@ pub(crate) fn run_native(
         } => {
             args.push("update".into());
             if let Some(v) = source {
-                ok_or(native_value(v), i18n::t("cap.err_invalid_source"))?;
+                ok_or(native_value(v), t("cap.err_invalid_source"))?;
                 args.extend(["--source".into(), v.clone()]);
             } else {
                 miss.push("--source <SOURCE>");
@@ -366,7 +361,7 @@ pub(crate) fn run_native(
             }
             let lbl = source
                 .as_deref()
-                .unwrap_or_else(|| i18n::t("cap.installed_skills"))
+                .unwrap_or_else(|| t("cap.installed_skills"))
                 .into();
             (lbl, *yes)
         }
@@ -375,12 +370,12 @@ pub(crate) fn run_native(
             options: o,
         } => {
             args.push("remove".into());
-            push_native(&mut args, None, targets, i18n::t("cap.err_invalid_arg"))?;
+            push_native(&mut args, None, targets, t("cap.err_invalid_arg"))?;
             let lbl = if targets.is_empty() {
                 miss.push("<TARGET>");
-                i18n::t("cap.skills_label").into()
+                t("cap.skills_label").into()
             } else {
-                targets.join(i18n::t("cap.list_sep"))
+                targets.join(t("cap.list_sep"))
             };
             add_native_opts(&mut args, o.global, &o.agent, &mut miss)?;
             (lbl, o.yes)
@@ -396,10 +391,6 @@ pub(crate) fn run_native(
     let cwd = dispatch::cwd(cal, proj)?;
     let npx = Npx::open(&cwd.path)?;
     let key = ObjectKey::new("skills", &target, &util::disp(&cwd.path));
-    let head = (
-        i18n::t("cap.native_op_title"),
-        &key,
-        i18n::t("cap.native_op_impact"),
-    );
+    let head = (t("cap.native_op_title"), &key, t("cap.native_op_impact"));
     Ok(npx.op(head, &args, true).run_native(pv, || npx.check()))
 }

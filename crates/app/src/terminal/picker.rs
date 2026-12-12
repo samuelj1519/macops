@@ -1,7 +1,11 @@
 //! Keyboard selection engine for inline lists, tables, pagers, and action docks.
 
 use super::presentation::{self as ui, Tone, fit, fit_middle, paint};
-use crate::{i18n, output::sanitize, util::fuzzy_score};
+use crate::{
+    i18n::{t, tf, tf1},
+    output::sanitize,
+    util::fuzzy_score,
+};
 use crossterm::event::{self, Event, KeyCode as Key, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{cursor::MoveUp, execute};
@@ -46,11 +50,13 @@ fn session<T>(mut tick: impl FnMut((u16, u16), Option<Key>) -> TickRes<T>) -> Re
     if !io::stdin().is_terminal() {
         return Err(io::Error::new(
             NotConnected,
-            i18n::t("picker.interactive_required"),
+            t("picker.interactive_required"),
         ));
     }
-    let sig = super::SignalHold::enter()?;
-    let rest = !terminal::is_raw_mode_enabled()?;
+    let (sig, rest) = (
+        super::SignalHold::enter()?,
+        !terminal::is_raw_mode_enabled()?,
+    );
     if rest {
         terminal::enable_raw_mode()?;
     }
@@ -119,10 +125,7 @@ pub(crate) fn return_from_result() -> Res<()> {
         Some(Key::Enter | Key::Esc | Key::Char('q')) => (None, Some(())),
         Some(_) => (None, None),
         None => {
-            let line = fit(
-                i18n::t("picker.return_hint"),
-                usize::from(c.saturating_sub(1)),
-            );
+            let line = fit(t("picker.return_hint"), usize::from(c.saturating_sub(1)));
             (Some(vec![paint(&line, Tone::Active, col)]), None)
         }
     })?;
@@ -211,7 +214,7 @@ pub(crate) fn dock(notes: &[String], actions: &[ActionItem], prompt: &str) -> Op
         return pick(actions);
     }
     let (count, mut acts) = (actions.len(), actions.to_vec());
-    acts.push(ActionItem::new(i18n::t("picker.view_full_info")));
+    acts.push(ActionItem::new(t("picker.view_full_info")));
     loop {
         match pick(&acts)? {
             Some(sel) if sel == count => message(prompt, notes)?,
@@ -250,8 +253,8 @@ pub(crate) fn rows_with_notices(
         return choose_one(h, rs, p, at);
     }
     let cells: Vec<_> = ns.iter().map(|(a, b)| vec![a.clone(), b.clone()]).collect();
-    let hdr = [i18n::t("picker.col_source"), i18n::t("picker.col_reason")];
-    let status_lbl = i18n::t("picker.query_status");
+    let hdr = [t("picker.col_source"), t("picker.col_reason")];
+    let status_lbl = t("picker.query_status");
     let show = || -> Res<()> {
         while let Some(i) = choose_row(&hdr, &cells, status_lbl)? {
             message(&ns[i].0, std::slice::from_ref(&ns[i].1))?;
@@ -263,8 +266,11 @@ pub(crate) fn rows_with_notices(
     }
     let mut all = rs.to_vec();
     all.push(vec![status_lbl.into()]);
-    let count = ns.len().to_string();
-    let note = [i18n::tf("picker.incomplete_queries", &[("count", &count)])];
+    let note = [tf1(
+        "picker.incomplete_queries",
+        "count",
+        &ns.len().to_string(),
+    )];
     while let Some(i) = pick_table(h, &all, Spec(p, &note, &[], false, false), at, &[])? {
         if i < rs.len() {
             return Ok(Some(i));
@@ -315,11 +321,7 @@ pub(crate) fn message(title: &str, notes: &[String]) -> Res<()> {
             .iter()
             .map(|l| format!("{rail} {l}"))
             .collect();
-        let h = if over {
-            i18n::t("picker.pager_hint_scroll")
-        } else {
-            i18n::t("picker.pager_hint_short")
-        };
+        let h = [t("picker.pager_hint_short"), t("picker.pager_hint_scroll")][usize::from(over)];
         let hd = (title, ["", tag.as_str()][usize::from(over)]);
         let w = usize::from(c.saturating_sub(1));
         (Some(frame_box(hd, body, (h, Tone::Muted), w, col)), None)
@@ -493,14 +495,15 @@ fn render_picker(
         body.push(format!("{rail} {pad}{}", dye(&fit(h, row_w), Tone::Muted)));
     }
     if let Some(q) = &st.6 {
-        let clean = sanitize(q, false);
-        let count = st.1.len().to_string();
-        let raw = i18n::tf("picker.search_bar", &[("query", &clean), ("count", &count)]);
+        let (clean, count) = (sanitize(q, false), st.1.len().to_string());
+        let raw = tf("picker.search_bar", &[("query", &clean), ("count", &count)]);
         body.push(format!("{rail} {}", dye(&fit(&raw, inner), Tone::Active)));
     }
     if st.1.is_empty() {
-        let empty = fit(i18n::t("picker.no_matches"), inner);
-        body.push(format!("{rail} {}", dye(&empty, Tone::Muted)));
+        body.push(format!(
+            "{rail} {}",
+            dye(&fit(t("picker.no_matches"), inner), Tone::Muted)
+        ));
     }
     let arrow = dye("›", Tone::Active);
     let ok = format!("{} ", dye("●", Tone::Success));
@@ -529,27 +532,23 @@ fn render_picker(
 }
 fn hint_text(cfg: &Spec<'_>, st: &State, cols: usize, start: usize, size: usize) -> String {
     let typed = sanitize(&st.5, false);
-    let back = if cfg.4 {
-        i18n::t("picker.back_quit")
-    } else {
-        i18n::t("picker.back_esc")
-    };
+    let back = [t("picker.back_esc"), t("picker.back_quit")][usize::from(cfg.4)];
     let (mul, num, has_k) = (cfg.3, st.4.len(), cfg.2.iter().any(|a| a.key.is_some()));
     let mut hint = match (st.7, typed.is_empty(), cols < 26, st.6.is_some()) {
-        (true, _, _, _) => return i18n::tf("picker.hint_invalid_num", &[("typed", &typed)]),
-        (_, false, _, _) => return i18n::tf("picker.hint_typed_num", &[("typed", &typed)]),
-        (_, _, true, _) => return i18n::tf("picker.hint_tiny", &[("back", back)]),
-        (_, _, _, true) if cols < 48 => return i18n::t("picker.hint_search_narrow").into(),
-        (_, _, _, true) => return i18n::t("picker.hint_search").into(),
-        _ if mul && cols < 48 => i18n::tf("picker.hint_multi_narrow", &[("back", back)]),
-        _ if mul && num == 0 => i18n::tf("picker.hint_multi_empty", &[("back", back)]),
-        _ if mul => i18n::tf(
+        (true, _, _, _) => return tf1("picker.hint_invalid_num", "typed", &typed),
+        (_, false, _, _) => return tf1("picker.hint_typed_num", "typed", &typed),
+        (_, _, true, _) => return tf1("picker.hint_tiny", "back", back),
+        (_, _, _, true) if cols < 48 => return t("picker.hint_search_narrow").into(),
+        (_, _, _, true) => return t("picker.hint_search").into(),
+        _ if mul && cols < 48 => tf1("picker.hint_multi_narrow", "back", back),
+        _ if mul && num == 0 => tf1("picker.hint_multi_empty", "back", back),
+        _ if mul => tf(
             "picker.hint_multi_count",
             &[("count", &num.to_string()), ("back", back)],
         ),
-        _ if cols < 48 => i18n::tf("picker.hint_narrow", &[("back", back)]),
-        _ if has_k => i18n::tf("picker.hint_actions", &[("back", back)]),
-        _ => i18n::tf("picker.hint_default", &[("back", back)]),
+        _ if cols < 48 => tf1("picker.hint_narrow", "back", back),
+        _ if has_k => tf1("picker.hint_actions", "back", back),
+        _ => tf1("picker.hint_default", "back", back),
     };
     if size < st.1.len() && cols >= 66 {
         let _ = write!(hint, "   {}–{}/{}", start + 1, start + size, st.1.len());

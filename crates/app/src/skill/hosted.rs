@@ -6,10 +6,11 @@ use super::vercel::{
 use super::{Io, Res, Skill, VERCEL, invocation};
 use crate::cli::{self, PackCommand, PackHost, PackTarget};
 use crate::dispatch::{self, Identity, Operation};
+use crate::i18n::{t, tf, tf1};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::{operation, presentation};
 use crate::util::{disp, jstr, ok_or, present};
-use crate::{app, i18n, object::ObjectKey};
+use crate::{app, object::ObjectKey};
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +47,7 @@ impl Host {
         let home = dispatch::home()?;
         let config = home.path.join(meta(kind).2);
         let ok_s = config.to_str().is_some_and(|v| v == v.trim());
-        ok_or(ok_s, i18n::t("hosted_pack.err_host_dir_whitespace"))?;
+        ok_or(ok_s, t("hosted_pack.err_host_dir_whitespace"))?;
         let host = Self(kind, home, config);
         host.boundary()?;
         Ok(host)
@@ -69,11 +70,13 @@ impl Host {
         let recs = vercel_lock_at(&self.1.path, &lock)?;
         let (mut inst, mut unv) = (BTreeMap::new(), BTreeSet::new());
         for (rec, row) in &recs {
-            let Some(s) =
-                jstr(row, "source").filter(|s| src.is_none_or(|w| exact_pack_source(s, w)))
-            else {
+            let Some(s) = jstr(row, "source") else {
+                unv.insert(vercel_name(rec));
                 continue;
             };
+            if !src.is_none_or(|w| exact_pack_source(s, w)) {
+                continue;
+            }
             let name = vercel_name(rec);
             let dir = self.skills().join(&name);
             let mf = dir.join("SKILL.md");
@@ -82,10 +85,7 @@ impl Host {
                 if !belongs(&dir, row) {
                     unv.insert(name);
                 } else if inst.insert(name.clone(), display_source(s)).is_some() {
-                    return Err(i18n::tf(
-                        "hosted_pack.err_dir_collision",
-                        &[("name", &name)],
-                    ));
+                    return Err(tf1("hosted_pack.err_dir_collision", "name", &name));
                 }
             }
         }
@@ -98,23 +98,19 @@ impl Host {
         for n in names {
             let sh = self.1.path.join(".agents/skills").join(n);
             dispatch::path_chain(&self.1.path, &sh)?;
-            let msg = i18n::tf(
-                "hosted_pack.err_shared_skill_exists",
-                &[("path", &sh.display().to_string())],
-            );
+            let msg = tf1("hosted_pack.err_shared_skill_exists", "path", &disp(&sh));
             ok_or(!present(&sh)?, &msg)?;
         }
         Ok(())
     }
     fn md_map(&self, s: &Snap) -> Res<BTreeMap<String, Vec<u8>>> {
-        s.1.keys()
-            .map(|n| {
-                let p = self.skills().join(n).join("SKILL.md");
-                fs::read(&p)
-                    .map(|b| (n.clone(), b))
-                    .map_err(|e| format!("{} · {e}", disp(&p)))
-            })
-            .collect()
+        let one = |n: &String| {
+            let p = self.skills().join(n).join("SKILL.md");
+            fs::read(&p)
+                .map(|b| (n.clone(), b))
+                .map_err(|e| format!("{} · {e}", disp(&p)))
+        };
+        s.1.keys().map(one).collect()
     }
     fn read_removed(&self, ms: &[String]) -> Res<(bool, bool, String)> {
         let mut rem = Vec::new();
@@ -126,28 +122,30 @@ impl Host {
             }
         }
         let msg = if rem.is_empty() {
-            i18n::t("hosted_pack.all_removed").into()
+            t("hosted_pack.all_removed").into()
         } else {
-            let names = rem.join(i18n::t("hosted_pack.list_sep"));
-            i18n::tf("hosted_pack.still_kept", &[("names", &names)])
+            tf1(
+                "hosted_pack.still_kept",
+                "names",
+                &rem.join(t("hosted_pack.list_sep")),
+            )
         };
         Ok((rem.len() != ms.len(), !rem.is_empty(), msg))
     }
     fn prepare(&self, act: Act, src: &str, pv: bool) -> Res<Io> {
         let pv = cli::preview_only(pv);
-        ok_or(
-            source_id(src),
-            i18n::t("hosted_pack.err_pack_source_format"),
-        )?;
+        ok_or(source_id(src), t("hosted_pack.err_pack_source_format"))?;
         let before = self.snap(Some(src))?;
         let ok = act == Act::Install || (before.2.is_empty() && !before.1.is_empty());
-        ok_or(ok, i18n::t("hosted_pack.err_unverified_members"))?;
+        ok_or(ok, t("hosted_pack.err_unverified_members"))?;
         let mut ms = Vec::new();
         if act == Act::Remove {
             for n in before.1.keys() {
                 let cnt = before.0.keys().filter(|k| vercel_name(k) == *n).count();
-                let msg = i18n::tf("hosted_pack.err_skill_not_unique", &[("name", n)]);
-                ok_or(dispatch::scalar(n) && cnt == 1, &msg)?;
+                ok_or(
+                    dispatch::scalar(n) && cnt == 1,
+                    &tf1("hosted_pack.err_skill_not_unique", "name", n),
+                )?;
                 ms.push(n.clone());
             }
             self.check_remove(&ms)?;
@@ -163,10 +161,9 @@ impl Host {
             self.2.join(".local/state").into_os_string(),
         );
         let (lbl, agent, _) = meta(self.0);
-        let mut args = if act == Act::Remove {
-            [vec!["remove".into()], ms.clone()].concat()
-        } else {
-            vec!["add".into(), src.into()]
+        let mut args = match act {
+            Act::Remove => [vec!["remove".into()], ms.clone()].concat(),
+            _ => vec!["add".into(), src.into()],
         };
         args.extend(["--global", "--agent", agent].map(str::to_owned));
         if act != Act::Remove {
@@ -174,22 +171,21 @@ impl Host {
         }
         let key = ObjectKey::new("skills", src, &disp(&self.skills()));
         let action = [
-            i18n::t("hosted_pack.act_install_pack"),
-            i18n::t("hosted_pack.act_refresh_pack"),
-            i18n::t("hosted_pack.act_uninstall_pack"),
+            t("hosted_pack.act_install_pack"),
+            t("hosted_pack.act_refresh_pack"),
+            t("hosted_pack.act_uninstall_pack"),
         ][act as usize];
         let imp = format!("{lbl} · {action}");
         let env: &[&str] = &["PATH", "CLAUDE_CONFIG_DIR", "XDG_STATE_HOME"];
         let op = Operation::new(
-            (action, &key, imp.as_str()),
+            (action, &key, &imp),
             (&npx.0, &npx.2.cwd, &args),
             (false, env),
         );
-        let before_md = if pv || act == Act::Remove {
-            BTreeMap::new()
-        } else {
-            self.md_map(&before)?
-        };
+        let before_md = (!(pv || act == Act::Remove))
+            .then(|| self.md_map(&before))
+            .transpose()?
+            .unwrap_or_default();
         let still_kept = Cell::new(false);
         let read = || {
             let after = self.snap(Some(src))?;
@@ -198,32 +194,30 @@ impl Host {
                 still_kept.set(kept);
                 return Ok((chg, msg));
             }
-            let ks: Vec<_> = after.1.keys().map(String::as_str).collect();
+            if !after.2.is_empty() {
+                return Err(t("hosted_pack.err_unverified_members").into());
+            }
+            let after_md = self.md_map(&after)?;
+            let ks: Vec<_> = after.1.keys().cloned().collect();
             let msg = if ks.is_empty() {
-                i18n::t("hosted_pack.no_host_skills_read").into()
+                t("hosted_pack.no_host_skills_read").into()
             } else {
-                let names = ks.join(i18n::t("hosted_pack.list_sep"));
-                i18n::tf("hosted_pack.current_skills", &[("names", &names)])
+                let ns = ks.join(t("hosted_pack.list_sep"));
+                tf1("hosted_pack.current_skills", "names", &ns)
             };
-            Ok((
-                after.1 != before.1 || self.md_map(&after)? != before_md,
-                msg,
-            ))
+            Ok((after.1 != before.1 || after_md != before_md, msg))
         };
         let check = || {
             npx.check()?;
             ok_or(
                 self.snap(Some(src))? == before,
-                i18n::t("hosted_pack.err_host_changed"),
+                t("hosted_pack.err_host_changed"),
             )?;
             self.check_remove(&ms)
         };
         Ok(op.exec(pv, check, read).map(|code| {
-            if !pv && act == Act::Remove && still_kept.get() && code == ExitCode::SUCCESS {
-                ExitCode::FAILURE
-            } else {
-                code
-            }
+            let fail = !pv && act == Act::Remove && still_kept.get() && code == ExitCode::SUCCESS;
+            if fail { ExitCode::FAILURE } else { code }
         }))
     }
     fn groups(&self, src: Option<&str>) -> Res<BTreeMap<String, Vec<String>>> {
@@ -288,29 +282,26 @@ fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
         }
     }
     if groups.is_empty() {
-        return if detail {
-            app::stop(i18n::t("hosted_pack.err_pack_not_found"))
-        } else {
-            dispatch::print(i18n::t("hosted_pack.empty_packs")).map(|()| ExitCode::SUCCESS)
-        };
+        if detail {
+            return app::stop(t("hosted_pack.err_pack_not_found"));
+        }
+        return dispatch::print(t("hosted_pack.empty_packs")).map(|()| ExitCode::SUCCESS);
     }
     if detail && cli::output_format() == operation::OutputFormat::Json {
-        let items: Vec<_> = groups
-            .iter()
-            .map(|(src, ms)| serde_json::json!({ "source": src, "host_dir": sdir, "members": ms }))
-            .collect();
+        let one = |(src, ms): (&String, &Vec<String>)| serde_json::json!({"source": src, "host_dir": sdir, "members": ms});
+        let items: Vec<_> = groups.iter().map(one).collect();
         return operation::emit_json(&serde_json::Value::Array(items)).map(|()| ExitCode::SUCCESS);
     }
     for (src, ms) in groups {
         let c = ms.len().to_string();
-        let line = i18n::tf(
+        let line = tf(
             "hosted_pack.pack_summary_line",
             &[("source", &src), ("dir", &sdir), ("count", &c)],
         );
         dispatch::print(&line)?;
         if detail {
             for n in &ms {
-                dispatch::print(&i18n::tf("hosted_pack.member_line", &[("member", n)]))?;
+                dispatch::print(&tf1("hosted_pack.member_line", "member", n))?;
             }
         }
     }
@@ -318,7 +309,7 @@ fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
 }
 pub(super) fn run(cmd: &PackCommand, target: &PackTarget) -> Io {
     let sel = target.args.resolve();
-    let err = i18n::t("hosted_pack.err_host_pack_scope");
+    let err = t("hosted_pack.err_host_pack_scope");
     if sel.manager.as_deref().is_some_and(|m| m != "skills") {
         return app::stop(err);
     }
@@ -335,14 +326,14 @@ pub(super) fn run(cmd: &PackCommand, target: &PackTarget) -> Io {
         return show(&host, sel.id.as_deref(), false);
     }
     let Some(src) = sel.id.as_deref().filter(|s| source_id(s)) else {
-        return app::stop(i18n::t("hosted_pack.err_need_pack_source"));
+        return app::stop(t("hosted_pack.err_need_pack_source"));
     };
     let go = |act, pv| host.prepare(act, src, pv).unwrap_or_else(|r| app::stop(&r));
     match cmd {
         PackCommand::Install { pack, member, .. } if member.is_empty() => {
             go(Act::Install, pack.preview)
         }
-        PackCommand::Install { .. } => app::stop(i18n::t("hosted_pack.err_host_install_full_pack")),
+        PackCommand::Install { .. } => app::stop(t("hosted_pack.err_host_install_full_pack")),
         PackCommand::Upgrade(w) => go(Act::Refresh, w.preview),
         PackCommand::Uninstall { pack, .. } => go(Act::Remove, pack.preview),
         PackCommand::Show(_) | PackCommand::List(_) => show(&host, Some(src), true),
@@ -351,9 +342,8 @@ pub(super) fn run(cmd: &PackCommand, target: &PackTarget) -> Io {
 }
 pub(super) fn browse() -> Io {
     let tbl: Vec<_> = HOSTS.iter().map(|&k| vec![meta(k).0.into()]).collect();
-    let host_hdr = [i18n::t("hosted_pack.col_host")];
-    let Some(idx) =
-        picker::choose_one(&host_hdr, &tbl, i18n::t("hosted_pack.title_select_host"), 0)?
+    let host_hdr = [t("hosted_pack.col_host")];
+    let Some(idx) = picker::choose_one(&host_hdr, &tbl, t("hosted_pack.title_select_host"), 0)?
     else {
         return Ok(ExitCode::SUCCESS);
     };
@@ -373,21 +363,17 @@ pub(super) fn browse() -> Io {
             Err(r) => return app::stop(&r),
         };
         let one = |(s, m): &(String, Vec<String>)| {
-            let c = m.len().to_string();
             vec![
                 s.clone(),
-                i18n::tf("hosted_pack.skill_count", &[("count", &c)]),
+                tf1("hosted_pack.skill_count", "count", &m.len().to_string()),
             ]
         };
         let mut rows: Vec<_> = gs.iter().map(one).collect();
         rows.push(vec![
-            i18n::t("hosted_pack.row_install_pack").into(),
+            t("hosted_pack.row_install_pack").into(),
             disp(&host.skills()),
         ]);
-        let pack_hdr = [
-            i18n::t("hosted_pack.col_source"),
-            i18n::t("hosted_pack.col_members"),
-        ];
+        let pack_hdr = [t("hosted_pack.col_source"), t("hosted_pack.col_members")];
         let Some(pick) = picker::choose_one(&pack_hdr, &rows, meta(host.0).0, 0)? else {
             return Ok(ExitCode::SUCCESS);
         };
@@ -399,20 +385,20 @@ pub(super) fn browse() -> Io {
         }
         let ((src, ms), sd) = (&gs[pick], host.skills());
         let pairs: Vec<_> = ms.iter().map(|m| (m.clone(), String::new())).collect();
-        let ml = i18n::tf("hosted_pack.pack_meta", &[("count", &ms.len().to_string())]);
+        let ml = tf1("hosted_pack.pack_meta", "count", &ms.len().to_string());
         let notes =
             presentation::aligned_members(&disp(&sd), &ml, &pairs, presentation::table_width());
         let mut acts = vec![
-            ActionItem::new(i18n::t("hosted_pack.act_refresh_pack")).key('u'),
-            ActionItem::new(i18n::t("hosted_pack.act_uninstall_pack"))
+            ActionItem::new(t("hosted_pack.act_refresh_pack")).key('u'),
+            ActionItem::new(t("hosted_pack.act_uninstall_pack"))
                 .key('d')
                 .danger(),
         ];
         let agy = (host.0 == PackHost::Agy).then(|| {
-            acts.push(ActionItem::new(i18n::t("hosted_pack.act_agy_status")).key('i'));
+            acts.push(ActionItem::new(t("hosted_pack.act_agy_status")).key('i'));
             acts.len() - 1
         });
-        acts.push(ActionItem::new(i18n::t("hosted_pack.act_back")));
+        acts.push(ActionItem::new(t("hosted_pack.act_back")));
         match picker::dock(&notes, &acts, src)? {
             Some(0) => go(Act::Refresh, src)?,
             Some(1) => go(Act::Remove, src)?,
@@ -423,7 +409,7 @@ pub(super) fn browse() -> Io {
                 let sk: Vec<_> = ms.iter().map(mk).collect();
                 let refs: Vec<_> = sk.iter().collect();
                 let ls = invocation::matrix(&refs, &host.1.path, presentation::table_width());
-                picker::message(i18n::t("hosted_pack.title_agy_status"), &ls)?;
+                picker::message(t("hosted_pack.title_agy_status"), &ls)?;
             }
             _ => {}
         }

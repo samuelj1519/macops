@@ -655,3 +655,131 @@ fn round2_regressions_app_claude_json_and_mise_raw_scope() {
         text(&show)
     );
 }
+
+#[test]
+fn round3_p1_6_7_p2_16_mise_eacces_and_agent_versioned_uninstall() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = TestEnv::new("apps-r3-mise");
+    let (brew_prefix, _node_prefix, marker, base_path) = seed_brew_and_node_stubs(&env);
+    seed_formula(&brew_prefix, "homebrew/core", "node", "22.14.0");
+    seed_formula(&brew_prefix, "homebrew/core", "codex", "0.20.0");
+    let (mise_data, mise_log) = seed_fake_mise_node_and_codex(&env);
+    let path = format!("{}:{base_path}", env.bin.display());
+    let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+
+    // P1 #6: unreadable `mise/installs/node` blocks bare `app uninstall --id node` (exit 4, 0 brew writes),
+    // while explicit `--manager homebrew --scope <cellar>` still works.
+    let node_dir = mise_data.join("installs/node");
+    fs::set_permissions(&node_dir, fs::Permissions::from_mode(0o111)).unwrap();
+    let nb = run(&["app", "uninstall", "--id", "node"]);
+    fs::set_permissions(&node_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(nb.status.code(), Some(4), "{}", text(&nb));
+    assert!(!marker.exists() && !mise_log.exists());
+    let cellar = brew_prefix.join("Cellar").display().to_string();
+    let exp = run(&[
+        "app",
+        "uninstall",
+        "--manager",
+        "homebrew",
+        "--id",
+        "node",
+        "--scope",
+        &cellar,
+        "--preview",
+    ]);
+    assert!(exp.status.success(), "{}", text(&exp));
+
+    // P1 #7: unreadable version subdir `installs/aqua-openai-codex/0.20.0` blocks `app upgrade --id codex` (exit 4, 0 brew writes).
+    let ver_dir = mise_data.join("installs/aqua-openai-codex/0.20.0");
+    fs::set_permissions(&ver_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let ub = run(&["app", "upgrade", "--id", "codex"]);
+    fs::set_permissions(&ver_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(ub.status.code(), Some(4), "{}", text(&ub));
+    assert!(!marker.exists() && !mise_log.exists());
+
+    // P2 #16: `app uninstall --id codex` ambiguity candidates include `@0.20.0`, and `agent uninstall --id ... --preview` key includes `@0.20.0`.
+    let amb = run(&["app", "uninstall", "--id", "codex"]);
+    assert_eq!(amb.status.code(), Some(3), "{}", text(&amb));
+    assert!(
+        stderr(&amb).contains("--id aqua:openai/codex@0.20.0"),
+        "{}",
+        text(&amb)
+    );
+    let pv = run(&[
+        "agent",
+        "uninstall",
+        "--id",
+        "aqua:openai/codex@0.20.0",
+        "--preview",
+    ]);
+    assert!(
+        pv.status.success() && stdout(&pv).contains("aqua:openai/codex@0.20.0"),
+        "{}",
+        text(&pv)
+    );
+
+    // P2 #16 + P1 #7 readback: adding a sibling `0.21.0` while `0.20.0` stays reports `no change observed`;
+    // making `0.20.0` unreadable during uninstall exits 5 (`readback unverified`).
+    let mode_file = env.root.join("mise-rm.mode");
+    fs::write(&mode_file, "add-sibling").unwrap();
+    let v21 = mise_data.join("installs/aqua-openai-codex/0.21.0/bin/codex");
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            "#!/bin/sh\nm=$(cat '{}')\nif [ \"$m\" = add-sibling ]; then mkdir -p '{}' && printf '#!/bin/sh\\nexit 0\\n' > '{}' && chmod 755 '{}'; else chmod 000 '{}'; fi\nexit 0\n",
+            mode_file.display(),
+            v21.parent().unwrap().display(),
+            v21.display(),
+            v21.display(),
+            ver_dir.display(),
+        ),
+    );
+    let sib = run(&["agent", "uninstall", "--id", "aqua:openai/codex@0.20.0"]);
+    assert!(sib.status.success(), "{}", text(&sib));
+    assert!(text(&sib).contains("no change observed"), "{}", text(&sib));
+    fs::write(&mode_file, "chmod000").unwrap();
+    let eac = run(&["agent", "uninstall", "--id", "aqua:openai/codex@0.20.0"]);
+    fs::set_permissions(&ver_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(eac.status.code(), Some(5), "{}", text(&eac));
+    assert!(
+        !text(&eac).contains("change observed · none"),
+        "{}",
+        text(&eac)
+    );
+}
+
+#[test]
+fn round3_p1_13_brew_install_rejects_cross_tap_receipt_on_readback() {
+    let env = TestEnv::new("apps-r3-tap");
+    let (brew_prefix, _, _, base_path) = seed_brew_and_node_stubs(&env);
+    let cellar = brew_prefix.join("Cellar");
+    // Override fake brew so `brew install --formula homebrew/core/demo` writes a receipt with `other/tap` instead.
+    env.write_exec(
+        "brew/bin/brew",
+        &format!(
+            "#!/bin/sh\nmkdir -p '{c}/demo/1.0'\nprintf '{{\"source\":{{\"tap\":\"other/tap\"}}}}' > '{c}/demo/1.0/INSTALL_RECEIPT.json'\nexit 0\n",
+            c = cellar.display()
+        ),
+    );
+    let out = env
+        .mo()
+        .env("PATH", &base_path)
+        .args([
+            "app",
+            "install",
+            "--manager",
+            "homebrew",
+            "--id",
+            "homebrew/core/demo",
+            "--scope",
+            cellar.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+    assert!(
+        text(&out).contains("readback unverified") && !text(&out).contains("Verified installation"),
+        "{}",
+        text(&out)
+    );
+}

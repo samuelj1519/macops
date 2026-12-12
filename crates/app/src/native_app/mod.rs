@@ -4,7 +4,7 @@ pub(crate) mod brew;
 pub(crate) mod execution;
 pub(crate) mod node;
 
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf, tf1};
 use crate::util::{self, ok_or as ensure};
 use crate::{app, dispatch::Operation, object::ObjectKey, terminal::operation as op};
 use execution::{Launch, Workspace, physical};
@@ -144,12 +144,12 @@ impl Snapshot {
     fn matches<'a>(&'a self, sc: &'a Scope, name: &'a str) -> impl Iterator<Item = &'a Record> {
         let brew = self.manager == Manager::Brew;
         self.records.iter().filter(move |r| {
-            let eq = if brew {
-                r.name.eq_ignore_ascii_case(name)
-            } else {
-                r.name == name
-            };
-            r.kind == sc.1 && eq
+            r.kind == sc.1
+                && if brew {
+                    r.name.eq_ignore_ascii_case(name)
+                } else {
+                    r.name == name
+                }
         })
     }
 }
@@ -244,7 +244,8 @@ impl Inventory {
             hits.next().is_none(),
             t("native_app.err.multi_install_scope"),
         )?;
-        let name = if matches!(sc.1, Kind::Formula | Kind::Cask) {
+        let brew = matches!(sc.1, Kind::Formula | Kind::Cask);
+        let name = if brew {
             brew::qualified_name(spec)?
         } else {
             node::package_spec(spec)?.0
@@ -267,10 +268,9 @@ impl Inventory {
         ensure(!bad, t("native_app.err.changed_after_preview"))
     }
     fn cwd(&self, plan: &Plan) -> Result<PathBuf> {
-        if plan.before.manager == Manager::Brew {
-            env::current_dir().map_err(|e| e.to_string())
-        } else {
-            Ok(self.ws(plan.before.manager)?.cwd.clone())
+        match plan.before.manager {
+            Manager::Brew => env::current_dir().map_err(|e| e.to_string()),
+            m => Ok(self.ws(m)?.cwd.clone()),
         }
     }
     #[cfg(test)]
@@ -458,7 +458,8 @@ fn prepare_plan(
     }
     let ok_l = act != (Action::Upgrade { latest: true }) || sc.1 == Kind::Pnpm;
     ensure(ok_l, t("native_app.err.latest_pnpm_only"))?;
-    let (args, warning) = if matches!(sc.1, Kind::Formula | Kind::Cask) {
+    let is_b = matches!(sc.1, Kind::Formula | Kind::Cask);
+    let (args, warning) = if is_b {
         (brew::command(sc, act, &key.id)?, None)
     } else {
         (node::command(sc, act, &key.id), b.write_block.clone())
@@ -481,16 +482,17 @@ fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
     }
     let mut hits = after.matches(sc, &plan.name);
     let row = hits.next();
-    let ok = hits.next().is_none() && row.is_none_or(|r| r.members == 1 && r.blocked.is_none());
+    let id_ok =
+        !matches!(sc.1, Kind::Formula | Kind::Cask) || row.is_none_or(|r| r.key.id == plan.key.id);
+    let ok =
+        hits.next().is_none() && id_ok && row.is_none_or(|r| r.members == 1 && r.blocked.is_none());
     ensure(ok, t("native_app.err.instance_unverified"))?;
     let old = plan.selected.map(|i| &plan.before.records[i]);
     Ok(match (plan.action, old, row) {
         (Action::Uninstall, Some(o), None) => {
-            let p = if matches!(o.kind, Kind::Formula | Kind::Cask) {
-                sc.0.join(&o.name)
-            } else {
-                o.path.clone()
-            };
+            let p = matches!(o.kind, Kind::Formula | Kind::Cask)
+                .then(|| sc.0.join(&o.name))
+                .unwrap_or_else(|| o.path.clone());
             if util::present(&p)? {
                 (false, t("native_app.obs.record_removed_path_exists").into())
             } else {
@@ -503,23 +505,20 @@ fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
         }
         (Action::Install, _, Some(r)) => (
             true,
-            tf("native_app.obs.installed", &[("details", &r.details())]),
+            tf1("native_app.obs.installed", "details", &r.details()),
         ),
         (Action::Install, _, None) => (false, t("native_app.obs.install_missing").into()),
         (Action::Upgrade { .. }, Some(o), Some(r)) if o.version != r.version => {
-            let msg = tf(
-                "native_app.obs.upgraded",
-                &[
-                    ("old", &o.version),
-                    ("new", &r.version),
-                    ("details", &r.details()),
-                ],
-            );
-            (true, msg)
+            let vs = [
+                ("old", o.version.as_str()),
+                ("new", &r.version),
+                ("details", &r.details()),
+            ];
+            (true, tf("native_app.obs.upgraded", &vs))
         }
         (Action::Upgrade { .. }, _, Some(r)) => (
             false,
-            tf("native_app.obs.unchanged", &[("details", &r.details())]),
+            tf1("native_app.obs.unchanged", "details", &r.details()),
         ),
         (Action::Upgrade { .. }, _, None) => (false, t("native_app.obs.upgrade_missing").into()),
         (Action::Uninstall, _, _) => (false, t("native_app.obs.still_present").into()),
@@ -527,17 +526,15 @@ fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
 }
 fn is_exec(p: &Path) -> Result<()> {
     let m = p.metadata().map_err(|e| e.to_string())?;
-    let ok = m.is_file() && m.permissions().mode() & 0o111 != 0;
-    ensure(ok, t("native_app.err.not_executable"))
+    ensure(
+        m.is_file() && m.permissions().mode() & 0o111 != 0,
+        t("native_app.err.not_executable"),
+    )
 }
 fn read_json(p: &Path) -> Result<Value> {
     let raw = util::read_regular_limited(p, 2 << 20)?;
-    serde_json::from_str(&raw).map_err(|_| {
-        tf(
-            "native_app.err.invalid_json",
-            &[("path", &p.display().to_string())],
-        )
-    })
+    serde_json::from_str(&raw)
+        .map_err(|_| tf1("native_app.err.invalid_json", "path", &util::disp(p)))
 }
 fn path_text(p: &Path) -> Result<&str> {
     let ok = |t: &&str| !t.chars().any(char::is_control);

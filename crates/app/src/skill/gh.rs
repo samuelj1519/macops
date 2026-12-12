@@ -5,10 +5,11 @@ use super::{
     GH, Io, Member, Res, Scope, Skill, catalog, dest, gh_inventory, launch, mutation_paths, query,
 };
 use crate::dispatch::{self, Identity, Operation};
+use crate::i18n::{t, tf, tf1};
 use crate::native_app::execution::Launch;
+use crate::object::ObjectKey;
 use crate::plugin::codex as codex_plugin;
 use crate::util::{disp, need, ok_or, ok_t};
-use crate::{i18n, object::ObjectKey};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -31,11 +32,10 @@ fn resolve_gh(
                 "skill.err_member_exact",
             )?;
             if let Some(d) = loc {
-                let p = if req.ends_with("/SKILL.md") {
-                    d.join(req)
-                } else {
-                    d.join(req).join("SKILL.md")
-                };
+                let mut p = d.join(req);
+                if !req.ends_with("/SKILL.md") {
+                    p.push("SKILL.md");
+                }
                 dispatch::path_chain(d, &p)?;
                 let hd = read_head(&p).ok().and_then(|t| skill_name(&t));
                 need(hd, "skill.err_member_file_unverified")?
@@ -57,10 +57,7 @@ fn resolve_gh(
         } else {
             let hits: Vec<_> = cat.iter().filter(|(s, n)| s == req || n == req).collect();
             let [(_, nm)] = hits.as_slice() else {
-                return Err(i18n::tf(
-                    "skill.err_member_missing_or_ambiguous",
-                    &[("member", req)],
-                ));
+                return Err(tf1("skill.err_member_missing_or_ambiguous", "member", req));
             };
             nm.clone()
         };
@@ -84,13 +81,13 @@ fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Opt
     for (_, mn) in ms {
         let d = dest(mn, GH);
         let mut it = rows.iter().filter(|r| {
-            let same = r.0 == *mn || r.4.file_name().is_some_and(|n| n == d.as_str());
-            same && same_source(&r.2, src)
+            (r.0 == *mn || r.4.file_name().is_some_and(|n| n == d.as_str()))
+                && same_source(&r.2, src)
         });
         let found = it.next().cloned();
         ok_or(
             it.next().is_none(),
-            &i18n::tf("skill.err_source_readback_ambiguous", &[("name", mn)]),
+            &tf1("skill.err_source_readback_ambiguous", "name", mn),
         )?;
         out.push(found);
     }
@@ -122,29 +119,30 @@ pub(super) fn install_gh(
     };
     let key = ObjectKey::new(GH, src, &sc.1.to_string_lossy());
     let sels: Vec<_> = ms.iter().map(|(s, _)| s.as_str()).collect();
-    let tag = [i18n::t("skill.tag_member"), i18n::t("skill.tag_pack")][usize::from(all)];
+    let tag = [t("skill.tag_member"), t("skill.tag_pack")][usize::from(all)];
     let imp = format!("{tag} · {}", sels.join(", "));
-    let hd = (i18n::t("skill.op_install_skill"), &key, imp.as_str());
+    let hd = (t("skill.op_install_skill"), &key, imp.as_str());
     let op = Operation::new(hd, (&ln, &sc.2.path, &args), (sc.3.is_some(), &[]));
     let verify = || {
-        let same = resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms;
-        ok_or(same, i18n::t("skill.err_preview_changed"))
+        ok_t(
+            resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms,
+            "skill.err_preview_changed",
+        )
     };
     let read = || {
         let cur = observed_gh(&ln, sc, src, &ms)?;
-        let n = cur.iter().filter(|s| s.is_some()).count();
-        let chg = before.as_ref().is_some_and(|p| *p != cur);
-        let msg = i18n::tf(
-            "skill.confirmed_ratio",
-            &[("done", &n.to_string()), ("total", &ms.len().to_string())],
+        let (done, tot) = (
+            cur.iter().filter(|s| s.is_some()).count().to_string(),
+            ms.len().to_string(),
         );
-        Ok((chg, msg))
+        let chg = before.as_ref().is_some_and(|p| *p != cur);
+        Ok((
+            chg,
+            tf("skill.confirmed_ratio", &[("done", &done), ("total", &tot)]),
+        ))
     };
-    Ok(op.run(pv, verify, read, |ok| {
-        if ok && let Some(s) = &local {
-            codex_plugin::hint(&s.path, &sels)
-        } else {
-            Ok(())
-        }
+    Ok(op.run(pv, verify, read, |ok| match (ok, &local) {
+        (true, Some(s)) => codex_plugin::hint(&s.path, &sels),
+        _ => Ok(()),
     }))
 }

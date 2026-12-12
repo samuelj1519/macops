@@ -341,6 +341,38 @@ fn review_regressions_lang_json_preview_and_quoted_toml_keys() {
 }
 
 #[test]
+fn round3_p2_22_lang_config_symlink_chain_and_flag_output_lang() {
+    let env = TestEnv::new("cli-lang-r3");
+    // P2 #22a: `~/.config` symlinked to another dir refuses `mo lang zh` with exit 4 and 0 writes.
+    let target = env.root.join("outside-cfg");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, env.home.join(".config")).unwrap();
+    let sym = env
+        .mo()
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["lang", "zh"])
+        .output()
+        .unwrap();
+    assert_eq!(sym.status.code(), Some(4), "{}", text(&sym));
+    assert!(
+        !target.join("macops/config.toml").exists(),
+        "must not follow symlinked ~/.config"
+    );
+
+    // P2 #22b: `mo --lang en lang zh` persists `zh-CN` while printing output in English (`--lang en`).
+    let env2 = TestEnv::new("cli-lang-flag-r3");
+    let out = env2.run(&["--lang", "en", "lang", "zh"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let body = stdout(&out);
+    assert!(
+        body.contains("Language set to") && !body.contains("语言已设为"),
+        "explicit --lang en must keep output in English:\n{body}"
+    );
+    let saved = std::fs::read_to_string(env2.root.join("xdg/config/macops/config.toml")).unwrap();
+    assert!(saved.contains("zh-CN"), "must persist zh-CN:\n{saved}");
+}
+
+#[test]
 #[ignore = "native"]
 fn interactive_main_menu_opens_and_cancels_in_real_pty() {
     let env = TestEnv::new("cli-pty");

@@ -526,3 +526,90 @@ fn native_mise_nested_layouts_unuse_and_symlink_boundaries() {
         "[tools]\nnode = \"20.11.0\"\n"
     );
 }
+
+#[test]
+fn round3_p1_1_mise_node_multi_alias_refused_and_array_sibling_verified() {
+    let env = TestEnv::new("mise-r3-alias");
+    let proj = env.root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let cfg = proj.join("mise.toml");
+    let log = env.root.join("mise-unuse.log");
+    let mode = env.root.join("unuse.mode");
+    fs::write(&mode, "keep-sibling").unwrap();
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+cfg="{cfg}"; log="{log}"; mode=$(cat "{mode}")
+case "$*" in
+  *"config ls --json"*) printf '[{{"path":"%s","tools":["node"],"override":false}}]\n' "$cfg" ;;
+  *"ls --current --json node"*) printf '[]\n' ;;
+  *"unuse --no-prune"*)
+    printf '%s\n' "$*" >> "$log"
+    if [ "$mode" = "keep-sibling" ]; then printf '[tools]\nnode = "22.14.1"\n' > "$cfg"
+    else printf '[tools]\n' > "$cfg"
+    fi ;;
+  *) exit 2 ;;
+esac
+"#,
+            cfg = cfg.display(),
+            log = log.display(),
+            mode = mode.display(),
+        ),
+    );
+    let run = |args: &[&str]| env.mo().current_dir(&proj).args(args).output().unwrap();
+
+    // 1. Multi-alias (`node` + `nodejs`) MUST be read-only and refuse `unuse` with 0 writes.
+    let multi = "[tools]\nnode = \"22.14.0\"\nnodejs = \"22.14.1\"\n";
+    fs::write(&cfg, multi).unwrap();
+    let blocked = run(&[
+        "app",
+        "unuse",
+        "--manager",
+        "mise",
+        "--id",
+        "node@22.14.0",
+        "--scope",
+        "project",
+    ]);
+    assert!(!blocked.status.success(), "{}", text(&blocked));
+    assert!(!log.exists(), "multi-alias unuse must perform 0 writes");
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), multi);
+
+    // 2. Single-key array removes target cleanly when sibling survives.
+    fs::write(&cfg, "[tools]\nnode = [\"22.14.0\", \"22.14.1\"]\n").unwrap();
+    let ok = run(&[
+        "app",
+        "unuse",
+        "--manager",
+        "mise",
+        "--id",
+        "node@22.14.0",
+        "--scope",
+        "project",
+    ]);
+    assert!(ok.status.success(), "{}", text(&ok));
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    assert!(fs::read_to_string(&cfg).unwrap().contains("22.14.1"));
+
+    // 3. If native unuse wipes sibling request, readback MUST fail with exit 5.
+    fs::write(&cfg, "[tools]\nnode = [\"22.14.0\", \"22.14.1\"]\n").unwrap();
+    fs::write(&mode, "wipe-all").unwrap();
+    let wiped = run(&[
+        "app",
+        "unuse",
+        "--manager",
+        "mise",
+        "--id",
+        "node@22.14.0",
+        "--scope",
+        "project",
+    ]);
+    assert_eq!(wiped.status.code(), Some(5), "{}", text(&wiped));
+    assert!(
+        text(&wiped).contains("readback unverified"),
+        "{}",
+        text(&wiped)
+    );
+}

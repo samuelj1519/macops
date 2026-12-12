@@ -684,6 +684,7 @@ market.note_remove = "用户层。移除市场可能同时卸载其插件。"
 market.note_refresh = "刷新所选配置的市场清单。"
 market.note_add = "登记来源到所选配置的用户层。"
 impact = "{profile} · 市场 {market} · 设置 {settings}"
+impact_uninstall = "{profile} · 市场 {market} · 设置 {settings} · 卸载可能同时清理插件数据"
 facts.not_installed = "该作用层无安装记录"
 facts.installed = "已安装 · {state} · 版本 {version}"
 

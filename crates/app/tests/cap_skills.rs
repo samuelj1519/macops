@@ -2133,3 +2133,128 @@ fn round2_regressions_doctor_catalog_show_json_env_diff_and_gh_md_eacces() -> io
     );
     Ok(())
 }
+
+#[test]
+fn round3_p1_2_5_p2_17_19_doctor_xdg_skills_blocking_and_raw_scope() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.skill("demo")?;
+    fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+    let broken_link = fixture.home().join(".agents/skills/managed-link");
+    symlink("/nonexistent-chezmoi-target", &broken_link)?;
+
+    // P1 #2a: without chezmoi in PATH, `XDG_CONFIG_DIRS` containing chezmoi config blocks `skill doctor --fix` (exit 4).
+    let xdg_sys = fixture.0.join("xdg-sys");
+    fs::create_dir_all(xdg_sys.join("chezmoi"))?;
+    fs::write(xdg_sys.join("chezmoi/chezmoi.toml"), "")?;
+    let mut cmd = fixture.command(&["skill", "doctor", "--fix"])?;
+    let d1 = cmd.env("XDG_CONFIG_DIRS", &xdg_sys).output()?;
+    assert_eq!(d1.status.code(), Some(4), "{}", text(&d1));
+    assert!(broken_link.symlink_metadata().is_ok());
+
+    // P1 #2b: unreadable `~/.local/share` blocks `skill doctor --fix` (exit 4, symlink preserved).
+    let share = fixture.home().join(".local/share");
+    fs::create_dir_all(&share)?;
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o000))?;
+    let d2 = fixture.mo(&["skill", "doctor", "--fix"])?;
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(d2.status.code(), Some(4), "{}", text(&d2));
+    assert!(broken_link.symlink_metadata().is_ok());
+
+    // P2 #19a: unreadable `~/.agents/skills` (0400 -> entries EACCES on stat) exits 5 (not clean/0).
+    let skills_dir = fixture.home().join(".agents/skills");
+    fs::set_permissions(&skills_dir, fs::Permissions::from_mode(0o400))?;
+    let d3 = fixture.mo(&["skill", "doctor", "--fix"])?;
+    fs::set_permissions(&skills_dir, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(d3.status.code(), Some(5), "{}", text(&d3));
+
+    // P1 #5: invalid `--project-dir` or unreadable project skill dir blocks bare `skill uninstall demo` (0 writes).
+    let u1 = fixture.mo(&[
+        "--project-dir",
+        "/nonexistent-r3-proj",
+        "skill",
+        "uninstall",
+        "demo",
+    ])?;
+    assert!(!u1.status.success(), "{}", text(&u1));
+    let proj = fixture.0.join("proj");
+    fs::create_dir_all(&proj)?;
+    let gi = Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&proj)
+        .status()?;
+    assert!(gi.success());
+    let proj_demo = proj.join(".agents/skills/demo");
+    fs::create_dir_all(&proj_demo)?;
+    fs::set_permissions(&proj_demo, fs::Permissions::from_mode(0o000))?;
+    let u2 = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap_or(""),
+        "skill",
+        "uninstall",
+        "demo",
+    ])?;
+    fs::set_permissions(&proj_demo, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(u2.status.code(), Some(4), "{}", text(&u2));
+    assert!(!fixture.home().join("npx.log").exists());
+
+    // P2 #17: `skill ls --json` emits raw absolute Scope path; missing `pack show --json` exits 4 with empty stdout.
+    let lsj = fixture.mo(&["skill", "ls", "--json"])?;
+    assert!(lsj.status.success(), "{}", text(&lsj));
+    let v: serde_json::Value = serde_json::from_slice(&lsj.stdout).map_err(io::Error::other)?;
+    let scope_str = v[0]["Scope"].as_str().unwrap_or("");
+    assert!(
+        scope_str.starts_with('/') && !scope_str.starts_with("~/"),
+        "JSON Scope must be raw path: {v}"
+    );
+    let pmiss = fixture.mo(&["pack", "show", "owner/missing", "--json"])?;
+    assert_eq!(pmiss.status.code(), Some(4), "{}", text(&pmiss));
+    assert!(pmiss.stdout.is_empty(), "{}", text(&pmiss));
+
+    // P2 #19b: Git repo with `[include]` prints project notice on stderr for `skill ls`.
+    fs::write(proj.join(".git/config"), "[include]\n\tpath = extra\n")?;
+    let lsg = fixture
+        .command(&["skill", "ls"])?
+        .current_dir(&proj)
+        .output()?;
+    assert!(lsg.status.success(), "{}", text(&lsg));
+    assert!(!lsg.stderr.is_empty(), "expected git [include] stderr note");
+    Ok(())
+}
+
+#[test]
+fn round3_p1_9_p2_15_vercel_recheck_collision_and_gh_member_swap() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.skill("demo")?;
+    // P1 #9: lockfile has case-colliding `Demo` alongside `demo` -> upgrade refused with 0 writes.
+    fixture.lock(
+        r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"Demo":{"source":"owner/pack"}}}"#,
+    )?;
+    let col = fixture.mo(&["skill", "upgrade", "demo", "--scope", "user"])?;
+    assert!(!col.status.success(), "{}", text(&col));
+    assert!(!fixture.home().join("npx.log").exists());
+
+    // P2 #15: `gh` pack upgrade where native command swaps member `alpha` -> `beta` exits 5 (readback unverified).
+    fixture.skill("alpha")?;
+    let before = format!(
+        r#"[{{"skillName":"alpha","sourceURL":"https://github.com/owner/swap","version":"v1","path":"{}"}}]"#,
+        fixture.home().join(".agents/skills/alpha").display()
+    );
+    let after = format!(
+        r#"[{{"skillName":"beta","sourceURL":"https://github.com/owner/swap","version":"v2","path":"{}"}}]"#,
+        fixture.home().join(".agents/skills/beta").display()
+    );
+    fs::write(fixture.home().join("gh-before.json"), before)?;
+    fs::write(fixture.home().join("gh-after.json"), after)?;
+    fixture.script(
+        "gh",
+        "#!/bin/sh\ncase \"$2\" in\nlist) if [ -f \"$HOME/swapped\" ]; then cat \"$HOME/gh-after.json\"; else cat \"$HOME/gh-before.json\"; fi ;;\nupdate) mkdir -p \"$HOME/.agents/skills/beta\"; printf '%s\\n' '---' 'name: beta' '---' > \"$HOME/.agents/skills/beta/SKILL.md\"; touch \"$HOME/swapped\"; exit 0 ;;\n*) exit 1 ;;\nesac\n",
+    )?;
+    let swap = fixture.mo(&["pack", "upgrade", "owner/swap", "--scope", "user"])?;
+    assert_eq!(swap.status.code(), Some(5), "{}", text(&swap));
+    assert!(
+        text(&swap).contains("readback unverified"),
+        "{}",
+        text(&swap)
+    );
+    Ok(())
+}

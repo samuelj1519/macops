@@ -1,5 +1,5 @@
 use crate::terminal::presentation::{self as ui, Tone};
-use crate::{cli::Cli, i18n, output};
+use crate::{cli::Cli, i18n, i18n::t, output};
 use clap::{
     Arg, ArgAction, ColorChoice, Command, CommandFactory as _, Parser as _, error::ErrorKind,
 };
@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal as _, Write as _};
 use std::{fmt::Write as _, process::ExitCode};
 
 pub(crate) fn vercel_update_scope() -> &'static str {
-    i18n::t("help.note.vercel_update")
+    t("help.note.vercel_update")
 }
 
 pub(crate) fn parse() -> Result<Cli, ExitCode> {
@@ -27,14 +27,10 @@ pub(crate) fn parse() -> Result<Cli, ExitCode> {
             Err(ExitCode::SUCCESS)
         }
         _ => {
-            let (raw_map, raw) = (i18n::t("help.clap_errors"), err.to_string());
-            let code = if err.kind() == ErrorKind::MissingRequiredArgument
-                && raw.contains("<HOME_PATH>")
-            {
-                4
-            } else {
-                2
-            };
+            let (raw_map, raw) = (t("help.clap_errors"), err.to_string());
+            let miss_p =
+                err.kind() == ErrorKind::MissingRequiredArgument && raw.contains("<HOME_PATH>");
+            let code = [2, 4][usize::from(miss_p)];
             let pairs = raw_map.lines().filter_map(|l| l.split_once('='));
             let m = pairs.fold(raw, |s, (a, b)| s.replace(a, b));
             let _ = writeln!(io::stderr(), "{}", output::sanitize(m.trim_end(), true));
@@ -66,26 +62,22 @@ fn localize_cmd(mut cmd: Command, parents: &[String], root: bool) -> Command {
         cmd = cmd.about(ab);
     }
     cmd = cmd.mut_args(|mut a| {
-        let id = a.get_id().as_str();
-        let hkey = format!("cli.arg.{id}");
-        if let Some(h) = i18n::t_dyn(&hkey) {
+        if let Some(h) = i18n::t_dyn(&format!("cli.arg.{}", a.get_id().as_str())) {
             a = a.help(h);
         }
-        if let Some(vn) = a.get_value_names().and_then(|v| v.first()) {
-            let vkey = format!("cli.val.{vn}");
-            if let Some(lv) = i18n::t_dyn(&vkey) {
-                a = a.value_name(lv);
-            }
+        if let Some(vn) = a.get_value_names().and_then(|v| v.first())
+            && let Some(lv) = i18n::t_dyn(&format!("cli.val.{vn}"))
+        {
+            a = a.value_name(lv);
         }
         a
     });
-    let subs: Vec<String> = cmd
+    let subs: Vec<_> = cmd
         .get_subcommands()
         .map(|s| s.get_name().to_owned())
         .collect();
     for s in subs {
-        let p = path.clone();
-        cmd = cmd.mut_subcommand(s, |sub| localize_cmd(sub, &p, false));
+        cmd = cmd.mut_subcommand(s, |sub| localize_cmd(sub, &path, false));
     }
     cmd
 }
@@ -94,14 +86,15 @@ fn flag(id: &'static str, s: char, act: ArgAction, h: &'static str) -> Arg {
         .short(s)
         .long(id)
         .action(act)
-        .help_heading(i18n::t("help.options"))
+        .help_heading(t("help.options"))
         .help(h)
 }
 fn base(cmd: Command, col: bool, tpl: String) -> Command {
     let cc = [ColorChoice::Never, ColorChoice::Always][usize::from(col)];
-    let c = cmd.color(cc).help_template(tpl);
-    c.subcommand_help_heading(i18n::t("help.subcommands"))
-        .subcommand_value_name(i18n::t("help.subcommand_val"))
+    cmd.color(cc)
+        .help_template(tpl)
+        .subcommand_help_heading(t("help.subcommands"))
+        .subcommand_value_name(t("help.subcommand_val"))
 }
 fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Command {
     let root = parents.is_empty();
@@ -111,7 +104,7 @@ fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Co
     let block = if root {
         index_block(&command, col)
     } else {
-        let mut b = String::from(i18n::t("help.usage_hdr"));
+        let mut b = String::from(t("help.usage_hdr"));
         for (u, _, _) in entries(&command, &path, prev) {
             let _ = writeln!(b, "  {u}");
         }
@@ -125,29 +118,23 @@ fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Co
     let tpl = if root {
         format!(
             "{{before-help}}{{about-with-newline}}\n{}:\n{{options}}{{after-help}}",
-            i18n::t("help.options")
+            t("help.options")
         )
     } else {
         "{before-help}{about-with-newline}\n{all-args}{after-help}".to_owned()
     };
     let mut cmd = base(command, col, tpl).before_help(block).mut_args(|a| {
-        let h =
-            [i18n::t("help.options"), i18n::t("help.arguments")][usize::from(a.is_positional())];
         if a.get_help_heading().is_some() {
-            a
-        } else {
-            a.help_heading(h)
+            return a;
         }
+        let h = [t("help.options"), t("help.arguments")][usize::from(a.is_positional())];
+        a.help_heading(h)
     });
-    let h_arg = flag("help", 'h', ArgAction::Help, i18n::t("help.help_flag"));
-    cmd = cmd.disable_help_flag(true).arg(h_arg);
+    cmd = cmd
+        .disable_help_flag(true)
+        .arg(flag("help", 'h', ArgAction::Help, t("help.help_flag")));
     if root {
-        let v = flag(
-            "version",
-            'V',
-            ArgAction::Version,
-            i18n::t("help.version_flag"),
-        );
+        let v = flag("version", 'V', ArgAction::Version, t("help.version_flag"));
         cmd = cmd.disable_version_flag(true).arg(v);
     }
     if let Some(n) = note(&path) {
@@ -157,8 +144,7 @@ fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Co
         cmd = cmd.disable_help_subcommand(false);
     }
     for n in subs {
-        let p = path.clone();
-        cmd = cmd.mut_subcommand(n, |s| stamp(s, &p, prev, col));
+        cmd = cmd.mut_subcommand(n, |s| stamp(s, &path, prev, col));
     }
     cmd
 }
@@ -168,16 +154,14 @@ fn fix_help(mut cmd: Command, col: bool, inside: bool) -> Command {
         let b = base(cmd, col, "{about-with-newline}\n{all-args}".to_owned());
         cmd = b.mut_args(|a| match a.get_id().as_str() {
             "subcommand" => a
-                .help(i18n::t("help.help_subcmd_arg"))
-                .help_heading(i18n::t("help.arguments"))
-                .value_name(i18n::t("help.subcommand_val")),
-            "help" => a
-                .help(i18n::t("help.help_flag"))
-                .help_heading(i18n::t("help.options")),
-            _ => a.help_heading(i18n::t("help.options")),
+                .help(t("help.help_subcmd_arg"))
+                .help_heading(t("help.arguments"))
+                .value_name(t("help.subcommand_val")),
+            "help" => a.help(t("help.help_flag")).help_heading(t("help.options")),
+            _ => a.help_heading(t("help.options")),
         });
         if is_h {
-            cmd = cmd.about(i18n::t("help.help_cmd_about"));
+            cmd = cmd.about(t("help.help_cmd_about"));
         }
     }
     cmd.mut_subcommands(|s| fix_help(s, col, inside || is_h))
@@ -201,10 +185,9 @@ pub(crate) fn index_block(cmd: &Command, col: bool) -> String {
     let mut rows = Vec::new();
     for c in kids(cmd) {
         let (n, subs) = (c.get_name(), kids(c));
-        let lbl = if subs.is_empty() {
-            format!("mo {n}")
-        } else {
-            n.into()
+        let lbl = match subs.as_slice() {
+            [] => format!("mo {n}"),
+            _ => n.into(),
         };
         rows.push((n, lbl, about(c)));
         for s in subs {
@@ -212,7 +195,7 @@ pub(crate) fn index_block(cmd: &Command, col: bool) -> String {
         }
     }
     let mw = rows.iter().map(|(_, l, _)| ui::width(l)).max().unwrap_or(0);
-    let (mut b, mut prev) = (format!("{}\n", i18n::t("help.usage_title")), None);
+    let (mut b, mut prev) = (format!("{}\n", t("help.usage_title")), None);
     for (g, l, d) in &rows {
         if prev.is_some_and(|p| p != *g) {
             b.push('\n');
@@ -242,8 +225,8 @@ fn entries(cmd: &Command, path: &[String], inherited: bool) -> Vec<(String, Stri
 fn note(path: &[String]) -> Option<&'static str> {
     let ps: Vec<_> = path.iter().map(String::as_str).collect();
     match ps.as_slice() {
-        ["mo", "app", "unuse"] => Some(i18n::t("help.note.app_unuse")),
-        ["mo", "app" | "agent", "uninstall"] => Some(i18n::t("help.note.uninstall_mise")),
+        ["mo", "app", "unuse"] => Some(t("help.note.app_unuse")),
+        ["mo", "app" | "agent", "uninstall"] => Some(t("help.note.uninstall_mise")),
         ["mo", "pack", "native", "update"] => Some(vercel_update_scope()),
         _ => None,
     }
@@ -283,12 +266,9 @@ fn usage_line(path: &[String], cmd: &Command, inherited: bool) -> String {
         if l.is_none() && a.get_short().is_none() {
             pos.push((a.get_index().unwrap_or(0), wrap(ph)));
         } else if let Some(l) = l {
-            let b = if a.get_action().takes_values() {
-                format!("--{l} {ph}")
-            } else {
-                format!("--{l}")
-            };
-            flags.push((req, wrap(b)));
+            let sp = format!(" {ph}");
+            let suf = ["", sp.as_str()][usize::from(a.get_action().takes_values())];
+            flags.push((req, wrap(format!("--{l}{suf}"))));
         }
     }
     pos.sort_by_key(|(i, _)| *i);

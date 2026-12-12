@@ -43,9 +43,10 @@ impl Launch {
         Self::with_env(program, Environment::new())
     }
     pub(crate) fn with_env(program: impl Into<PathBuf>, env: Environment) -> Self {
+        let (program, leading) = (program.into(), Vec::new());
         Self {
-            program: program.into(),
-            leading: Vec::new(),
+            program,
+            leading,
             env,
         }
     }
@@ -93,10 +94,8 @@ impl Drop for Workspace {
 }
 pub(crate) fn environment(cwd: &Path) -> Result<Environment> {
     let home = env::var_os("HOME").ok_or_else(|| t("exec.err.no_home"))?;
-    util::ok_or(
-        physical(Path::new(&home))?.is_dir(),
-        t("exec.err.home_missing"),
-    )?;
+    let ok_h = physical(Path::new(&home))?.is_dir();
+    util::ok_or(ok_h, t("exec.err.home_missing"))?;
     let mut out = Environment::from([("HOME".into(), home), ("PWD".into(), cwd.into())]);
     for k in PASS.split_whitespace() {
         if let Some(v) = env::var_os(k) {

@@ -1,6 +1,6 @@
 //! Shared helpers: shell quoting, command formatting, source keys, bounded file reads, strict JSON, exit codes, fuzzy matching, and home directory resolution.
 
-use crate::i18n;
+use crate::i18n::{t, tf, tf1};
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -15,10 +15,17 @@ pub(crate) fn ok_or(ok: bool, msg: &str) -> Res<()> {
     if ok { Ok(()) } else { Err(msg.into()) }
 }
 pub(crate) fn ok_t(ok: bool, key: &'static str) -> Res<()> {
-    if ok { Ok(()) } else { Err(i18n::t(key).into()) }
+    if ok { Ok(()) } else { Err(t(key).into()) }
 }
 pub(crate) fn need<T>(val: Option<T>, key: &'static str) -> Res<T> {
-    val.ok_or_else(|| i18n::t(key).into())
+    val.ok_or_else(|| t(key).into())
+}
+pub(crate) fn join_or(xs: &[String], sep: &str, key: &'static str) -> String {
+    if xs.is_empty() {
+        t(key).into()
+    } else {
+        xs.join(sep)
+    }
 }
 pub(crate) fn disp(p: &Path) -> String {
     p.display().to_string()
@@ -100,7 +107,7 @@ fn read_regular(path: &Path, limit: usize, exact: bool) -> Res<String> {
     let flg = O_NONBLOCK | O_NOFOLLOW;
     let file = opt.read(true).custom_flags(flg).open(path).map_err(err)?;
     if !file.metadata().map_err(err)?.is_file() {
-        return Err(i18n::tf("util.must_be_regular_file", &[("path", &dp)]));
+        return Err(tf1("util.must_be_regular_file", "path", &dp));
     }
     let cap = u64::try_from(limit)
         .unwrap_or(u64::MAX)
@@ -109,10 +116,7 @@ fn read_regular(path: &Path, limit: usize, exact: bool) -> Res<String> {
     file.take(cap).read_to_end(&mut bytes).map_err(err)?;
     if exact && bytes.len() > limit {
         let lim = limit.to_string();
-        return Err(i18n::tf(
-            "util.file_too_large",
-            &[("limit", &lim), ("path", &dp)],
-        ));
+        return Err(tf("util.file_too_large", &[("limit", &lim), ("path", &dp)]));
     }
     match String::from_utf8(bytes) {
         Ok(text) => Ok(text),
@@ -120,7 +124,7 @@ fn read_regular(path: &Path, limit: usize, exact: bool) -> Res<String> {
             let n = u.utf8_error().valid_up_to();
             Ok(String::from_utf8_lossy(&u.into_bytes()[..n]).into_owned())
         }
-        Err(_) => Err(i18n::tf("util.file_not_utf8", &[("path", &dp)])),
+        Err(_) => Err(tf1("util.file_not_utf8", "path", &dp)),
     }
 }
 pub(crate) fn read_regular_limited(path: &Path, limit: usize) -> Res<String> {
@@ -137,7 +141,7 @@ pub(crate) fn parse_json_strict(raw: &str) -> Res<Value> {
     parse_json_depth(raw, DEFAULT_MAX_DEPTH)
 }
 pub(crate) fn parse_json_depth(raw: &str, max_depth: usize) -> Res<Value> {
-    let err = |e: serde_json::Error| i18n::tf("util.json_invalid", &[("err", &e.to_string())]);
+    let err = |e: serde_json::Error| tf1("util.json_invalid", "err", &e.to_string());
     let mut de = serde_json::Deserializer::from_str(raw);
     let val = Strict(max_depth).deserialize(&mut de).map_err(err)?;
     de.end().map_err(err)?;
@@ -150,7 +154,7 @@ impl Strict {
         self.0
             .checked_sub(1)
             .map(Self)
-            .ok_or_else(|| E::custom(i18n::t("util.json_too_deep")))
+            .ok_or_else(|| E::custom(t("util.json_too_deep")))
     }
 }
 impl<'de> DeserializeSeed<'de> for Strict {
@@ -172,7 +176,7 @@ impl<'de> Visitor<'de> for Strict {
     fn visit_f64<E: de::Error>(self, val: f64) -> Result<Value, E> {
         Number::from_f64(val)
             .map(Value::Number)
-            .ok_or_else(|| E::custom(i18n::t("util.json_number_out_of_range")))
+            .ok_or_else(|| E::custom(t("util.json_number_out_of_range")))
     }
     json_leaf!(visit_unit() => Value::Null; visit_bool(v: bool) => Value::Bool(v); visit_i64(v: i64) => Value::from(v); visit_u64(v: u64) => Value::from(v); visit_str(v: &str) => Value::String(v.into()););
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
@@ -186,10 +190,7 @@ impl<'de> Visitor<'de> for Strict {
         let (next, mut obj) = (self.sub()?, Map::new());
         while let Some(k) = map.next_key::<String>()? {
             if obj.contains_key(&k) {
-                return Err(de::Error::custom(i18n::tf(
-                    "util.json_duplicate_key",
-                    &[("key", &k)],
-                )));
+                return Err(de::Error::custom(tf1("util.json_duplicate_key", "key", &k)));
             }
             obj.insert(k, map.next_value_seed(next)?);
         }
@@ -234,11 +235,11 @@ pub(crate) fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     prev.into_iter().flatten().max()
 }
 pub(crate) fn home_dir() -> Res<PathBuf> {
-    let raw = env::var_os("HOME").ok_or_else(|| i18n::t("util.home_unset").to_owned())?;
+    let raw = env::var_os("HOME").ok_or_else(|| t("util.home_unset").to_owned())?;
     let home = PathBuf::from(raw);
-    ok_or(home.is_absolute(), i18n::t("util.home_not_absolute"))?;
+    ok_or(home.is_absolute(), t("util.home_not_absolute"))?;
     home.canonicalize()
-        .map_err(|e| i18n::tf("util.home_invalid", &[("err", &e.to_string())]))
+        .map_err(|e| tf1("util.home_invalid", "err", &e.to_string()))
 }
 
 #[cfg(test)]

@@ -571,6 +571,46 @@ fn round2_regression_hosted_refresh_detects_skill_md_content_change() -> io::Res
     Ok(())
 }
 
+#[test]
+fn round3_p2_15_hosted_missing_source_and_unreadable_skill_md_readback() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.put(&format!("{CLAUDE}/settings.json"), "{}")?;
+    fixture.cli(&["install", PACK, "--host", "claude"])?;
+
+    // P2 #15a: lockfile record missing `"source"` blocks hosted pack upgrade with 0 native calls.
+    fixture.put(
+        &format!("{CLAUDE}/{LOCK}"),
+        r#"{"version":3,"skills":{"demo":{"installMode":"copy","updatedAt":"2099-01-01T00:00:00.000Z"}}}"#,
+    )?;
+    let before_calls = fixture.calls()?;
+    let bad = fixture.run(&["upgrade", PACK, "--host", "claude"])?;
+    assert!(!bad.status.success(), "{}", outcome(&bad));
+    assert_eq!(fixture.calls()?, before_calls);
+
+    // P2 #15b: on `pack upgrade`, member set changes (`mode=refresh` adds `fresh`) AND `demo/SKILL.md`
+    // becomes unreadable (000) -> readback MUST exit 5 (md_map must NOT be short-circuited by `||`).
+    fixture.put(&format!("{CLAUDE}/{LOCK}"), INITIAL)?;
+    fixture.put("mode", "refresh")?;
+    let runner = fixture.0.join("bin/npx");
+    fs::write(
+        &runner,
+        "#!/bin/sh\n/usr/bin/python3 -B \"$HOME/../hosted-pack-npx.py\" \"$@\"\nrc=$?\nchmod 000 \"$HOME/.claude/skills/demo/SKILL.md\"\nexit $rc\n",
+    )?;
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700))?;
+    let up = fixture.run(&["upgrade", PACK, "--host", "claude"])?;
+    fs::set_permissions(
+        fixture.home().join(CLAUDE).join("skills/demo/SKILL.md"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+    assert_eq!(up.status.code(), Some(5), "{}", outcome(&up));
+    assert!(
+        outcome(&up).contains("readback unverified"),
+        "{}",
+        outcome(&up)
+    );
+    Ok(())
+}
+
 fn run_menu(fixture: &Fixture, scenario: &str) -> io::Result<()> {
     let driver = include_str!("fixtures/hosted-pack-pty.py");
     let output = Command::new("/usr/bin/python3")

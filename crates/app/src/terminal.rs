@@ -66,18 +66,16 @@ impl Drop for TermiosGuard {
 /// Hands the terminal to a native child, waits, and restores termios before Ctrl-C default.
 pub(crate) fn handoff(cmd: &mut Command, hold_int: bool) -> Result<ExitStatus, HandoffError> {
     let stdin = io::stdin();
-    let termios = TermiosGuard(
-        stdin
-            .is_terminal()
-            .then(|| tcgetattr(&stdin).ok())
-            .flatten(),
-    );
-    let need = termios.0.is_some() || hold_int;
+    let tg = stdin
+        .is_terminal()
+        .then(|| tcgetattr(&stdin).ok())
+        .flatten();
+    let need = tg.is_some() || hold_int;
+    let _termios = TermiosGuard(tg);
     let _int = need
         .then(NativeInterrupt::enter)
         .transpose()
         .map_err(HandoffError::Start)?;
-    let _termios = termios;
     match cmd.spawn() {
         Ok(mut child) => child.wait().map_err(HandoffError::Wait),
         Err(e) => Err(HandoffError::Start(e)),

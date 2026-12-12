@@ -1,6 +1,6 @@
 //! chezmoi adapter. Queries pass `--color=false` and `--no-pager`; write commands pin `--destination`.
 
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf, tf1};
 use crate::{object::ObjectKey, util, util::disp as d};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -109,6 +109,40 @@ impl Session {
         ok_or(target.is_absolute(), t("chezmoi.err.invalid_target"))?;
         Ok(Self(home, lexical(&target), risky))
     }
+    pub(crate) fn dest_dir(&self) -> &Path {
+        &self.1
+    }
+    pub(crate) fn dir_file_sources(&self, dir: &Path) -> Res<Vec<(PathBuf, Option<PathBuf>)>> {
+        let raw_fs = managed_paths(&self.1, "files", Some(dir))?;
+        let mut fs: Vec<_> = raw_fs.into_iter().map(|p| lexical(&p)).collect();
+        fs.retain(|p| p != &self.1 && p.starts_with(dir));
+        fs.sort();
+        fs.dedup();
+        if !fs.is_empty() && fs.iter().all(|p| path_ok(p) && !link_inside(&self.1, p)) {
+            let strs: Vec<_> = fs.iter().map(|p| d(p)).collect();
+            let mut args = vec!["source-path", "--"];
+            args.extend(strs.iter().map(String::as_str));
+            let raw = run_str(Some(&self.1), &args)?;
+            let ls: Vec<_> = raw.lines().collect();
+            if ls.len() == fs.len() {
+                return Ok(fs
+                    .into_iter()
+                    .zip(ls)
+                    .map(|(p, l)| (p, src_if_file(l)))
+                    .collect());
+            }
+        }
+        fs.into_iter()
+            .map(|p| Ok((p.clone(), self.src_of(&p)?)))
+            .collect()
+    }
+    fn src_of(&self, p: &Path) -> Res<Option<PathBuf>> {
+        if link_inside(&self.1, p) {
+            return Ok(None);
+        }
+        let out = run_str(Some(&self.1), &["source-path", "--", &d(p)])?;
+        Ok(src_if_file(&out))
+    }
     pub(crate) fn list(&self, with_status: bool) -> Res<Vec<Entry>> {
         let mut out: Vec<Entry> = Vec::new();
         for (inc, kind) in [("files", Kind::File), ("dirs", Kind::Dir)] {
@@ -174,81 +208,71 @@ impl Session {
         Ok(out)
     }
     pub(crate) fn diff_text(&self, e: &Entry) -> Res<String> {
-        ok_or(
-            !e.7 && !link_inside(e.scope(), &e.0),
-            t("chezmoi.err.link_uncertain"),
-        )?;
+        let safe = !e.7 && !link_inside(e.scope(), &e.0);
+        ok_or(safe, t("chezmoi.err.link_uncertain"))?;
         if self.2 {
             return Ok(String::new());
         }
         let abs = d(&e.0);
-        run_str(
-            Some(e.scope()),
-            &[
-                "diff",
-                "--exclude=none",
-                "--use-builtin-diff",
-                "--recursive=false",
-                "--",
-                &abs,
-            ],
-        )
+        let a = [
+            "diff",
+            "--exclude=none",
+            "--use-builtin-diff",
+            "--recursive=false",
+            "--",
+            &abs,
+        ];
+        run_str(Some(e.scope()), &a)
     }
     pub(crate) fn desired_file(&self, e: &Entry) -> Res<Vec<u8>> {
-        let ok = !self.2
-            && e.scope() == self.1
-            && e.5
-            && e.4 == Kind::File
-            && !e.6
-            && !link_inside(&self.1, &e.0);
-        ok_or(ok, t("chezmoi.err.diff_unavailable"))?;
+        let ok = !self.2 && e.scope() == self.1 && e.5 && e.4 == Kind::File && !e.6;
+        ok_or(
+            ok && !link_inside(&self.1, &e.0),
+            t("chezmoi.err.diff_unavailable"),
+        )?;
         run_raw(Some(&self.1), &["cat", "--", &d(&e.0)]).map(|o| o.stdout)
     }
     fn inspect(&self, path: &Path) -> Res<Entry> {
         let fs = managed_paths(&self.1, "files", Some(path))?;
         let ds = managed_paths(&self.1, "dirs", Some(path))?;
-        let ef = fs.iter().any(|p| lexical(p) == path);
-        let ed = ds.iter().any(|p| lexical(p) == path);
-        let ch = fs.iter().chain(&ds).any(|p| {
+        let (ef, ed) = (
+            fs.iter().any(|p| lexical(p) == path),
+            ds.iter().any(|p| lexical(p) == path),
+        );
+        let sub = |p: &PathBuf| {
             let l = lexical(p);
             l.starts_with(path) && l != path
-        });
+        };
+        let ch = fs.iter().chain(&ds).any(sub);
         let dd = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
         let (kind, managed, conflict) = match (ef, ed || ch, dd) {
             (true, _, true) => (Kind::File, true, true),
             (_, true, _) | (_, _, true) => (Kind::Dir, ed || ch, false),
             _ => (Kind::File, ef, false),
         };
-        let source = if ef && !conflict && !link_inside(&self.1, path) {
-            let raw = run_str(Some(&self.1), &["source-path", "--", &d(path)])?;
-            let sp = PathBuf::from(raw.trim_end_matches('\n'));
-            let is_f = fs::symlink_metadata(&sp).is_ok_and(|m| m.is_file());
-            is_f.then_some(sp)
-        } else {
-            None
-        };
+        let source = (ef && !conflict)
+            .then(|| self.src_of(path))
+            .transpose()?
+            .flatten();
         Ok(self.entry(path, kind, (managed, conflict), source))
     }
-    fn entry(&self, p: &Path, k: Kind, (mg, cf): (bool, bool), src: Option<PathBuf>) -> Entry {
-        let rel = d(p.strip_prefix(&self.1).unwrap_or(p));
-        let shown = if self.1 == self.0 {
-            format!("~/{rel}")
-        } else {
-            d(p)
-        };
-        let disk = match fs::symlink_metadata(p) {
+    fn entry(&self, path: &Path, k: Kind, (mg, cf): (bool, bool), src: Option<PathBuf>) -> Entry {
+        let (a, b) = (self.0.clone(), self.1.clone());
+        let rel = d(path.strip_prefix(&b).unwrap_or(path));
+        let shown = if b == a { format!("~/{rel}") } else { d(path) };
+        let disk = match fs::symlink_metadata(path) {
             Ok(md) if md.is_file() => Disk::File,
             Ok(md) if md.is_dir() => Disk::Dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Disk::Missing,
             _ => Disk::Unknown,
         };
-        let key = ObjectKey::new("chezmoi", &rel, &d(&self.1));
-        let (cfl, lnk) = (
-            cf || (k == Kind::File && disk == Disk::Dir),
-            link_inside(&self.1, p),
+        let (key, lnk) = (
+            ObjectKey::new("chezmoi", &rel, &d(&b)),
+            link_inside(&b, path),
         );
+        let cfl = cf || (k == Kind::File && disk == Disk::Dir);
         Entry(
-            p.into(),
+            path.into(),
             shown,
             key,
             DiffState::Pending,
@@ -277,11 +301,10 @@ pub(crate) fn local_file(e: &Entry) -> io::Result<fs::File> {
     let mut opt = fs::OpenOptions::new();
     let flg = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
     let f = opt.read(true).custom_flags(flg).open(&e.0)?;
-    if f.metadata()?.is_file() {
-        Ok(f)
-    } else {
-        Err(io::Error::other(t("chezmoi.err.not_regular_file")))
-    }
+    f.metadata()?
+        .is_file()
+        .then_some(f)
+        .ok_or_else(|| io::Error::other(t("chezmoi.err.not_regular_file")))
 }
 pub(crate) fn strict_file_diff(path: &Path) -> Res<(ObjectKey, String)> {
     let (s, c) = (Session::open()?, lexical(path));
@@ -291,11 +314,10 @@ pub(crate) fn strict_file_diff(path: &Path) -> Res<(ObjectKey, String)> {
     let ok = e.4 == Kind::File && !e.6 && !e.7 && e.5 && e.9.is_some();
     ok_or(ok, t("chezmoi.err.source_unverified"))?;
     let diff = s.diff_text(&e)?;
-    let st = if path_ok(&c) {
-        query_status(&s.1, Some(&c))?.get(&c).copied()
-    } else {
-        None
-    };
+    let st = path_ok(&c)
+        .then(|| query_status(&s.1, Some(&c)))
+        .transpose()?
+        .and_then(|m| m.get(&c).copied());
     let aligned = !diff.is_empty() || (path_ok(&c) && st.unwrap_or(CLEAN) == CLEAN);
     ok_or(aligned, t("chezmoi.err.diff_status_mismatch"))?;
     Ok((e.2, diff))
@@ -324,11 +346,23 @@ pub(crate) fn error_reason(e: &AdapterError) -> String {
     }
 }
 pub(crate) fn user_home() -> Res<PathBuf> {
-    let p = PathBuf::from(
-        env::var("HOME").map_err(|_| AdapterError::Text(t("chezmoi.err.no_home").into()))?,
-    );
+    let raw = env::var("HOME").map_err(|_| AdapterError::Text(t("chezmoi.err.no_home").into()))?;
+    let p = PathBuf::from(raw);
     ok_or(p.is_absolute(), t("chezmoi.err.home_not_abs"))?;
     Ok(lexical(&p))
+}
+fn src_if_file(raw: &str) -> Option<PathBuf> {
+    let sp = PathBuf::from(raw.trim_end_matches('\n'));
+    fs::symlink_metadata(&sp)
+        .is_ok_and(|m| m.is_file())
+        .then_some(sp)
+}
+fn config_dirs(home: &Path) -> Vec<PathBuf> {
+    let cfg = util::env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let dirs = env::var_os("XDG_CONFIG_DIRS").filter(|v| !v.is_empty());
+    let dirs = dirs.unwrap_or_else(|| "/etc/xdg".into());
+    let rest = env::split_paths(&dirs).filter(|p| !p.as_os_str().is_empty());
+    std::iter::once(cfg).chain(rest).collect()
 }
 fn has_chezmoi_footprint() -> bool {
     let vars = [
@@ -342,25 +376,25 @@ fn has_chezmoi_footprint() -> bool {
     {
         return true;
     }
-    let Ok(h) = user_home() else { return false };
-    let cfg = util::env_path("XDG_CONFIG_HOME").unwrap_or_else(|| h.join(".config"));
+    let Ok(h) = user_home() else { return true };
     let data = util::env_path("XDG_DATA_HOME").unwrap_or_else(|| h.join(".local/share"));
-    [
-        cfg.join("chezmoi"),
+    let cdirs = config_dirs(&h);
+    if cdirs.iter().any(|b| !b.is_absolute()) {
+        return true;
+    }
+    let ex = [
         data.join("chezmoi"),
         h.join(".config/chezmoi"),
         h.join(".local/share/chezmoi"),
-    ]
-    .iter()
-    .any(|p| p.symlink_metadata().is_ok())
+    ];
+    let mut ps: Vec<_> = cdirs.into_iter().map(|b| b.join("chezmoi")).collect();
+    ps.extend(ex);
+    ps.iter().any(|p| util::present(p).unwrap_or(true))
 }
 pub(crate) fn managed_symlinks() -> Result<Option<Vec<PathBuf>>, String> {
     if crate::dispatch::executable("chezmoi", &[]).is_err() {
-        return if has_chezmoi_footprint() {
-            Err(t("chezmoi.err.cli_missing_with_footprint").into())
-        } else {
-            Ok(None)
-        };
+        let e = t("chezmoi.err.cli_missing_with_footprint").into();
+        return (!has_chezmoi_footprint()).then_some(None).ok_or(e);
     }
     let s = Session::open().map_err(|e| error_reason(&e))?;
     let root = util::canon_or(s.1.clone());
@@ -403,9 +437,8 @@ pub(crate) fn scan_source(root: &Path) -> Res<bool> {
             let item = item.map_err(fail)?;
             let (path, raw) = (item.path(), item.file_name());
             let meta = fs::symlink_metadata(&path).map_err(fail)?;
-            let name = raw
-                .to_str()
-                .ok_or_else(|| AdapterError::Text(t("chezmoi.err.source_non_utf8").into()))?;
+            let err_u = || AdapterError::Text(t("chezmoi.err.source_non_utf8").into());
+            let name = raw.to_str().ok_or_else(err_u)?;
             if meta.is_dir() && name == ".git" {
                 continue;
             }
@@ -416,12 +449,12 @@ pub(crate) fn scan_source(root: &Path) -> Res<bool> {
             let dot = (name.starts_with(".chezmoi.") || name.starts_with(".chezmoidata.")) && ext;
             let ign = matches!(name, ".chezmoiignore" | ".chezmoiremove")
                 && (!meta.is_file() || has_tpl());
-            let ctrl = name.starts_with(".chezmoiexternal")
-                || matches!(
-                    name,
-                    ".chezmoiignore.tmpl" | ".chezmoiremove.tmpl" | ".chezmoiroot"
-                );
-            let ok = count <= 2_000 && !ctrl && !dot && !ign;
+            let c_name = matches!(
+                name,
+                ".chezmoiignore.tmpl" | ".chezmoiremove.tmpl" | ".chezmoiroot"
+            );
+            let ok =
+                count <= 2_000 && !name.starts_with(".chezmoiexternal") && !c_name && !dot && !ign;
             ok_or(ok, t("chezmoi.err.global_template"))?;
             let mut parts = name.split('_');
             parts.next_back();
@@ -442,11 +475,12 @@ fn unsafe_toml(v: &toml::Value) -> bool {
     match v {
         toml::Value::Table(m) => m.iter().any(|(k, x)| {
             let k = k.to_ascii_lowercase();
+            let dcmd = x
+                .get("command")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|s| !s.is_empty());
             matches!(k.as_str(), "hooks" | "externals" | "textconv")
-                || (k == "diff"
-                    && x.get("command")
-                        .and_then(toml::Value::as_str)
-                        .is_some_and(|s| !s.is_empty()))
+                || (k == "diff" && dcmd)
                 || unsafe_toml(x)
         }),
         toml::Value::Array(a) => a.iter().any(unsafe_toml),
@@ -454,37 +488,30 @@ fn unsafe_toml(v: &toml::Value) -> bool {
     }
 }
 fn check_config(home: &Path) -> Res<()> {
-    let cfg = util::env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
-    let dirs = env::var_os("XDG_CONFIG_DIRS")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/etc/xdg".into());
-    for base in
-        std::iter::once(cfg).chain(env::split_paths(&dirs).filter(|p| !p.as_os_str().is_empty()))
-    {
+    for base in config_dirs(home) {
         ok_or(base.is_absolute(), t("chezmoi.err.xdg_relative"))?;
         let dir = match fs::canonicalize(base.join("chezmoi")) {
             Ok(p) if p.is_dir() => p,
             Ok(_) => return err(t("chezmoi.err.config_not_dir")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return err(tf("chezmoi.err.read_config", &[("err", &e.to_string())])),
+            Err(e) => return err(tf1("chezmoi.err.read_config", "err", &e.to_string())),
         };
         let files =
             ["toml", "json", "jsonc", "yaml", "yml"].map(|x| dir.join(format!("chezmoi.{x}")));
         let mut found = files.into_iter().filter(|p| p.symlink_metadata().is_ok());
         let Some(path) = found.next() else { continue };
         ok_or(found.next().is_none(), t("chezmoi.err.multiple_configs"))?;
-        let text = fs::read_to_string(&path).map_err(|e| {
-            AdapterError::Text(tf("chezmoi.err.read_config", &[("err", &e.to_string())]))
-        })?;
+        let r_err = |e: io::Error| {
+            AdapterError::Text(tf1("chezmoi.err.read_config", "err", &e.to_string()))
+        };
+        let text = fs::read_to_string(&path).map_err(r_err)?;
         let low = text.to_ascii_lowercase();
-        let raw_bad = ["hooks", "externals", "textconv"]
-            .iter()
-            .any(|k| low.contains(k))
-            || (low.contains("diff") && low.contains("command"));
-        let stop = toml::from_str::<toml::Value>(&text).is_ok_and(|d| unsafe_toml(&d))
-            || raw_bad
-            || low.contains("\\x");
-        ok_or(!stop, t("chezmoi.err.unsafe_config"))?;
+        let kw = ["hooks", "externals", "textconv"];
+        let raw_bad =
+            kw.iter().any(|k| low.contains(k)) || (low.contains("diff") && low.contains("command"));
+        let bad_t = toml::from_str::<toml::Value>(&text).is_ok_and(|d| unsafe_toml(&d));
+        let safe = !(bad_t || raw_bad || low.contains("\\x"));
+        ok_or(safe, t("chezmoi.err.unsafe_config"))?;
         return Ok(());
     }
     Ok(())
@@ -512,14 +539,14 @@ fn query_status(dest: &Path, path: Option<&Path>) -> Res<HashMap<PathBuf, DiffSt
     let mut out = HashMap::new();
     for line in run_str(Some(dest), &args)?.lines() {
         let mut cs = line.chars();
-        if let (Some(a), Some(b)) = (cs.next(), cs.next()) {
-            let p = cs
+        if let (Some(a), Some(b)) = (cs.next(), cs.next())
+            && let Some(p) = cs
                 .as_str()
                 .strip_prefix(' ')
-                .map(|s| s.trim_end_matches('\r'));
-            if let Some(p) = p.filter(|s| !s.is_empty()) {
-                out.insert(lexical(Path::new(p)), DiffState::Known(a, b));
-            }
+                .map(|s| s.trim_end_matches('\r'))
+            && !p.is_empty()
+        {
+            out.insert(lexical(Path::new(p)), DiffState::Known(a, b));
         }
     }
     Ok(out)
@@ -536,11 +563,8 @@ fn managed_paths(dest: &Path, inc: &str, path: Option<&Path>) -> Res<Vec<PathBuf
         args.extend(["--", t.as_str()]);
     }
     let raw = run_str(Some(dest), &args)?;
-    Ok(raw
-        .split('\0')
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect())
+    let ls = raw.split('\0').filter(|l| !l.is_empty());
+    Ok(ls.map(PathBuf::from).collect())
 }
 fn run_raw(dest: Option<&Path>, extra: &[&str]) -> Res<Output> {
     let mut cmd = Command::new("chezmoi");
@@ -548,18 +572,18 @@ fn run_raw(dest: Option<&Path>, extra: &[&str]) -> Res<Output> {
     if let Some(dir) = dest {
         cmd.arg("--destination").arg(dir);
     }
-    let out = cmd.args(extra).output().map_err(|e| {
-        AdapterError::Start(if e.kind() == io::ErrorKind::NotFound {
-            t("chezmoi.err.not_found").into()
-        } else {
-            e.to_string()
-        })
-    })?;
-    if out.status.success() {
-        Ok(out)
-    } else {
-        Err(AdapterError::Failed(out))
+    let map_e = |e: io::Error| {
+        let m = match e.kind() {
+            io::ErrorKind::NotFound => t("chezmoi.err.not_found").into(),
+            _ => e.to_string(),
+        };
+        AdapterError::Start(m)
+    };
+    let out = cmd.args(extra).output().map_err(map_e)?;
+    if !out.status.success() {
+        return Err(AdapterError::Failed(out));
     }
+    Ok(out)
 }
 fn run_str(dest: Option<&Path>, extra: &[&str]) -> Res<String> {
     let raw = run_raw(dest, extra)?.stdout;

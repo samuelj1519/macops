@@ -28,11 +28,11 @@ pub fn main_entry() -> ExitCode {
     if let Some(raw) = req.lang.as_deref()
         && i18n::Lang::parse(raw).is_none()
     {
-        let msg = i18n::tf(
+        let _ = terminal::operation::error(&i18n::tf1(
             "lang.err.invalid",
-            &[("value", &output::sanitize(raw, false))],
-        );
-        let _ = terminal::operation::error(&msg);
+            "value",
+            &output::sanitize(raw, false),
+        ));
         return ExitCode::from(2);
     }
     cli::set_output_format(&req);

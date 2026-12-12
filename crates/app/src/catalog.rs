@@ -1,6 +1,7 @@
 //! Built-in discovery data and optional read-only Agent registrations.
 
-use crate::{dispatch, i18n, output, util};
+use crate::i18n::{self, t, tf, tf1};
+use crate::{dispatch, output, util};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{io, sync::OnceLock};
@@ -32,7 +33,7 @@ pub(crate) fn builtin() -> Result<&'static BuiltinCatalog, &'static str> {
     let init = || parse_builtin(include_str!("../catalog/agents.json"));
     slot.get_or_init(init)
         .as_ref()
-        .ok_or_else(|| i18n::t("catalog.invalid_builtin"))
+        .ok_or_else(|| t("catalog.invalid_builtin"))
 }
 fn mise_id(v: &str) -> bool {
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"-_.:/@+".contains(&b);
@@ -74,8 +75,8 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
         }
         shared.push(name);
     }
-    let list = shared.join(i18n::t("catalog.list_sep"));
-    let skill_discovery = i18n::tf(
+    let list = shared.join(t("catalog.list_sep"));
+    let skill_discovery = tf(
         "catalog.skill_discovery",
         &[("list", &list), ("separate", sep)],
     );
@@ -103,15 +104,15 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
     let v1 = |v: &Value| v.get("schema_version").and_then(Value::as_u64) == Some(1);
     let doc = util::parse_json_depth(&text, 32).ok().filter(v1);
     let Some(rows) = doc.as_ref().and_then(|v| v.get("agents")?.as_array()) else {
-        notices.push((key, i18n::t("catalog.user_invalid_schema").into()));
+        notices.push((key, t("catalog.user_invalid_schema").into()));
         return (agents, notices);
     };
     for (i, row) in rows.iter().enumerate() {
+        let idx = (i + 1).to_string();
         let Ok(a) = serde_json::from_value::<UserAgent>(row.clone()) else {
-            let idx = (i + 1).to_string();
             notices.push((
                 key.clone(),
-                i18n::tf("catalog.entry_invalid_fields", &[("index", &idx)]),
+                tf1("catalog.entry_invalid_fields", "index", &idx),
             ));
             continue;
         };
@@ -134,13 +135,8 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
             || !dispatch::scalar(&a.executable)
             || a.mise_id.as_deref().is_some_and(|m| !mise_id(m));
         if bad || clash {
-            let idx = (i + 1).to_string();
-            let msg_key = if bad {
-                "catalog.entry_invalid_value"
-            } else {
-                "catalog.entry_duplicate"
-            };
-            notices.push((key.clone(), i18n::tf(msg_key, &[("index", &idx)])));
+            let k = ["catalog.entry_duplicate", "catalog.entry_invalid_value"][usize::from(bad)];
+            notices.push((key.clone(), tf1(k, "index", &idx)));
         } else {
             agents.push(a);
         }

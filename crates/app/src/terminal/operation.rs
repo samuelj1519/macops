@@ -2,7 +2,7 @@
 
 use super::picker::return_from_result as ret_result;
 use super::presentation::{self as ui, PanelLine as Pl, Tone, paint};
-use crate::i18n;
+use crate::i18n::{self, t, tf1};
 use crate::output::sanitize;
 use std::io::{self, IsTerminal as _, Write};
 use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
@@ -51,7 +51,7 @@ impl OutputFormat {
         rows: &[Vec<String>],
     ) -> Res {
         let hdr: Vec<&str> = match self {
-            Self::Text => keys.iter().map(|&k| i18n::t(k)).collect(),
+            Self::Text => keys.iter().map(|&k| t(k)).collect(),
             Self::Json | Self::Tsv => keys.iter().map(|&k| i18n::t_en(k)).collect(),
         };
         self.rows(out, &hdr, rows)
@@ -125,7 +125,7 @@ fn body(out: &mut dyn Write, lines: &[Pl]) -> Res {
     Ok(())
 }
 pub(crate) fn preview(
-    t: &str,
+    ttl: &str,
     fs: Fields<'_>,
     cmd: &str,
     ns: &[Pl],
@@ -133,20 +133,16 @@ pub(crate) fn preview(
 ) -> Res {
     let rich = |out: &mut dyn Write| {
         let lim = ui::columns().saturating_sub(1).min(96).saturating_sub(2);
-        emit(
-            out,
-            ui::field_table(fs, lim).trim_end_matches('\n'),
-            None,
-            Tone::Muted,
-        )?;
+        let ft = ui::field_table(fs, lim);
+        emit(out, ft.trim_end_matches('\n'), None, Tone::Muted)?;
         body(out, ns)?;
-        rule(out, i18n::t("op.native_command"), Tone::Native)?;
+        rule(out, t("op.native_command"), Tone::Native)?;
         cmd_line(out, cmd)
     };
-    block(&i18n::tf("op.preview_title", &[("title", t)]), rich, p)
+    block(&tf1("op.preview_title", "title", ttl), rich, p)
 }
 pub(crate) fn suggestion(
-    t: &str,
+    ttl: &str,
     b: Option<&str>,
     mo: &str,
     nat: &str,
@@ -154,47 +150,37 @@ pub(crate) fn suggestion(
 ) -> Res {
     let rich = |out: &mut dyn Write| {
         b.map_or(Ok(()), |txt| emit(out, txt, None, Tone::Muted))?;
-        emit(
-            out,
-            i18n::t("op.mo_command"),
-            Some(Tone::Emphasis),
-            Tone::Muted,
-        )?;
+        emit(out, t("op.mo_command"), Some(Tone::Emphasis), Tone::Muted)?;
         writeln!(out, "{}", sanitize(mo, false))?;
-        rule(out, i18n::t("op.suggested_native_command"), Tone::Native)?;
+        rule(out, t("op.suggested_native_command"), Tone::Native)?;
         cmd_line(out, nat)
     };
-    block(t, rich, p)
+    block(ttl, rich, p)
 }
 pub(crate) fn panel(title: &str, lines: &[Pl]) -> Res {
     let plain = || write!(io::stdout(), "{}", ui::plain_section(title, lines));
     block(title, |out| body(out, lines), plain)
 }
 pub(crate) fn end_menu_record() -> Res {
-    srule(i18n::t("op.operation_end"), Tone::Muted, true)
+    srule(t("op.operation_end"), Tone::Muted, true)
 }
 pub(crate) fn return_if_needed(ok: bool) -> Res {
     if ok { end_menu_record() } else { ret_result() }
 }
 pub(crate) fn native(tool: &str) -> Res {
-    srule(
-        &i18n::tf("op.native_output", &[("tool", tool)]),
-        Tone::Native,
-        false,
-    )
+    srule(&tf1("op.native_output", "tool", tool), Tone::Native, false)
 }
 pub(crate) fn end_native_view() -> Res {
-    if interactive() {
-        writeln!(io::stdout())
-    } else {
-        Ok(())
+    if !interactive() {
+        return Ok(());
     }
+    writeln!(io::stdout())
 }
 pub(crate) fn query_output(tool: &str, out: &std::process::Output) -> Res {
     let last = out.stderr.last().or_else(|| out.stdout.last());
     if last.is_some() {
         srule(
-            &i18n::tf("op.native_query_output", &[("tool", tool)]),
+            &tf1("op.native_query_output", "tool", tool),
             Tone::Native,
             false,
         )?;
@@ -202,18 +188,15 @@ pub(crate) fn query_output(tool: &str, out: &std::process::Output) -> Res {
     io::stdout().write_all(&out.stdout)?;
     io::stdout().flush()?;
     io::stderr().write_all(&out.stderr)?;
-    if last.is_some_and(|&b| b != b'\n') {
-        end_native_view()
-    } else {
-        Ok(())
-    }
+    last.is_some_and(|&b| b != b'\n')
+        .then(end_native_view)
+        .unwrap_or(Ok(()))
 }
 fn msg(mut out: impl Write, line: &str, tone: Option<Tone>) -> Res {
     if interactive() {
-        emit(&mut out, line, tone, Tone::Muted)
-    } else {
-        writeln!(out, "{}", sanitize(line, true))
+        return emit(&mut out, line, tone, Tone::Muted);
     }
+    writeln!(out, "{}", sanitize(line, true))
 }
 fn headed(mut out: impl Write, title: &str, ht: Tone, line: &str, bt: Option<Tone>) -> Res {
     if interactive() {
@@ -229,13 +212,11 @@ pub(crate) fn status(st: ExitStatus) -> Res {
         [Tone::Error, Tone::Warning][usize::from(warn)],
         Tone::Success,
     ][usize::from(st.success())];
-    let line = code.map_or_else(
-        || i18n::t("op.exit_status_unknown").to_owned(),
-        |n| i18n::tf("op.exit_status", &[("code", &n.to_string())]),
-    );
+    let unk = || t("op.exit_status_unknown").to_owned();
+    let line = code.map_or_else(unk, |n| tf1("op.exit_status", "code", &n.to_string()));
     headed(
         io::stdout(),
-        i18n::t("op.result_heading"),
+        t("op.result_heading"),
         tone,
         &line,
         Some(tone),
@@ -244,7 +225,7 @@ pub(crate) fn status(st: ExitStatus) -> Res {
 pub(crate) fn unknown(out: impl Write, line: &str) -> Res {
     headed(
         out,
-        i18n::t("op.result_heading"),
+        t("op.result_heading"),
         Tone::Warning,
         line,
         Some(Tone::Warning),
@@ -263,17 +244,11 @@ pub(crate) fn warning(line: &str) -> Res {
     msg(io::stderr(), line, Some(Tone::Warning))
 }
 pub(crate) fn error(line: &str) -> Res {
-    headed(
-        io::stderr(),
-        i18n::t("op.error_heading"),
-        Tone::Error,
-        line,
-        None,
-    )
+    headed(io::stderr(), t("op.error_heading"), Tone::Error, line, None)
 }
 pub(crate) fn native_required(reason: &str, cmd: &str) -> Res {
     let (r, c) = (sanitize(reason, true), sanitize(cmd, false));
-    writeln!(io::stderr(), "{r}\n{}\n{c}", i18n::t("op.native_command"))
+    writeln!(io::stderr(), "{r}\n{}\n{c}", t("op.native_command"))
 }
 
 #[cfg(test)]

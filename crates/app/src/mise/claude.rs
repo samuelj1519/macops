@@ -2,7 +2,7 @@
 
 use super::{FileId, MiseError, Res, Session, ceilings, dynamic_reason, file_id, find_mise};
 use super::{is_system, is_toml, read_config, unverified, verified};
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf, tf1};
 use crate::{app, chezmoi, cli::ObjectArgs, dispatch, dispatch::Operation, output, util};
 use crate::{native_app::execution::Launch, object::ObjectKey, terminal::operation};
 use std::io::{self, Write as _};
@@ -139,10 +139,11 @@ impl Session {
         }
         let actual =
             dispatch::executable("claude", &["shims", "cmux-cli-shims"]).map_err(unverified)?;
+        let miss = || unverified(t("mise_claude.err.unique_program"));
         progs
             .into_iter()
             .find(|p| p.path == actual.path)
-            .ok_or_else(|| unverified(t("mise_claude.err.unique_program")))
+            .ok_or_else(miss)
     }
     pub(crate) fn claude_plan(&self, action: Action<'_>, facts: ClaudeInstall) -> Res<Plan> {
         verified(facts.4.is_some(), t("mise_claude.err.no_verified_install"))?;
@@ -208,10 +209,7 @@ pub(crate) fn run(action: Action<'_>, sel: &ObjectArgs, preview: bool) -> io::Re
         || sel.scope.as_deref() != Some("global")
         || sel.id.as_deref() != Some(want.as_str())
     {
-        return app::stop(&tf(
-            "claude_install.err.global_selector",
-            &[("hint", &hint)],
-        ));
+        return app::stop(&tf1("claude_install.err.global_selector", "hint", &hint));
     }
     let (plan, ses) = match super::open(None).and_then(|s| {
         let miss = || MiseError::Text(t("claude_install.err.no_global_decl").to_owned());
@@ -248,9 +246,8 @@ pub(crate) fn run(action: Action<'_>, sel: &ObjectArgs, preview: bool) -> io::Re
     let read = || {
         let found = ses.claude().map_err(|e| reason(&e))?;
         let same = |c: &ClaudeInstall| c.0 == plan.0.0 && c.1 == plan.0.1;
-        let cur = found
-            .filter(same)
-            .ok_or_else(|| t("claude_install.err.origin_lost").to_owned())?;
+        let miss = || t("claude_install.err.origin_lost").to_owned();
+        let cur = found.filter(same).ok_or_else(miss)?;
         Ok((cur.2 != plan.0.2 || cur.3 != plan.0.3, description(&cur)))
     };
     let (code, ver_ok) = op.run_plan(preview, check, Some(&read))?;
@@ -279,7 +276,7 @@ fn clean_diff(p: &Path) -> Result<ObjectKey, String> {
     let dp = util::disp(p);
     match chezmoi::strict_file_diff(p) {
         Ok((k, diff)) if diff.is_empty() => Ok(k),
-        Ok(_) => Err(tf("claude_install.err.chezmoi_dirty", &[("path", &dp)])),
+        Ok(_) => Err(tf1("claude_install.err.chezmoi_dirty", "path", &dp)),
         Err(e) => {
             let r = chezmoi::error_reason(&e);
             Err(tf(
@@ -309,10 +306,8 @@ pub(crate) fn description(f: &ClaudeInstall) -> String {
     tf("claude_install.desc.summary", &vs)
 }
 pub(crate) fn print(facts: Option<&ClaudeInstall>) -> io::Result<()> {
-    let line = facts.map_or_else(
-        || t("claude_install.desc.no_global").to_owned(),
-        description,
-    );
+    let none = || t("claude_install.desc.no_global").to_owned();
+    let line = facts.map_or_else(none, description);
     writeln!(io::stdout(), "{}", output::sanitize(&line, false))
 }
 pub(crate) fn reason(e: &MiseError) -> String {

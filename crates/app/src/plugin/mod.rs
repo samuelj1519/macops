@@ -6,7 +6,7 @@ pub(crate) mod market;
 mod report;
 
 use crate::cli::{self, MarketCommand, PluginCommand, PluginHost, PluginWrite};
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf, tf1};
 use crate::terminal::{
     operation as op,
     picker::{self, ActionItem},
@@ -17,44 +17,37 @@ use std::path::Path;
 use std::{env, io, process::ExitCode};
 
 pub(crate) type Context<'a> = (Option<&'a str>, Option<&'a str>);
+pub(super) type CRes<T = ()> = Result<T, (u8, String)>;
 type Opt<'a> = Option<&'a str>;
 type IoCode = io::Result<ExitCode>;
+
+pub(super) fn e4(e: String) -> (u8, String) {
+    (4, e)
+}
+pub(super) fn t4(k: &'static str) -> (u8, String) {
+    (4, t(k).into())
+}
+pub(super) fn stop_write(prefix: Option<&str>, (code, msg): (u8, String)) -> IoCode {
+    let full = prefix.map_or(msg.clone(), |p| format!("{p} · {msg}"));
+    app::stop_code(code, &full)
+}
 
 pub(crate) fn run(cmd: Option<&PluginCommand>, caller: Opt<'_>, project: Opt<'_>) -> IoCode {
     let (ctx, is_tty) = ((caller, project), tty());
     match cmd {
-        None => {
-            if is_tty {
-                return pick_and_browse_plugins(None, ctx);
-            }
-            list_plugins(None, None, None, ctx)
-        }
+        None if is_tty => pick_and_browse_plugins(None, ctx),
+        None => list_plugins(None, None, None, ctx),
+        Some(PluginCommand::List { host, layer, scope }) if is_tty => match (host, layer.is_some())
+        {
+            (Some(PluginHost::Codex), true) => app::stop(t("agent.err.codex_plugin_scope")),
+            (Some(PluginHost::Codex), false) => codex::view(None, scope.as_deref(), false),
+            (None, false) => pick_and_browse_plugins(scope.as_deref(), ctx),
+            (h, _) => match claude::config_dir(h.and(scope.as_deref())) {
+                Ok(d) => browse_claude(&d, layer.as_deref(), ctx),
+                Err(r) => app::stop(&r),
+            },
+        },
         Some(PluginCommand::List { host, layer, scope }) => {
-            if is_tty {
-                match host {
-                    Some(PluginHost::Codex) => {
-                        if layer.is_some() {
-                            return app::stop(t("agent.err.codex_plugin_scope"));
-                        }
-                        return codex::view(None, scope.as_deref(), false);
-                    }
-                    Some(PluginHost::Claude) => {
-                        let dir = match claude::config_dir(scope.as_deref()) {
-                            Ok(d) => d,
-                            Err(r) => return app::stop(&r),
-                        };
-                        return browse_claude(&dir, layer.as_deref(), ctx);
-                    }
-                    None if layer.is_some() => {
-                        let dir = match claude::config_dir(None) {
-                            Ok(d) => d,
-                            Err(r) => return app::stop(&r),
-                        };
-                        return browse_claude(&dir, layer.as_deref(), ctx);
-                    }
-                    None => return pick_and_browse_plugins(scope.as_deref(), ctx),
-                }
-            }
             list_plugins(*host, layer.as_deref(), scope.as_deref(), ctx)
         }
         Some(PluginCommand::Show(tgt)) => match tgt.host {
@@ -65,11 +58,10 @@ pub(crate) fn run(cmd: Option<&PluginCommand>, caller: Opt<'_>, project: Opt<'_>
                 codex::view(Some(&tgt.id), tgt.scope.as_deref(), true)
             }
             PluginHost::Claude => {
-                match validate_claude_req(&tgt.id, &tgt.layer, tgt.scope.as_deref(), ctx)? {
-                    Ok((dir, id)) => {
-                        claude::print_detail(&dir, &tgt.layer, id, ctx).map(|()| ExitCode::SUCCESS)
-                    }
-                    Err(c) => Ok(c),
+                match validate_claude_req(&tgt.id, &tgt.layer, tgt.scope.as_deref(), ctx) {
+                    Ok(dir) => claude::print_detail(&dir, &tgt.layer, &tgt.id, ctx)
+                        .map(|()| ExitCode::SUCCESS),
+                    Err((c, m)) => app::stop_code(c, &m),
                 }
             }
         },
@@ -91,6 +83,8 @@ pub(crate) fn run_markets(
     project: Opt<'_>,
 ) -> IoCode {
     let ctx = (caller, project);
+    let go =
+        |t: &cli::MarketScope, act| market::run(t.host, t.scope.as_deref(), act, t.preview, ctx);
     match cmd {
         None if tty() => pick_and_list_markets(None, ctx),
         None => list_markets(None, None, ctx),
@@ -98,54 +92,28 @@ pub(crate) fn run_markets(
             pick_and_list_markets(scope.as_deref(), ctx)
         }
         Some(MarketCommand::List { host, scope }) => list_markets(*host, scope.as_deref(), ctx),
-        Some(MarketCommand::Add {
-            source: s,
-            target: t,
-        }) => market::run(
-            t.host,
-            t.scope.as_deref(),
-            market::Action::Add(s),
-            t.preview,
-            ctx,
-        ),
-        Some(MarketCommand::Refresh { name: n, target: t }) => market::run(
-            t.host,
-            t.scope.as_deref(),
-            market::Action::Refresh(n),
-            t.preview,
-            ctx,
-        ),
-        Some(MarketCommand::Remove { name: n, target: t }) => market::run(
-            t.host,
-            t.scope.as_deref(),
-            market::Action::Remove(n),
-            t.preview,
-            ctx,
-        ),
+        Some(MarketCommand::Add { source, target }) => go(target, market::Action::Add(source)),
+        Some(MarketCommand::Refresh { name, target }) => go(target, market::Action::Refresh(name)),
+        Some(MarketCommand::Remove { name, target }) => go(target, market::Action::Remove(name)),
     }
 }
-fn validate_claude_req<'a>(
-    id: &'a str,
+fn validate_claude_req(
+    id: &str,
     layer: &str,
     scope: Opt<'_>,
     ctx: Context<'_>,
-) -> io::Result<Result<(std::path::PathBuf, &'a str), ExitCode>> {
-    if !matches!(layer, "user" | "project" | "local") {
-        return app::stop(t("agent.err.plugin_scope")).map(Err);
+) -> CRes<std::path::PathBuf> {
+    util::ok_t(
+        matches!(layer, "user" | "project" | "local"),
+        "agent.err.plugin_scope",
+    )
+    .map_err(e4)?;
+    if layer != "user" {
+        claude::project_root(ctx).map_err(e4)?;
     }
-    if layer != "user"
-        && let Err(r) = claude::project_root(ctx)
-    {
-        return app::stop(&r).map(Err);
-    }
-    let dir = match claude::config_dir(scope) {
-        Ok(d) => d,
-        Err(r) => return app::stop(&r).map(Err),
-    };
-    if !claude::valid_id(id) {
-        return app::stop(t("agent.err.plugin_id")).map(Err);
-    }
-    Ok(Ok((dir, id)))
+    let dir = claude::config_dir(scope).map_err(e4)?;
+    util::ok_t(claude::valid_id(id), "agent.err.plugin_id").map_err(e4)?;
+    Ok(dir)
 }
 fn write_claude_only(
     id: &str,
@@ -155,9 +123,9 @@ fn write_claude_only(
     preview: bool,
     ctx: Context<'_>,
 ) -> IoCode {
-    match validate_claude_req(id, layer, scope, ctx)? {
-        Ok((dir, valid)) => claude::write(&dir, layer, valid, act, ctx, preview),
-        Err(c) => Ok(c),
+    match validate_claude_req(id, layer, scope, ctx) {
+        Ok(dir) => claude::write(&dir, layer, id, act, ctx, preview),
+        Err((c, m)) => app::stop_code(c, &m),
     }
 }
 fn write_plugin(w: &PluginWrite, act: claude::Action, ctx: Context<'_>) -> IoCode {
@@ -167,18 +135,20 @@ fn write_plugin(w: &PluginWrite, act: claude::Action, ctx: Context<'_>) -> IoCod
             if tgt.layer != "user" {
                 return app::stop(t("agent.err.codex_plugin_scope"));
             }
-            let scope = match tgt.scope.clone() {
-                Some(s) => s,
-                None => match env::var("CODEX_HOME") {
-                    Ok(h) => h,
-                    Err(env::VarError::NotPresent) => match dispatch::home() {
-                        Ok(h) => util::disp(&h.path.join(".codex")),
-                        Err(r) => return app::stop(&r),
-                    },
-                    Err(_) => return app::stop(t("agent.err.codex_home_invalid")),
+            let sc = tgt.scope.clone().map_or_else(
+                || match env::var("CODEX_HOME") {
+                    Ok(h) => Ok(h),
+                    Err(env::VarError::NotPresent) => {
+                        dispatch::home().map(|h| util::disp(&h.path.join(".codex")))
+                    }
+                    Err(_) => Err(t("agent.err.codex_home_invalid").into()),
                 },
-            };
-            codex::mutate(&tgt.id, &scope, act == claude::Action::Uninstall, w.preview)
+                Ok,
+            );
+            match sc {
+                Ok(s) => codex::mutate(&tgt.id, &s, act == claude::Action::Uninstall, w.preview),
+                Err(r) => app::stop(&r),
+            }
         }
         PluginHost::Claude => write_claude_only(
             &tgt.id,
@@ -191,13 +161,11 @@ fn write_plugin(w: &PluginWrite, act: claude::Action, ctx: Context<'_>) -> IoCod
     }
 }
 fn pstate(r: &claude::Plugin) -> &'static str {
-    if r.candidate {
-        t("agent.plugin_state.available")
-    } else if r.enabled {
-        t("agent.plugin_state.enabled")
-    } else {
-        t("agent.plugin_state.disabled")
-    }
+    let s = [
+        t("agent.plugin_state.disabled"),
+        t("agent.plugin_state.enabled"),
+    ][usize::from(r.enabled)];
+    [s, t("agent.plugin_state.available")][usize::from(r.candidate)]
 }
 fn push_claude_rows(
     dir: &Path,
@@ -207,16 +175,10 @@ fn push_claude_rows(
     lines: &mut Vec<String>,
 ) {
     if layer.is_none() {
-        lines.push(tf(
-            "agent.heading.plugins",
-            &[("range", &claude::label(dir))],
-        ));
+        lines.push(tf1("agent.heading.plugins", "range", &claude::label(dir)));
     }
     if let Some(p) = ro {
-        lines.push(tf(
-            "agent.heading.read_only",
-            &[("path", &p.display().to_string())],
-        ));
+        lines.push(tf1("agent.heading.read_only", "path", &util::disp(p)));
     }
     for p in list {
         rows.push(vec![
@@ -303,9 +265,10 @@ fn list_plugins(
         Some(Ok((home, list))) => {
             any_ok = true;
             if !list.is_empty() {
-                lines.push(tf(
+                lines.push(tf1(
                     "codex_plugin.plugins_header",
-                    &[("path", &util::disp(&home))],
+                    "path",
+                    &util::disp(&home),
                 ));
             }
             for ((mn, _), p) in &list {
@@ -406,19 +369,15 @@ pub(crate) fn browse_claude(dir: &Path, layer: Opt<'_>, ctx: Context<'_>) -> IoC
         };
         let one = |r: &claude::Plugin| vec![r.id.clone(), r.scope.clone(), pstate(r).into()];
         let rows: Vec<_> = list.iter().map(one).collect();
-        let Some(i) = picker::choose_row(
-            &[
-                t("agent.col.plugin"),
-                t("agent.col.scope"),
-                t("agent.col.status"),
-            ],
-            &rows,
-            t("agent.title.claude_plugins"),
-        )?
-        else {
+        let hdr = [
+            t("agent.col.plugin"),
+            t("agent.col.scope"),
+            t("agent.col.status"),
+        ];
+        let Some(i) = picker::choose_row(&hdr, &rows, t("agent.title.claude_plugins"))? else {
             return Ok(ExitCode::SUCCESS);
         };
-        let (p, ro) = (&list[i], ro_p.is_some());
+        let (p, ro) = (&list[i], ro_p.is_some() || list[i].scope != target);
         let (mut acts, mut dock) = (Vec::new(), Vec::new());
         if !ro {
             if p.candidate {
@@ -427,8 +386,13 @@ pub(crate) fn browse_claude(dir: &Path, layer: Opt<'_>, ctx: Context<'_>) -> IoC
                 let tog = [claude::Action::Enable, claude::Action::Disable][usize::from(p.enabled)];
                 acts.extend([tog, claude::Action::Update, claude::Action::Uninstall]);
             }
+            let (qd, qid) = (util::quote(&util::disp(dir)), util::quote(&p.id));
             for &a in &acts {
-                let it = ActionItem::new(a.title());
+                let cmd = format!(
+                    "CLAUDE_CONFIG_DIR={qd} claude plugin {} --scope {target} {qid}",
+                    a.verb()
+                );
+                let it = ActionItem::new(a.title()).preview(cmd);
                 let dng = matches!(a, claude::Action::Uninstall | claude::Action::Disable);
                 dock.push(if dng { it.danger() } else { it });
             }

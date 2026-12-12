@@ -674,6 +674,7 @@ market.note_remove = "User scope. Removing a marketplace may also uninstall its 
 market.note_refresh = "Refresh the marketplace catalog for the selected profile."
 market.note_add = "Register the source in the selected profile's user scope."
 impact = "{profile} · marketplace {market} · settings {settings}"
+impact_uninstall = "{profile} · marketplace {market} · settings {settings} · uninstalling may also remove plugin data"
 facts.not_installed = "not installed in this scope"
 facts.installed = "installed · {state} · version {version}"
 

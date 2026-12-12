@@ -1,7 +1,6 @@
 //! Width-aware text tables, panels, and terminal styling.
 
-use crate::i18n;
-use crate::output::sanitize;
+use crate::{i18n::t, output::sanitize};
 use std::{env::var_os, fmt::Write as _, io::IsTerminal as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr;
@@ -33,11 +32,10 @@ pub(crate) fn color() -> bool {
 }
 pub(crate) fn paint(text: &str, tone: Tone, color: bool) -> String {
     const CODES: [&str; 7] = ["36", "35", "1", "32", "33", "31", "90"];
-    if color {
-        format!("\x1b[{}m{text}\x1b[0m", CODES[tone as usize])
-    } else {
-        text.into()
+    if !color {
+        return text.into();
     }
+    format!("\x1b[{}m{text}\x1b[0m", CODES[tone as usize])
 }
 pub(crate) fn width(text: &str) -> usize {
     text.graphemes(true).map(UnicodeWidthStr::width).sum()
@@ -224,7 +222,7 @@ pub(super) fn wrap_soft(mut rest: &str, room: usize) -> Vec<&str> {
 }
 pub(crate) fn wrapped_table(h: Hdr<'_>, rs: &[Row], lim: usize, min: &[usize], hd: bool) -> String {
     if rs.is_empty() {
-        return format!("{}\n", i18n::t("presentation.no_records"));
+        return format!("{}\n", t("presentation.no_records"));
     }
     let (rows, mut out) = (clean_rows(rs), String::new());
     let Some(widths) = column_widths(h, &rows, lim, min) else {
@@ -326,9 +324,8 @@ pub(crate) fn aligned_members(
     lim: usize,
 ) -> Row {
     let (lim, cln) = (lim.max(1), |v: &str| sanitize(v, false));
-    let root_lbl = i18n::t("presentation.root_dir");
-    let pad = width(root_lbl) + 2;
-    let rv = fit_middle(&cln(root), lim.saturating_sub(pad).max(1));
+    let root_lbl = t("presentation.root_dir");
+    let rv = fit_middle(&cln(root), lim.saturating_sub(width(root_lbl) + 2).max(1));
     let mut out = vec![fit(&cln(meta), lim), fit(&format!("{root_lbl}  {rv}"), lim)];
     if items.is_empty() {
         return out;
@@ -337,10 +334,8 @@ pub(crate) fn aligned_members(
     let rows: Vec<_> = items.iter().map(|(n, t)| (cln(n), cln(t))).collect();
     let max_n = rows.iter().map(|(n, _)| width(n)).max().unwrap_or(0);
     if rows.iter().any(|(_, t)| !t.is_empty()) {
-        let (nw, tw) = (
-            max_n.min(lim.saturating_sub(4).max(1)),
-            lim.saturating_sub(max_n.min(lim.saturating_sub(4).max(1)) + 2),
-        );
+        let nw = max_n.min(lim.saturating_sub(4).max(1));
+        let tw = lim.saturating_sub(nw + 2);
         for (n, t) in &rows {
             let l = fit_middle(n, nw);
             let p = " ".repeat(nw.saturating_sub(width(&l)));
@@ -354,10 +349,9 @@ pub(crate) fn aligned_members(
     }
     let cell = max_n.min(lim).max(1);
     let nc = ((lim + 3) / (cell + 3)).clamp(1, 3);
-    let cw = if nc == 1 {
-        lim
-    } else {
-        cell.min(lim.saturating_sub(3 * (nc - 1)) / nc).max(1)
+    let cw = match nc {
+        1 => lim,
+        _ => cell.min(lim.saturating_sub(3 * (nc - 1)) / nc).max(1),
     };
     for chunk in rows.chunks(nc) {
         let mut line = String::new();

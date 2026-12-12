@@ -356,3 +356,49 @@ fn round2_regression_user_agent_ambiguity_and_filters() {
         text(&bad_sc)
     );
 }
+
+#[test]
+fn round3_p1_8_user_agent_exact_mise_id_beats_builtin_alias() {
+    let env = TestEnv::new("agent-r3-uid");
+    let cfg_dir = env.root.join("xdg/config/mo");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let one_bin = env.write_exec("user-bin/one", "#!/bin/sh\nexit 0\n");
+    let mise_log = env.root.join("mise-writes.log");
+    let mise_bin = env.write_exec(
+        "user-bin/mise",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *ls*) printf '{{}}\\n' ;; *) printf '%s\\n' \"$*\" >> '{}'; exit 0 ;; esac\n",
+            mise_log.display()
+        ),
+    );
+    let upath = format!("{}:/usr/bin:/bin", one_bin.parent().unwrap().display());
+    assert!(mise_bin.exists());
+    // Seed builtin codex install too so a broken rewrite would actually find & mutate it!
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    fs::write(
+        cfg_dir.join("agents.json"),
+        r#"{"schema_version":1,"agents":[{"name":"One","executable":"one","mise_id":"codex"}]}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| env.mo().env("PATH", &upath).args(args).output().unwrap();
+
+    // `agent show --id codex --json` MUST open user agent `One`, not builtin `Codex`.
+    let show = run(&["agent", "show", "--id", "codex", "--json"]);
+    assert!(show.status.success(), "{}", text(&show));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&show)).unwrap();
+    assert_eq!(doc["agent"], "One", "{doc}");
+    assert_eq!(doc["executable"], "one", "{doc}");
+
+    // `agent upgrade --id codex` and `agent uninstall --id codex@0.20.0` MUST refuse with 0 mise writes.
+    let up = run(&["agent", "upgrade", "--id", "codex"]);
+    assert!(!up.status.success(), "{}", text(&up));
+    let rm = run(&["agent", "uninstall", "--id", "codex@0.20.0"]);
+    assert!(!rm.status.success(), "{}", text(&rm));
+    assert!(
+        !mise_log.exists(),
+        "user exact mise_id must never mutate builtin codex"
+    );
+}

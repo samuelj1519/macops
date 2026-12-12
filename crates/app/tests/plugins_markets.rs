@@ -882,3 +882,303 @@ fn round2_regression_claude_missing_scope_and_non_bool_enabled_plugins() {
     let dis = run_cl(&["plugin", "disable", "good@mkt"]);
     assert_eq!(dis.status.code(), Some(5), "{}", text(&dis));
 }
+
+#[test]
+fn round3_p1_4_10_p2_18_20_codex_strict_market_local_pin_and_exit_codes() {
+    let env = TestEnv::new("plug-r3-codex");
+    let codex_home = env.home.join(".codex");
+    let mkt_dir = env.root.join("local-mkt");
+    let not_dir = env.root.join("plain-file");
+    let write_log = env.root.join("codex-writes.log");
+    fs::create_dir_all(mkt_dir.join(".codex-plugin")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(&not_dir, "not a dir\n").unwrap();
+    fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            "[marketplaces.local]\nsource = \"{}\"\n[plugins.\"a@local\"]\nenabled = true\n",
+            mkt_dir.display()
+        ),
+    )
+    .unwrap();
+    let run_cx = |args: &[&str]| {
+        env.mo()
+            .env("CODEX_HOME", &codex_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P2 #20: missing `codex` binary exits 6 (not 1).
+    let miss = Command::new(env!("CARGO_BIN_EXE_macops"))
+        .env("HOME", &env.home)
+        .env("CODEX_HOME", &codex_home)
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "market",
+            "add",
+            mkt_dir.to_str().unwrap(),
+            "--host",
+            "codex",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(6), "{}", text(&miss));
+
+    // P1 #4: malformed marketplace list (entry missing `name`) must fail strict plugin uninstall with 0 writes.
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = plugin ] && [ \"$2\" = marketplace ] && [ \"$3\" = list ]; then printf '{{\"marketplaces\":[{{\"root\":\"{}\"}}]}}'; exit 0; fi\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            mkt_dir.display(),
+            write_log.display()
+        ),
+    );
+    let bad_un = run_cx(&["plugin", "uninstall", "a@local", "--host", "codex"]);
+    assert!(!bad_un.status.success(), "{}", text(&bad_un));
+    assert!(!write_log.exists(), "strict market error must not write");
+
+    // P2 #18a + #18b: non-array `installed` fails `plugin ls`; failed `plugin list` in `market remove --preview`
+    // surfaces BOTH config.toml's `a@local` AND the unverified warning.
+    let list_ok = format!(
+        r#"{{"marketplaces":[{{"name":"local","root":"{}","marketplaceSource":{{"sourceType":"local","source":"{}"}}}}]}}"#,
+        mkt_dir.display(),
+        mkt_dir.display()
+    );
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = plugin ] && [ \"$2\" = marketplace ] && [ \"$3\" = list ]; then printf '%s\\n' '{list_ok}'; exit 0; fi\nif [ \"$1\" = plugin ] && [ \"$2\" = list ]; then printf '{{\"installed\":\"oops\"}}'; exit 0; fi\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            write_log.display()
+        ),
+    );
+    let ls_bad = run_cx(&["plugin", "ls", "--host", "codex"]);
+    assert!(
+        stderr(&ls_bad).contains("complete JSON"),
+        "non-array installed must surface parse error:\n{}",
+        text(&ls_bad)
+    );
+    let pv_rm = run_cx(&["market", "remove", "local", "--host", "codex", "--preview"]);
+    assert!(pv_rm.status.success(), "{}", text(&pv_rm));
+    assert!(
+        stdout(&pv_rm).contains("a@local") && stdout(&pv_rm).contains("could not be verified"),
+        "{}",
+        text(&pv_rm)
+    );
+
+    // P1 #10 + P2 #20: local file path for `market add` exits 4 with 0 writes; missing target `market remove` exits 4.
+    let add_file = run_cx(&[
+        "market",
+        "add",
+        not_dir.to_str().unwrap(),
+        "--host",
+        "codex",
+    ]);
+    assert_eq!(add_file.status.code(), Some(4), "{}", text(&add_file));
+    let rm_miss = run_cx(&["market", "remove", "missing", "--host", "codex"]);
+    assert_eq!(rm_miss.status.code(), Some(4), "{}", text(&rm_miss));
+    assert!(!write_log.exists(), "refused writes must not invoke codex");
+}
+
+const R3_CLAUDE_PTY_PY: &str = r#"
+import os, pty, select, subprocess, sys, time
+mo, cwd, home, path, md, mc, *args = sys.argv[1:]
+m, s = pty.openpty()
+env = {"HOME": home, "PATH": path, "MISE_DATA_DIR": md, "MISE_CONFIG_DIR": mc, "TERM": "xterm-256color", "NO_COLOR": "1"}
+p = subprocess.Popen([mo, *args], cwd=cwd, stdin=s, stdout=s, stderr=s, env=env)
+os.close(s)
+buf, stage = bytearray(), 0
+end = time.monotonic() + 8
+while time.monotonic() < end and p.poll() is None:
+    if select.select([m], [], [], 0.1)[0]:
+        try:
+            chunk = os.read(m, 4096)
+            if not chunk: break
+            buf.extend(chunk)
+        except OSError: break
+    try:
+        if stage == 0 and b"proj@mkt" in buf:
+            os.write(m, b"\r"); stage = 1; time.sleep(0.15)
+        elif stage == 1:
+            os.write(m, b"\r"); stage = 2; time.sleep(0.2)
+        elif stage == 2:
+            os.write(m, b"\rq"); stage = 3; time.sleep(0.15)
+        elif stage == 3:
+            os.write(m, b"q"); stage = 4
+    except OSError:
+        break
+rc = p.wait(timeout=2)
+os.close(m)
+sys.stdout.buffer.write(buf)
+sys.exit(rc)
+"#;
+
+#[test]
+fn round3_p1_11_p2_18_20_21_claude_lenient_list_unknown_scope_and_preview_impact() {
+    let env = TestEnv::new("plug-r3-claude");
+    let claude_dir = env.home.join(".claude");
+    let claude_mkt = claude_dir.join("plugins/marketplaces/mkt");
+    let (data_dir, cfg_dir, _, claude_log) = seed_fake_mise_claude(&env);
+    fs::create_dir_all(claude_mkt.join(".claude-plugin")).unwrap();
+    fs::write(
+        claude_mkt.join(".claude-plugin/marketplace.json"),
+        r#"{"plugins":[{"name":"bad"},{"name":"good"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("plugins/known_marketplaces.json"),
+        format!(
+            r#"{{"mkt":{{"source":{{"source":"path","path":"{}"}},"installLocation":"{}"}}}}"#,
+            claude_mkt.display(),
+            claude_mkt.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("plugins/installed_plugins.json"),
+        r#"{"plugins":{"bad@mkt":[{"scope":"usre","version":"1.0"}],"good@mkt":[{"scope":"user","version":"1.0"}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"enabledPlugins":{"good@mkt":true}}"#,
+    )
+    .unwrap();
+    let run_cl = |args: &[&str]| {
+        env.mo()
+            .env("MISE_DATA_DIR", &data_dir)
+            .env("MISE_CONFIG_DIR", &cfg_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // P1 #11: unknown scope `"usre"` blocks install (exit 4, 0 writes).
+    let inst_bad = run_cl(&["plugin", "install", "bad@mkt", "--host", "claude"]);
+    assert_eq!(inst_bad.status.code(), Some(4), "{}", text(&inst_bad));
+    assert!(!claude_log.exists());
+
+    // P2 #18c: `plugin ls --host claude` keeps valid `good@mkt`, warns on stderr about `bad@mkt`,
+    // and NEVER shows `bad@mkt` as Available.
+    let ls = run_cl(&["plugin", "ls", "--host", "claude"]);
+    assert!(ls.status.success(), "{}", text(&ls));
+    assert!(
+        stdout(&ls).contains("good@mkt") && !stdout(&ls).contains("bad@mkt"),
+        "{}",
+        text(&ls)
+    );
+    assert!(stderr(&ls).contains("bad@mkt"), "{}", text(&ls));
+
+    // P2 #21: Claude plugin uninstall preview surfaces uninstall impact.
+    let pv = run_cl(&[
+        "plugin",
+        "uninstall",
+        "good@mkt",
+        "--host",
+        "claude",
+        "--preview",
+    ]);
+    assert!(pv.status.success(), "{}", text(&pv));
+    assert!(
+        stdout(&pv).contains("uninstalling may also remove plugin data"),
+        "{}",
+        text(&pv)
+    );
+
+    // P1 #11b: non-object `settings.json` (`[]`) fails enable/disable readback with exit 5.
+    let claude_bin = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
+    fs::write(
+        &claude_bin,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '[]\\n' > '{}'\nexit 0\n",
+            claude_log.display(),
+            claude_dir.join("settings.json").display()
+        ),
+    )
+    .unwrap();
+    let dis = run_cl(&["plugin", "disable", "good@mkt"]);
+    assert_eq!(dis.status.code(), Some(5), "{}", text(&dis));
+}
+
+#[test]
+fn round3_p1_3_claude_tui_respects_project_scope_and_locks_mismatched_rows() {
+    let env = TestEnv::new("plug-r3-pty");
+    let claude_dir = env.home.join(".claude");
+    let repo = env.root.join("repo");
+    init_git_repo(&repo);
+    let (data_dir, cfg_dir, _, claude_log) = seed_fake_mise_claude(&env);
+    fs::create_dir_all(claude_dir.join("plugins")).unwrap();
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    fs::write(claude_dir.join("settings.json"), r#"{"enabledPlugins":{}}"#).unwrap();
+    fs::write(
+        repo.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"proj@mkt":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("plugins/installed_plugins.json"),
+        format!(
+            r#"{{"plugins":{{"proj@mkt":[{{"scope":"project","projectPath":"{}","version":"1.0"}}]}}}}"#,
+            repo.display()
+        ),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", env.bin.display());
+    let run_pty = |args: &[&str]| {
+        Command::new("python3")
+            .args([
+                "-c",
+                R3_CLAUDE_PTY_PY,
+                env!("CARGO_BIN_EXE_macops"),
+                repo.to_str().unwrap(),
+                env.home.to_str().unwrap(),
+                &path,
+                data_dir.to_str().unwrap(),
+                cfg_dir.to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Half 1: `scoped_list("user")` fails (bad `known_marketplaces.json`) and falls back to `list()`,
+    // displaying `proj@mkt` (scope=project) under user TUI -> row MUST be read-only (0 writes).
+    fs::write(claude_dir.join("plugins/known_marketplaces.json"), "bad").unwrap();
+    let p1 = run_pty(&["plugin", "ls", "--host", "claude"]);
+    assert!(p1.status.success(), "{}", text(&p1));
+    assert!(
+        !claude_log.exists(),
+        "project-scoped row in user TUI must be read-only"
+    );
+
+    // Half 2: explicit `--scope project` under TUI MUST invoke `--scope project` (never `--scope user`).
+    let claude_bin = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
+    fs::write(
+        &claude_bin,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"enabledPlugins\":{{\"proj@mkt\":false}}}}\\n' > '{}'\nexit 0\n",
+            claude_log.display(),
+            repo.join(".claude/settings.json").display()
+        ),
+    )
+    .unwrap();
+    let claude_mkt = claude_dir.join("plugins/marketplaces/mkt");
+    fs::create_dir_all(&claude_mkt).unwrap();
+    fs::write(
+        claude_dir.join("plugins/known_marketplaces.json"),
+        format!(
+            r#"{{"mkt":{{"source":{{"source":"path","path":"{}"}},"installLocation":"{}"}}}}"#,
+            claude_mkt.display(),
+            claude_mkt.display()
+        ),
+    )
+    .unwrap();
+    let p2 = run_pty(&["plugin", "ls", "--host", "claude", "--layer", "project"]);
+    assert!(p2.status.success(), "{}", text(&p2));
+    let logged = fs::read_to_string(&claude_log).unwrap_or_default();
+    assert!(
+        logged.contains("--scope project") && !logged.contains("--scope user"),
+        "project TUI must target --scope project, got:\n{logged}\nPTY:\n{}",
+        text(&p2)
+    );
+}

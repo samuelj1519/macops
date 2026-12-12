@@ -1,8 +1,9 @@
 //! Single preview, native command handoff, and same-key readback.
 
+use crate::i18n::{self, t, tf, tf1};
 use crate::native_app::execution::Launch;
 use crate::terminal::{self, operation as op, presentation::PanelLine};
-use crate::{app, i18n, mise, object::ObjectKey, output::sanitize, util};
+use crate::{app, mise, object::ObjectKey, output::sanitize, util};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
@@ -32,7 +33,7 @@ impl Identity {
         let m = path.symlink_metadata().map_err(|e| format!("{dp} · {e}"))?;
         let ok = (m.is_dir() || m.is_file()) && path.canonicalize().ok().as_deref() == Some(path);
         if !ok {
-            return Err(i18n::tf("dispatch.path_unverified", &[("path", &dp)]));
+            return Err(tf1("dispatch.path_unverified", "path", &dp));
         }
         let rev = (
             m.len(),
@@ -50,10 +51,7 @@ impl Identity {
     pub(crate) fn directory(path: &Path) -> Res<Self> {
         let id = Self::at(path)?;
         if id.stat.2.is_some() {
-            return Err(i18n::tf(
-                "dispatch.not_a_directory",
-                &[("path", &util::disp(path))],
-            ));
+            return Err(tf1("dispatch.not_a_directory", "path", &util::disp(path)));
         }
         Ok(id)
     }
@@ -61,8 +59,11 @@ impl Identity {
         if Self::at(&self.path).as_ref() == Ok(self) {
             Ok(())
         } else {
-            let p = util::disp(&self.path);
-            Err(i18n::tf("dispatch.preview_path_stale", &[("path", &p)]))
+            Err(tf1(
+                "dispatch.preview_path_stale",
+                "path",
+                &util::disp(&self.path),
+            ))
         }
     }
 }
@@ -74,7 +75,7 @@ pub(crate) fn cwd(caller: Option<&str>, project: Option<&str>) -> Res<Identity> 
     let found = mise::resolve(&cur, caller, project, true);
     let dir = found
         .map_err(|e| mise::claude::reason(&e))?
-        .ok_or_else(|| i18n::t("dispatch.cwd_unverified").to_owned())?;
+        .ok_or_else(|| t("dispatch.cwd_unverified").to_owned())?;
     Identity::directory(&dir)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,7 +134,7 @@ pub(crate) fn has_git_marker(dir: &Path, home: &Path) -> bool {
             .any(|c| c.join(".git").symlink_metadata().is_ok() || git_dir(c).is_some())
 }
 pub(crate) fn worktree(dir: &Path, home: &Path) -> Res<Worktree> {
-    let bad = || i18n::t("dispatch.worktree_required").to_owned();
+    let bad = || t("dispatch.worktree_required").to_owned();
     util::ok_or(dir != home, &bad())?;
     let dir = dir.canonicalize().map_err(|_| bad())?;
     let uid = home.metadata().map_err(|_| bad())?.uid();
@@ -188,16 +189,15 @@ pub(crate) fn executable(name: &str, rejected: &[&str]) -> Res<Identity> {
         .filter_map(|d| d.join(name).canonicalize().ok())
         .find(|p| !bad(p) && exec(p));
     let id = hit.and_then(|p| Identity::at(&p).ok());
-    id.ok_or_else(|| i18n::tf("dispatch.executable_not_found", &[("name", name)]))
+    id.ok_or_else(|| tf1("dispatch.executable_not_found", "name", name))
 }
 pub(crate) fn path_chain(base: &Path, path: &Path) -> Res<Vec<Identity>> {
     let dp = util::disp(path);
     let suf = path
         .strip_prefix(base)
-        .map_err(|_| i18n::tf("dispatch.path_out_of_scope", &[("path", &dp)]))?;
-    let normal = suf.components().all(|c| matches!(c, Component::Normal(_)));
-    if !normal {
-        return Err(i18n::tf("dispatch.path_non_canonical", &[("path", &dp)]));
+        .map_err(|_| tf1("dispatch.path_out_of_scope", "path", &dp))?;
+    if !suf.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(tf1("dispatch.path_non_canonical", "path", &dp));
     }
     let (mut chain, mut next) = (vec![Identity::directory(base)?], base.to_path_buf());
     for comp in suf.components() {
@@ -212,7 +212,7 @@ pub(crate) fn path_chain(base: &Path, path: &Path) -> Res<Vec<Identity>> {
                     .or_else(|_| next.read_link())
                     .unwrap_or_else(|_| next.clone());
                 let (from, dest) = (util::disp(&next), util::disp(&to));
-                return Err(i18n::tf(
+                return Err(tf(
                     "dispatch.path_redirected",
                     &[("from", &from), ("dest", &dest)],
                 ));
@@ -229,17 +229,17 @@ pub(crate) fn scalar(val: &str) -> bool {
 }
 pub(crate) fn query(launch: &Launch, cwd: &Path, args: &[String]) -> Res<String> {
     let mut cmd = launch.command(cwd, args);
-    let err_s = |e: io::Error| i18n::tf("dispatch.query_start_failed", &[("err", &e.to_string())]);
+    let err_s = |e: io::Error| tf1("dispatch.query_start_failed", "err", &e.to_string());
     let res = cmd.stdin(Stdio::null()).output().map_err(err_s)?;
     if !res.status.success() || !res.stderr.is_empty() {
         let err = sanitize(String::from_utf8_lossy(&res.stderr).trim(), false);
         let (a, st) = (args.join(" "), res.status.to_string());
-        return Err(i18n::tf(
+        return Err(tf(
             "dispatch.query_failed",
             &[("args", &a), ("status", &st), ("err", &err)],
         ));
     }
-    String::from_utf8(res.stdout).map_err(|_| i18n::t("dispatch.query_not_utf8").to_owned())
+    String::from_utf8(res.stdout).map_err(|_| t("dispatch.query_not_utf8").to_owned())
 }
 pub(crate) fn print(line: &str) -> io::Result<()> {
     writeln!(io::stdout(), "{}", sanitize(line, false))
@@ -308,7 +308,7 @@ impl<'a> Operation<'a> {
             return Ok((Ec::SUCCESS, None));
         }
         if let Err(r) = ok() {
-            return app::stop_code(4, &i18n::tf("dispatch.stop_reason", &[("reason", &r)]))
+            return app::stop_code(4, &tf1("dispatch.stop_reason", "reason", &r))
                 .map(|c| (c, None));
         }
         op::native(self.key.manager.as_str())?;
@@ -335,18 +335,13 @@ impl<'a> Operation<'a> {
                 (util::exit_code(st), st.success())
             }
             Err(terminal::HandoffError::Wait(e)) => {
-                op::unknown(
-                    io::stderr(),
-                    &i18n::tf("dispatch.handoff_wait_unknown", &[("err", &e.to_string())]),
-                )?;
+                let m = tf1("dispatch.handoff_wait_unknown", "err", &e.to_string());
+                op::unknown(io::stderr(), &m)?;
                 (Ec::from(6), false)
             }
             Err(terminal::HandoffError::Start(e)) => {
-                return app::stop_code(
-                    6,
-                    &i18n::tf("dispatch.handoff_start_failed", &[("err", &e.to_string())]),
-                )
-                .map(|c| (c, None));
+                let m = tf1("dispatch.handoff_start_failed", "err", &e.to_string());
+                return app::stop_code(6, &m).map(|c| (c, None));
             }
         };
         rd.map_or(Ok((code, None)), |r| readback(self.key, code, ok, r))
@@ -389,33 +384,30 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
     let prog = plan.launch.program.to_string_lossy();
     let mut parts = Vec::new();
     if !util::command_line(&plan.launch.program, &[]).ends_with(prog.as_ref()) {
-        parts.push(i18n::tf(
-            "dispatch.detail_program",
-            &[("program", prog.as_ref())],
-        ));
+        parts.push(tf1("dispatch.detail_program", "program", prog.as_ref()));
     }
     let cur_path = plan.launch.env.get(OsStr::new("PATH")).map(AsRef::as_ref);
     if plan.environment.contains(&"PATH") && cur_path != env::var_os("PATH").as_deref() {
-        parts.push(i18n::t("dispatch.detail_path_adjusted").to_owned());
+        parts.push(t("dispatch.detail_path_adjusted").to_owned());
     }
     let det = (!parts.is_empty()).then(|| parts.join(" · "));
     let (key, cwd) = (plan.key, util::disp(plan.cwd));
     let title = format!("{} · {}", key.manager, key.id);
     let mut fields = vec![
-        (i18n::t("dispatch.field_scope"), key.scope.clone()),
-        (i18n::t("dispatch.field_cwd"), cwd.clone()),
+        (t("dispatch.field_scope"), key.scope.clone()),
+        (t("dispatch.field_cwd"), cwd.clone()),
     ];
     if let Some(v) = &det {
-        fields.push((i18n::t("dispatch.field_details"), v.clone()));
+        fields.push((t("dispatch.field_details"), v.clone()));
     }
     let text = || {
-        print(&i18n::tf(
+        print(&tf(
             "dispatch.preview_header",
             &[("title", &title), ("scope", &key.scope)],
         ))?;
-        print(&i18n::tf("dispatch.preview_cwd", &[("cwd", &cwd)]))?;
+        print(&tf1("dispatch.preview_cwd", "cwd", &cwd))?;
         if let Some(v) = det.as_deref() {
-            print(&i18n::tf("dispatch.preview_details", &[("details", v)]))?;
+            print(&tf1("dispatch.preview_details", "details", v))?;
         }
         print(&cmd)?;
         print(plan.impact)
@@ -428,31 +420,25 @@ fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out 
     for attempt in 0..2 {
         match read() {
             Ok((chg, facts)) => {
-                let st = if chg {
-                    i18n::t("dispatch.readback_changed")
-                } else {
-                    i18n::t("dispatch.readback_unchanged")
-                };
-                let raw = i18n::tf(
-                    "dispatch.readback_ok",
-                    &[
-                        ("id", &key.id),
-                        ("scope", &key.scope),
-                        ("state", st),
-                        ("facts", &facts),
-                    ],
-                );
+                let st = [
+                    t("dispatch.readback_unchanged"),
+                    t("dispatch.readback_changed"),
+                ][usize::from(chg)];
+                let vs = [
+                    ("id", key.id.as_str()),
+                    ("scope", &key.scope),
+                    ("state", st),
+                    ("facts", &facts),
+                ];
+                let raw = tf("dispatch.readback_ok", &vs);
                 (if ok && chg { op::changed } else { op::fact })(&sanitize(&raw, false))?;
                 return Ok((code, Some(ok && chg)));
             }
             Err(r) => {
-                let raw = i18n::tf(
-                    "dispatch.readback_unverified",
-                    &[("id", &key.id), ("scope", &key.scope), ("err", &r)],
-                );
-                op::warning(&sanitize(&raw, false))?;
+                let vs = [("id", key.id.as_str()), ("scope", &key.scope), ("err", &r)];
+                op::warning(&sanitize(&tf("dispatch.readback_unverified", &vs), false))?;
                 if attempt == 0 {
-                    op::pending(i18n::t("dispatch.readback_retry"))?;
+                    op::pending(t("dispatch.readback_retry"))?;
                 }
             }
         }
