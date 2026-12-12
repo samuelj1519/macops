@@ -529,3 +529,88 @@ esac
         },
     );
 }
+
+#[test]
+fn prop_builtin_installation_is_visible_without_a_mise_program() {
+    property::check_prop(
+        "disk-only agent discovery",
+        1016,
+        8,
+        |r| (r.bool(), r.range(100)),
+        |(dsh, n)| {
+            let env = TestEnv::new("offline-discovery");
+            let (dir, name, id) = if *dsh {
+                ("npm-deepseek-ai-dsh", "dsh", "npm:@deepseek-ai/dsh")
+            } else {
+                ("aqua-openai-codex", "codex", "aqua:openai/codex")
+            };
+            let version = format!("1.{n}.0");
+            let file = format!("xdg/data/mise/installs/{dir}/{version}/bin/{name}");
+            env.write_exec(&file, "#!/bin/sh\necho unexpected > \"$HOME/writes\"\n");
+            let list = env.run(&["agent", "list", "--json"]);
+            if !list.status.success() || !stdout(&list).contains(&version) {
+                return Err(text(&list));
+            }
+            for section in ["agent", "app"] {
+                let out = env.run(&[section, "show", name, "--manager", "mise", "--json"]);
+                let row: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                if !out.status.success() || row["id"] != id || row["version"] != version {
+                    return Err(text(&out));
+                }
+            }
+            if env.home.join("writes").exists() {
+                return Err("candidate executed".into());
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_ambiguous_registration_lists_each_candidate_and_preserves_exact_id() {
+    property::check_prop(
+        "agent name collisions",
+        1017,
+        9,
+        |r| (r.bool(), r.range(5)),
+        |(lower, count)| {
+            let env = TestEnv::new("agent-collision");
+            let key = if *lower { "codex" } else { "Codex" };
+            let users: Vec<_> = (0..=*count)
+                .map(|i| {
+                    env.write_exec(&format!("bin/other{i}"), "#!/bin/sh\nexit 80\n");
+                    serde_json::json!({"name":"Codex","executable":format!("other{i}")})
+                })
+                .collect();
+            env.write(
+                "xdg/config/mo/agents.json",
+                &serde_json::json!({"schema_version":1,"agents":users}).to_string(),
+            );
+            env.write_exec("bin/codex", "#!/bin/sh\nexit 80\n");
+            let id = "aqua:openai/codex";
+            for args in [
+                vec!["agent", "show", key, "--json"],
+                vec!["agent", "upgrade", "--id", key, "--preview"],
+            ] {
+                let out = env.run(&args);
+                let msg = text(&out);
+                if out.status.code() != Some(3)
+                    || !msg.contains(id)
+                    || (0..=*count).any(|i| !msg.contains(&format!("other{i}")))
+                {
+                    return Err(msg);
+                }
+            }
+            for (token, expected) in [(id, "codex"), ("other0", "other0")] {
+                let out = env.run(&["agent", "show", "--id", token, "--json"]);
+                let row: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                if !out.status.success() || row["executable"] != expected {
+                    return Err(text(&out));
+                }
+            }
+            Ok(())
+        },
+    );
+}

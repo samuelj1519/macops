@@ -118,18 +118,14 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
     let builtin = catalog::builtin().map_err(io::Error::other)?;
     let ((u_agents, u_notices), mut focus) = (catalog::user(builtin), None::<String>);
     loop {
-        let (cl_res, inv_res) = std::thread::scope(|s| {
+        let (cl_res, (inv, inv_errs), inv_err) = std::thread::scope(|s| {
             let c = (!is_tty && cli::output_format() == op::OutputFormat::Text)
                 .then(|| s.spawn(|| mise::open(None).and_then(|x| x.claude())));
-            let inv = mise::open(None).map(|x| x.agent_inventory(&u_agents));
-            (c.and_then(|j| j.join().ok()), inv)
+            let session = mise::open(None);
+            let inv = inst::agent_inventory(session.as_ref().ok(), &u_agents);
+            (c.and_then(|j| j.join().ok()), inv, session.err())
         });
         let mut tools: Vec<Tool<'_>> = Vec::new();
-        let empty = inst::Inventory::new();
-        let (inv, inv_errs) = match &inv_res {
-            Ok((m, es)) => (m, es.as_slice()),
-            Err(_) => (&empty, &[][..]),
-        };
         let mut push = |name, exe, id: Opt<'_>, sp| {
             let vs = id.and_then(|k| inv.get(k)).map_or_default(Vec::as_slice);
             let ln = inst::launcher(exe);
@@ -156,7 +152,7 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
                 return dispatch::print(t("agent.empty.agents")).map(|()| ExitCode::SUCCESS);
             }
             let title = [t("agent.title.agents_unverified"), t("agent.title.agents")]
-                [usize::from(inv_res.is_ok() && inv_errs.is_empty())];
+                [usize::from(inv_err.is_none() && inv_errs.is_empty())];
             let eq = |t: &Tool<'_>| Some(t.1) == focus.as_deref();
             let pos = tools.iter().position(eq).unwrap_or(0);
             let Some(i) = picker::rows_with_notices(&hdr, &rows, &u_notices, title, pos)? else {
@@ -171,8 +167,8 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
             let clean = output::sanitize(&format!("{src} · {r}"), false);
             writeln!(err, "{}", tf1("agent.notice.config", "msg", &clean))?;
         }
-        let inv_err = inv_res.as_ref().err().map(claude_install::reason);
-        for why in inv_err.iter().chain(inv_errs) {
+        let inv_err = inv_err.as_ref().map(claude_install::reason);
+        for why in inv_err.iter().chain(&inv_errs) {
             mise_notice(why)?;
         }
         if cli::output_format().emit_keys(&hdr_keys, &rows)? {
@@ -207,18 +203,19 @@ fn show_tool(
     ctx: Context<'_>,
 ) -> IoCode {
     let ln = inst::launcher(exe);
-    let inv = match mise::open(None) {
-        Ok(s) => {
-            let (m, errs) = s.agent_inventory(users);
-            for why in errs {
-                let _ = mise_notice(&why);
-            }
-            m
-        }
-        Err(e) if ln.is_none() && sp.is_some() => return app::adapt(e),
-        Err(_) => inst::Inventory::new(),
-    };
+    let session = mise::open(None);
+    let (inv, errs) = inst::agent_inventory(session.as_ref().ok(), users);
+    for why in errs {
+        mise_notice(&why)?;
+    }
     let vs = id.and_then(|k| inv.get(k)).map_or_default(Vec::as_slice);
+    if vs.is_empty()
+        && ln.is_none()
+        && sp.is_some()
+        && let Err(e) = session
+    {
+        return app::adapt(e);
+    }
     let tool = (name, exe, sp, vs, ln);
     if tool.3.is_empty() && tool.4.is_none() {
         return app::stop(&tf1("agent.err.not_found", "name", name));

@@ -1,7 +1,7 @@
 //! Official `~/.claude` single-profile plugin detail and evidence report.
 use super::Context;
 use super::claude::{DEFAULT_NAME, Market, Plugin, Target, check_paths, label, layer_cwd};
-use super::claude::{project_root, read_installed, read_markets, select_market, select_plugin};
+use super::claude::{read_installed, read_markets, select_market, select_plugin};
 use super::claude::{settings_path, valid_id, valid_layer};
 use crate::dispatch::{self, Identity};
 use crate::i18n::{t, tf, tf1};
@@ -16,9 +16,9 @@ type Facts = (
     Result<Option<Market>, String>,
 );
 struct DetailRow(String, OptB, OptB, String, String, Vec<String>);
-fn plugin_facts(dir: &Path, ctx: Context<'_>, lay: &str, id: &str) -> Facts {
+fn plugin_facts(dir: &Path, cwd: Result<Identity, String>, lay: &str, id: &str) -> Facts {
     let prep = || -> Result<_, String> {
-        let ((cwd, _), dir_id) = (layer_cwd(lay, ctx)?, Identity::directory(dir)?);
+        let (cwd, dir_id) = (cwd?, Identity::directory(dir)?);
         check_paths(&dir_id.path, &cwd.path, lay)?;
         Ok((cwd, dir_id))
     };
@@ -86,14 +86,15 @@ pub(crate) fn print_detail(dir: &Path, layer: &str, id: &str, ctx: Context<'_>) 
     r.5.iter().try_for_each(|ev| dispatch::print(ev))
 }
 pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -> PluginReport {
-    let prj = || project_root(ctx).ok();
-    let (plug, mkt) = plugin_facts(dir, ctx, lay, id);
-    let mp = detail_market_path(&mkt, dir);
+    let cwd = layer_cwd(lay, ctx).map(|(c, _)| c);
+    let prj = |file: &str| cwd.as_ref().ok().map(|c| c.path.join(file));
     let sf_p = match lay {
         "user" => Some(settings_path(dir)),
-        "project" => prj().map(|p| p.join(".claude/settings.json")),
-        _ => prj().map(|p| p.join(".claude/settings.local.json")),
+        "project" => prj(".claude/settings.json"),
+        _ => prj(".claude/settings.local.json"),
     };
+    let (plug, mkt) = plugin_facts(dir, cwd, lay, id);
+    let mp = detail_market_path(&mkt, dir);
     let enabled = match &plug {
         Ok(Some(row)) => jbool(row, "enabled"),
         Ok(None) => Some(false),

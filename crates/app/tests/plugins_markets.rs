@@ -2702,3 +2702,46 @@ fn prop_codex_last_query_and_partial_readback() {
         },
     );
 }
+
+#[test]
+fn prop_claude_detail_keeps_original_settings_after_fallback() {
+    property::check_prop(
+        "fallback settings identity",
+        1015,
+        6,
+        |r| (r.bool(), r.range(50)),
+        |(moved, id)| {
+            let env = claude_cli_fixture(if *moved { "parent" } else { "stable" }).unwrap();
+            env.write("home/first", "");
+            env.write(
+                "home/parent/.claude/settings.json",
+                r#"{"enabledPlugins":{"demo@fixture":false}}"#,
+            );
+            let project = env.home.join("parent/sub");
+            let nested = project.join(format!("folder-{id}"));
+            fs::create_dir_all(&nested).unwrap();
+            let out = env.run_in(
+                &nested,
+                &[
+                    "plugin",
+                    "show",
+                    "demo@fixture",
+                    "--layer",
+                    "project",
+                    "--json",
+                ],
+            );
+            let row: serde_json::Value =
+                serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+            if !out.status.success()
+                || row["enabled"] != true
+                || row["settings"] != project.join(".claude/settings.json").to_str().unwrap()
+                || env.home.join("writes").exists()
+                || project.join("hidden").exists() != *moved
+            {
+                return Err(text(&out));
+            }
+            Ok(())
+        },
+    );
+}

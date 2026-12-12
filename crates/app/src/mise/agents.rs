@@ -69,6 +69,39 @@ fn choose(keys: &[ObjectKey]) -> Result<Option<usize>, Failure> {
     let hdr = ["app.col.manager", "app.col.id", "app.col.scope"].map(t);
     picker::choose_row(&hdr, &rows, t("app.title.multi_objects")).map_err(|e| (1, e.to_string()))
 }
+fn matches_user(u: &UserAgent, base: &str, precise: bool) -> bool {
+    u.mise_id.as_deref() == Some(base)
+        || !precise
+            && (u.name.eq_ignore_ascii_case(base) || u.executable.eq_ignore_ascii_case(base))
+}
+fn pick_agent(hits: &[UserAgent], spec: Option<&BuiltinAgent>) -> Result<Option<usize>, Failure> {
+    use crate::terminal::{picker, presentation};
+    let mut rows: Vec<_> = hits
+        .iter()
+        .map(|u| {
+            vec![
+                u.name.clone(),
+                u.mise_id.as_ref().unwrap_or(&u.executable).clone(),
+            ]
+        })
+        .collect();
+    if let Some(b) = spec {
+        rows.push(vec![b.name.clone(), b.id.clone()]);
+    }
+    if !presentation::tty() {
+        let items = rows
+            .iter()
+            .map(|r| format!("{} · mo agent show --id {}", r[0], r[1]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err((
+            3,
+            tf1("mise_agents.err.ambiguous_target", "matches", &items),
+        ));
+    }
+    let hdr = ["agent.col.agent", "app.col.id"].map(t);
+    picker::choose_row(&hdr, &rows, t("app.title.multi_objects")).map_err(|e| (1, e.to_string()))
+}
 pub(crate) fn recognize(
     mut raw: ObjectArgs,
     versioned: bool,
@@ -95,25 +128,25 @@ pub(crate) fn recognize(
         .filter(|(_, v)| versioned && !v.is_empty() && !exact(tok))
         .map_or((tok, ""), |(b, _)| (b, &tok[b.len()..]));
     let precise = exact(base);
-    let mut hits = users.into_iter().filter(|u| {
-        u.mise_id.as_deref() == Some(base)
-            || !precise
-                && (u.name.eq_ignore_ascii_case(base) || u.executable.eq_ignore_ascii_case(base))
-    });
-    let user = hits.next();
-    let spec = builtin
+    let matches = |u: &UserAgent| matches_user(u, base, precise);
+    let mut hits: Vec<_> = users.into_iter().filter(matches).collect();
+    let mut spec = builtin
         .agents
         .iter()
         .find(|b| b.id == base || !precise && hit_builtin(b, base));
-    if let Some(u) = user.as_ref()
-        && let Some(other) = hits.next()
-    {
-        let ms = format!(
-            "{} · {}\n{} · {}",
-            u.name, u.executable, other.name, other.executable
-        );
-        return Err((3, tf1("mise_agents.err.ambiguous_target", "matches", &ms)));
-    }
+    let user = if hits.len() + usize::from(spec.is_some()) > 1 {
+        let Some(i) = pick_agent(&hits, spec)? else {
+            return Ok(Choice::Cancel);
+        };
+        if i < hits.len() {
+            spec = None;
+            Some(hits.swap_remove(i))
+        } else {
+            None
+        }
+    } else {
+        hits.pop()
+    };
     if spec.is_none() && user.is_none() {
         return Ok(Choice::Target(raw));
     }
@@ -276,55 +309,57 @@ fn scan_agent(data: &Path, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(rows)
 }
-impl Session {
-    pub(crate) fn agent_inventory(&self, users: &[UserAgent]) -> (Inventory, Vec<String>) {
-        let mut inv = Inventory::new();
-        let mut errs = builtins(Some(self), true, |sp, vs| {
-            inv.insert(sp.id.clone(), vs);
-        });
-        let installs = self.4.join("installs");
-        let um: Vec<_> = users
-            .iter()
-            .filter_map(|u| Some((u.mise_id.as_deref()?, u.executable.as_str())))
-            .collect();
-        if um.is_empty() {
-            return (inv, errs);
-        }
-        let val = match self.json(&["--no-config", "ls", "--installed", "--json"]) {
-            Ok(v) => v,
-            Err(e) => {
-                errs.push(claude::reason(&e));
-                return (inv, errs);
-            }
-        };
-        let Some(map) = val.as_object() else {
-            errs.push(t("mise_agents.err.inventory_format").into());
-            return (inv, errs);
-        };
-        for (id, exe) in um {
-            let mut rows = Vec::new();
-            let list = map.get(id).and_then(serde_json::Value::as_array);
-            for r in list.into_iter().flatten() {
-                let Some(ver) = r["version"].as_str().filter(|_| r["installed"] == true) else {
-                    continue;
-                };
-                let Some(p) = r["install_path"].as_str().map(Path::new) else {
-                    continue;
-                };
-                let under = p.parent().and_then(Path::parent) == Some(installs.as_path());
-                if !under || p.file_name() != Some(OsStr::new(ver)) {
-                    continue;
-                }
-                match scan_one(p, ver.into(), exe) {
-                    Ok(Some(item)) => rows.push(item),
-                    Ok(None) => {}
-                    Err(e) => errs.push(format!("{id} · {}", claude::reason(&e))),
-                }
-            }
-            inv.insert(id.to_owned(), rows);
-        }
-        (inv, errs)
+pub(crate) fn agent_inventory(
+    session: Option<&Session>,
+    users: &[UserAgent],
+) -> (Inventory, Vec<String>) {
+    let mut inv = Inventory::new();
+    let mut errs = builtins(session, true, |sp, vs| {
+        inv.insert(sp.id.clone(), vs);
+    });
+    let Some(s) = session else { return (inv, errs) };
+    let installs = s.4.join("installs");
+    let um: Vec<_> = users
+        .iter()
+        .filter_map(|u| Some((u.mise_id.as_deref()?, u.executable.as_str())))
+        .collect();
+    if um.is_empty() {
+        return (inv, errs);
     }
+    let val = match s.json(&["--no-config", "ls", "--installed", "--json"]) {
+        Ok(v) => v,
+        Err(e) => {
+            errs.push(claude::reason(&e));
+            return (inv, errs);
+        }
+    };
+    let Some(map) = val.as_object() else {
+        errs.push(t("mise_agents.err.inventory_format").into());
+        return (inv, errs);
+    };
+    for (id, exe) in um {
+        let mut rows = Vec::new();
+        let list = map.get(id).and_then(serde_json::Value::as_array);
+        for r in list.into_iter().flatten() {
+            let Some(ver) = r["version"].as_str().filter(|_| r["installed"] == true) else {
+                continue;
+            };
+            let Some(p) = r["install_path"].as_str().map(Path::new) else {
+                continue;
+            };
+            let under = p.parent().and_then(Path::parent) == Some(installs.as_path());
+            if !under || p.file_name() != Some(OsStr::new(ver)) {
+                continue;
+            }
+            match scan_one(p, ver.into(), exe) {
+                Ok(Some(item)) => rows.push(item),
+                Ok(None) => {}
+                Err(e) => errs.push(format!("{id} · {}", claude::reason(&e))),
+            }
+        }
+        inv.insert(id.to_owned(), rows);
+    }
+    (inv, errs)
 }
 pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::Result<ExitCode> {
     let Some(id) = sel.id.as_deref() else {
