@@ -555,6 +555,22 @@ fn in_place_edits_keep_the_member_identified_by_its_native_record() -> io::Resul
     Ok(())
 }
 
+#[test]
+fn round2_regression_hosted_refresh_detects_skill_md_content_change() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.put(&format!("{CLAUDE}/settings.json"), "{}")?;
+    fixture.cli(&["install", PACK, "--host", "claude"])?;
+    // Edit SKILL.md locally, then refresh so fake npx rewrites SKILL.md back to fixture content
+    // without changing the member list. Readback must report `· change observed ·`.
+    fixture.put(&format!("{CLAUDE}/skills/demo/SKILL.md"), "old content")?;
+    let out = fixture.cli(&["upgrade", PACK, "--host", "claude"])?;
+    assert!(
+        out.contains("· change observed ·") && !out.contains("no change observed"),
+        "hosted pack refresh must detect SKILL.md byte changes:\n{out}"
+    );
+    Ok(())
+}
+
 fn run_menu(fixture: &Fixture, scenario: &str) -> io::Result<()> {
     let driver = include_str!("fixtures/hosted-pack-pty.py");
     let output = Command::new("/usr/bin/python3")

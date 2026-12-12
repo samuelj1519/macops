@@ -23,7 +23,6 @@ pub(crate) fn is_dangling_err(e: &io::Error) -> bool {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
 }
-
 fn symlink_status(p: &Path) -> Option<Result<(), io::Error>> {
     if !p.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
         return None;
@@ -34,7 +33,6 @@ fn symlink_status(p: &Path) -> Option<Result<(), io::Error>> {
         Err(e) => Some(Err(e)),
     }
 }
-
 fn scan_dangling(ctx: Ctx<'_>) -> Res<Scan> {
     let home = dispatch::home()?;
     let mut roots = vec![
@@ -55,10 +53,15 @@ fn scan_dangling(ctx: Ctx<'_>) -> Res<Scan> {
         };
     let (mut found, mut unverified) = (Vec::new(), Vec::new());
     for (anchor, dir) in roots {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match crate::util::read_dir_checked(&dir) {
+            Ok(Some(es)) => es,
+            Ok(None) => continue,
+            Err(e) => {
+                unverified.push((dir, e.to_string()));
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
             let p = entry.path();
             match symlink_status(&p) {
                 Some(Ok(())) => {
@@ -145,18 +148,8 @@ fn run_fix(
     preview: bool,
 ) -> Io {
     let preview = cli::preview_only(preview);
+    let is_json = cli::output_format() == operation::OutputFormat::Json;
     warn_unverified(unverified)?;
-    if items.is_empty() {
-        if unverified.is_empty() {
-            dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        return Ok(if preview {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(5)
-        });
-    }
     if let Some(err) = cz_err {
         operation::error(&i18n::tf(
             "cap_skills.doctor.err_chezmoi_unverified",
@@ -172,17 +165,18 @@ fn run_fix(
                 &[("path", &disp(p))],
             ))?;
         } else {
-            if cli::output_format() != operation::OutputFormat::Json {
+            if !is_json {
+                let vars = [("path", disp(p)), ("target", disp(t))];
                 dispatch::print(&i18n::tf(
                     "cap_skills.doctor.preview_remove",
-                    &[("path", &disp(p)), ("target", &disp(t))],
+                    &[("path", &vars[0].1), ("target", &vars[1].1)],
                 ))?;
             }
             removable.push((anchor, p, t));
         }
     }
     if preview {
-        if cli::output_format() == operation::OutputFormat::Json {
+        if is_json {
             let rem: Vec<_> = removable
                 .iter()
                 .map(|(_, p, t)| serde_json::json!({"path":disp(p),"target":disp(t)}))
@@ -191,18 +185,18 @@ fn run_fix(
                 .iter()
                 .map(|(p, e)| serde_json::json!({"path":disp(p),"error":e}))
                 .collect();
-            operation::emit_json(
-                &serde_json::json!({"action":"skill_doctor_fix","preview":true,"removable":rem,"unverified":unv}),
-            )?;
+            let doc = serde_json::json!({"action":"skill_doctor_fix","preview":true,"removable":rem,"unverified":unv});
+            operation::emit_json(&doc)?;
+        } else if items.is_empty() && unverified.is_empty() {
+            dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
         }
         return Ok(ExitCode::SUCCESS);
     }
     if removable.is_empty() {
-        return Ok(if unverified.is_empty() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(5)
-        });
+        if items.is_empty() && unverified.is_empty() {
+            dispatch::print(i18n::t("cap_skills.doctor.clean"))?;
+        }
+        return Ok([ExitCode::SUCCESS, ExitCode::from(5)][usize::from(!unverified.is_empty())]);
     }
     let (mut failed, mut removed) = (!unverified.is_empty(), 0usize);
     for (anchor, p, _) in &removable {
@@ -218,9 +212,10 @@ fn run_fix(
             continue;
         }
         if let Err(e) = fs::remove_file(p) {
+            let em = e.to_string();
             operation::error(&i18n::tf(
                 "cap_skills.doctor.remove_failed",
-                &[("path", &disp(p)), ("err", &e.to_string())],
+                &[("path", &disp(p)), ("err", &em)],
             ))?;
             failed = true;
         } else if p.symlink_metadata().is_ok() {
@@ -233,9 +228,5 @@ fn run_fix(
         "cap_skills.doctor.removed_count",
         &[("count", &removed.to_string())],
     ))?;
-    Ok(if failed {
-        ExitCode::from(5)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok([ExitCode::SUCCESS, ExitCode::from(5)][usize::from(failed)])
 }

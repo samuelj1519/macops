@@ -30,6 +30,15 @@ fn err(m: impl Into<String>) -> MiseError {
 fn unverified(r: impl std::fmt::Display) -> MiseError {
     err(tf("mise.err.unverified", &[("reason", &r.to_string())]))
 }
+pub(super) fn read_file_msg(p: &Path, e: &io::Error) -> String {
+    tf(
+        "mise.err.read_file",
+        &[("path", &d(p)), ("err", &e.to_string())],
+    )
+}
+fn rb_err(r: &str) -> MiseError {
+    err(tf("mise.err.readback_unverified", &[("reason", r)]))
+}
 pub(super) fn ok_or(ok: bool, m: &str) -> Res<()> {
     if ok { Ok(()) } else { Err(err(m)) }
 }
@@ -283,46 +292,35 @@ impl Session {
             return match fs::read_to_string(&p.2) {
                 Ok(t) => Ok(!node_requests(&p.2, &p.2, &t)?.iter().any(|r| r == &p.3)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-                Err(e) => Err(unverified(tf(
-                    "mise.err.read_file",
-                    &[("path", &d(&p.2)), ("err", &e.to_string())],
-                ))),
+                Err(e) => Err(rb_err(&read_file_msg(&p.2, &e))),
             };
         }
         match fs::symlink_metadata(&p.2) {
             Ok(_) => return Ok(false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(unverified(tf(
-                    "mise.err.read_file",
-                    &[("path", &d(&p.2)), ("err", &e.to_string())],
-                )));
-            }
+            Err(e) => return Err(rb_err(&read_file_msg(&p.2, &e))),
         }
-        let (exp, rows) = (canon_or(p.2.clone()), self.installed_node_checked()?);
+        let rows = self
+            .installed_node_checked()
+            .map_err(|e| rb_err(&claude::reason(&e)))?;
+        let exp = canon_or(p.2.clone());
         Ok(!rows
             .iter()
             .any(|i| i.installed && i.version == p.3 && i.canonical == exp))
     }
     pub(crate) fn installed_node_checked(&self) -> Res<Vec<Install>> {
         let dir = self.4.join("installs/node");
-        let rerr = |p: &Path, e: &io::Error| {
-            unverified(tf(
-                "mise.err.read_file",
-                &[("path", &d(p)), ("err", &e.to_string())],
-            ))
-        };
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(rerr(&dir, &e)),
+        let Some(entries) =
+            util::read_dir_checked(&dir).map_err(|e| unverified(read_file_msg(&dir, &e)))?
+        else {
+            return Ok(Vec::new());
         };
         let mut rows = Vec::new();
-        for entry in entries {
-            let e = entry.map_err(|e| rerr(&dir, &e))?;
+        for e in entries {
             let p = e.path();
-            let meta = p.symlink_metadata().map_err(|err| rerr(&p, &err))?;
-            if meta.is_dir()
+            if p.symlink_metadata()
+                .map_err(|x| unverified(read_file_msg(&p, &x)))?
+                .is_dir()
                 && let Ok(version) = e.file_name().into_string()
                 && valid_version(&version)
             {

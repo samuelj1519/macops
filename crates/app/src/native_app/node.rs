@@ -16,24 +16,16 @@ const PNPM_KEYS: &str = "global-dir global-bin-dir store-dir globalDir globalBin
 
 pub(super) fn npm(entry: &Path, ws: &Workspace) -> Result<Snapshot> {
     let cli = entry.canonicalize().map_err(|e| e.to_string())?;
-    let vendor = cli
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| t("node.err.npm_cli"))?;
+    let vendor = util::need(cli.parent().and_then(Path::parent), "node.err.npm_cli")?;
     let from_path = || {
         let path = env::var_os("PATH")?;
         let dirs = env::split_paths(&path).filter(|d| d.is_absolute());
         dirs.flat_map(|d| d.join("node").canonicalize()).next()
     };
     let sib = entry.with_file_name("node").canonicalize().ok();
-    let node = sib
-        .or_else(from_path)
-        .ok_or_else(|| t("node.err.npm_node"))?;
+    let node = util::need(sib.or_else(from_path), "node.err.npm_node")?;
     is_exec(&node)?;
-    let npre = node
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| t("node.err.node_prefix"))?;
+    let npre = util::need(node.parent().and_then(Path::parent), "node.err.node_prefix")?;
     let env_map = node_env(&ws.cwd, false)?;
     let prefix = npm_prefix(&env_map, vendor, npre)?;
     let root = physical(&prefix.join("lib/node_modules"))?;
@@ -55,10 +47,12 @@ pub(super) fn npm(entry: &Path, ws: &Workspace) -> Result<Snapshot> {
     Ok(Snapshot::new(head, body, None))
 }
 fn npm_prefix(env: &Environment, vendor: &Path, npre: &Path) -> Result<PathBuf> {
-    let home = env_path(env, "HOME")?.ok_or_else(|| t("node.err.user_config_dir"))?;
+    let home = util::need(env_path(env, "HOME")?, "node.err.user_config_dir")?;
     let up = env_path(env, "npm_config_userconfig")?.unwrap_or_else(|| home.join(".npmrc"));
-    let bi = read_cfg(&vendor.join("npmrc"), '=', false)?;
-    let us = read_cfg(&up, '=', false)?;
+    let (bi, us) = (
+        read_cfg(&vendor.join("npmrc"), '=', false)?,
+        read_cfg(&up, '=', false)?,
+    );
     let ep = env_path(env, "npm_config_prefix")?;
     let cfg_g = us
         .get("globalconfig")
@@ -170,9 +164,7 @@ fn pnpm_scan(root: &Path, bin: &Path, store: Option<&Path>) -> Result<Vec<Record
         ensure(ok_g, t("node.err.pnpm_group_invalid"))?;
         let doc = read_json(&group.join("package.json"))?;
         let deps = doc.get("dependencies").and_then(Value::as_object);
-        let ms = deps
-            .filter(|m| !m.is_empty())
-            .ok_or_else(|| t("node.err.pnpm_group_empty"))?;
+        let ms = util::need(deps.filter(|m| !m.is_empty()), "node.err.pnpm_group_empty")?;
         for (alias, req) in ms {
             ensure(
                 package_name(alias) && req.is_string(),
@@ -198,12 +190,14 @@ fn package(
 ) -> Result<(Record, String)> {
     let data = read_json(&path.join("package.json"))?;
     let v_ok = |v: &&str| !v.chars().any(char::is_control);
-    let ver = util::jstr(&data, "version")
-        .filter(v_ok)
-        .ok_or_else(|| t("node.err.invalid_version"))?;
-    let real = util::jstr(&data, "name")
-        .filter(|n| package_name(n))
-        .ok_or_else(|| t("node.err.invalid_pkg_name"))?;
+    let ver = util::need(
+        util::jstr(&data, "version").filter(v_ok),
+        "node.err.invalid_version",
+    )?;
+    let real = util::need(
+        util::jstr(&data, "name").filter(|n| package_name(n)),
+        "node.err.invalid_pkg_name",
+    )?;
     ensure(package_name(alias), t("node.err.invalid_pkg_id"))?;
     let mgr = ["pnpm", "npm"][usize::from(kind == Kind::Npm)];
     let key = ObjectKey::new(mgr, alias, path_text(sc)?);

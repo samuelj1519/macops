@@ -840,11 +840,17 @@ fn review_regressions_json_preview_locale_keys_effect_and_exit_codes() {
     assert_eq!(dir_apply.status.code(), Some(4), "{}", text(&dir_apply));
     assert!(!log.exists());
 
-    // #9: applying changed file reports `change observed`, re-applying clean file reports `no change observed`,
-    // and applying modified file alongside an unrelated template still reports `change observed`.
+    // #9: applying changed file reports `· change observed ·`, re-applying clean file reports `no change observed`,
+    // and applying modified file alongside an unrelated template still reports `· change observed ·`.
     let first = env.run(&["config", "apply", "~/.demo"]);
     assert!(first.status.success(), "{}", text(&first));
-    assert!(text(&first).contains("change observed"), "{}", text(&first));
+    assert!(
+        text(&first).contains("· change observed ·")
+            && !text(&first).contains("no change observed"),
+        "{}",
+        text(&first)
+    );
+    assert_eq!(fs::read_to_string(env.home.join(".demo")).unwrap(), "v1\n");
     let second = env.run(&["config", "apply", "~/.demo"]);
     assert!(second.status.success(), "{}", text(&second));
     assert!(
@@ -856,5 +862,132 @@ fn review_regressions_json_preview_locale_keys_effect_and_exit_codes() {
     fs::write(src.join("dot_demo"), "v2\n").unwrap();
     let third = env.run(&["config", "apply", "~/.demo"]);
     assert!(third.status.success(), "{}", text(&third));
-    assert!(text(&third).contains("change observed"), "{}", text(&third));
+    assert!(
+        text(&third).contains("· change observed ·")
+            && !text(&third).contains("no change observed"),
+        "{}",
+        text(&third)
+    );
+    assert_eq!(fs::read_to_string(env.home.join(".demo")).unwrap(), "v2\n");
+}
+
+const R2_CHEZMOI_SH: &str = r#"#!/bin/sh
+dest=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --destination) dest="$2"; shift 2 ;;
+    --color=*|--no-pager|--exclude=*|--path-style=*|--nul-path-separator|--use-builtin-diff|--recursive=*|--include=*) shift ;;
+    *) break ;;
+  esac
+done
+case "$1" in
+  source-path)
+    shift; [ "$1" = "--" ] && shift
+    if [ -z "$1" ]; then printf '%s\n' "$HOME/src"
+    elif [ "$1" = "$HOME/.demo" ]; then printf '%s\n' "$HOME/src/dot_demo"
+    elif [ "$1" = "$HOME/.dir/a.txt" ]; then printf '%s\n' "$HOME/src/dot_dir/a.txt"
+    elif [ "$1" = "$HOME/.dir/b.txt" ]; then printf '%s\n' "$HOME/src/dot_dir/b.txt"
+    fi ;;
+  target-path) printf '%s\n' "$HOME" ;;
+  managed)
+    if printf '%s' "$*" | grep -q dirs; then printf '%s\0' "$HOME/.dir"
+    else printf '%s\0%s\0%s\0' "$HOME/.demo" "$HOME/.dir/a.txt" "$HOME/.dir/b.txt"
+    fi ;;
+  status) printf ' M %s\n' "$HOME/.demo" ;;
+  apply) chmod 0600 "$HOME/.demo" ;;
+  re-add)
+    cp "$HOME/.dir/a.txt" "$HOME/src/dot_dir/a.txt"
+    cp "$HOME/.dir/b.txt" "$HOME/src/dot_dir/b.txt" ;;
+esac
+"#;
+
+#[test]
+fn round2_regressions_dir_readd_mode_change_missing_chezmoi_and_json_action() {
+    let env = TestEnv::new("round2");
+    let src = env.home.join("src");
+    fs::create_dir_all(src.join("dot_dir")).unwrap();
+    fs::write(src.join("dot_demo"), "same\n").unwrap();
+    fs::write(src.join("dot_dir/a.txt"), "a1\n").unwrap();
+    fs::write(src.join("dot_dir/b.txt"), "b1\n").unwrap();
+    fs::write(env.home.join(".demo"), "same\n").unwrap();
+    fs::set_permissions(env.home.join(".demo"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::create_dir_all(env.home.join(".dir")).unwrap();
+    fs::write(env.home.join(".dir/a.txt"), "a2\n").unwrap();
+    fs::write(env.home.join(".dir/b.txt"), "b2\n").unwrap();
+    env.write_exec("bin/chezmoi", R2_CHEZMOI_SH);
+
+    // P1 #6: directory `re-add` preview shows directory scope (not single-file) and readback detects source updates.
+    let pv = env.run(&["config", "re-add", "~/.dir", "--preview"]);
+    assert!(pv.status.success(), "{}", text(&pv));
+    assert!(
+        !stdout(&pv).contains("single-file scope"),
+        "directory re-add must not claim single-file scope:\n{}",
+        text(&pv)
+    );
+    let ra = env.run(&["config", "re-add", "~/.dir"]);
+    assert!(ra.status.success(), "{}", text(&ra));
+    assert!(
+        text(&ra).contains("· change observed ·") && !text(&ra).contains("no change observed"),
+        "directory re-add must detect updated source files:\n{}",
+        text(&ra)
+    );
+
+    // P2 #15: apply that changes only file permissions (0644 -> 0600) reports `· change observed ·`.
+    let ap = env.run(&["config", "apply", "~/.demo"]);
+    assert!(ap.status.success(), "{}", text(&ap));
+    assert!(
+        text(&ap).contains("· change observed ·") && !text(&ap).contains("no change observed"),
+        "permission-only apply must report change observed:\n{}",
+        text(&ap)
+    );
+
+    // P2 #12: JSON preview `action` stays stable English under `--lang zh` (matches `--lang en`).
+    let jp_en = env.run(&[
+        "config",
+        "apply",
+        "~/.demo",
+        "--preview",
+        "--json",
+        "--lang",
+        "en",
+    ]);
+    let jp_zh = env.run(&[
+        "config",
+        "apply",
+        "~/.demo",
+        "--preview",
+        "--json",
+        "--lang",
+        "zh",
+    ]);
+    assert!(
+        jp_en.status.success() && jp_zh.status.success(),
+        "{}{}",
+        text(&jp_en),
+        text(&jp_zh)
+    );
+    let je: serde_json::Value = serde_json::from_str(&stdout(&jp_en)).unwrap();
+    let jz: serde_json::Value = serde_json::from_str(&stdout(&jp_zh)).unwrap();
+    assert_eq!(
+        jz["action"], "Apply",
+        "JSON action must be stable English: {jz}"
+    );
+    assert_eq!(
+        jz["action"], je["action"],
+        "JSON action must not vary with locale"
+    );
+
+    // P2 #14: missing `chezmoi` in PATH exits 6.
+    let miss = Command::new(env!("CARGO_BIN_EXE_macops"))
+        .args(["config", "ls"])
+        .env("HOME", &env.home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(
+        miss.status.code(),
+        Some(6),
+        "missing chezmoi must exit 6:\n{}",
+        text(&miss)
+    );
 }

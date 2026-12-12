@@ -9,6 +9,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, ffi::OsStr, fmt::Write as _};
 
+const GIT_ENV: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+];
 type Res<T = ()> = Result<T, String>;
 type ReadFn<'a> = &'a dyn Fn() -> Res<(bool, String)>;
 type Stat = (u64, u64, Option<(u64, i64, i64, i64, i64)>);
@@ -54,10 +61,8 @@ impl Identity {
         if Self::at(&self.path).as_ref() == Ok(self) {
             Ok(())
         } else {
-            Err(i18n::tf(
-                "dispatch.preview_path_stale",
-                &[("path", &util::disp(&self.path))],
-            ))
+            let p = util::disp(&self.path);
+            Err(i18n::tf("dispatch.preview_path_stale", &[("path", &p)]))
         }
     }
 }
@@ -116,6 +121,16 @@ fn core_overrides(text: &str) -> bool {
         }
     }
     false
+}
+pub(crate) fn has_git_marker(dir: &Path, home: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    dir != home
+        && dir
+            .ancestors()
+            .take_while(|c| *c != home)
+            .any(|c| c.join(".git").symlink_metadata().is_ok() || git_dir(c).is_some())
 }
 pub(crate) fn worktree(dir: &Path, home: &Path) -> Res<Worktree> {
     let bad = || i18n::t("dispatch.worktree_required").to_owned();
@@ -310,7 +325,7 @@ impl<'a> Operation<'a> {
             }
         }
         if self.project {
-            for n in "GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX".split(' ') {
+            for n in GIT_ENV {
                 child.env_remove(n);
             }
         }
@@ -353,7 +368,15 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
                 env_diff.insert(n.into(), jv);
             }
         }
-        let doc = serde_json::json!({"action":plan.action,"preview":true,"manager":plan.key.manager,"id":plan.key.id,"scope":plan.key.scope,"cwd":util::disp(plan.cwd),"argv":full_argv,"env_diff":env_diff,"impact":plan.impact});
+        if plan.project {
+            for n in GIT_ENV {
+                if env::var_os(n).is_some() {
+                    env_diff.insert(n.into(), serde_json::Value::Null);
+                }
+            }
+        }
+        let act = i18n::canonical_label(plan.action);
+        let doc = serde_json::json!({"action":act,"action_label":plan.action,"preview":true,"manager":plan.key.manager,"id":plan.key.id,"scope":plan.key.scope,"cwd":util::disp(plan.cwd),"argv":full_argv,"env_diff":env_diff,"impact":plan.impact});
         return op::emit_json(&doc);
     }
     let mut scope = String::new();

@@ -7,7 +7,7 @@ use super::{
 use crate::dispatch::{self, Identity, Operation};
 use crate::native_app::execution::Launch;
 use crate::plugin::codex as codex_plugin;
-use crate::util::{disp, ok_or};
+use crate::util::{disp, need, ok_or, ok_t};
 use crate::{i18n, object::ObjectKey};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -26,8 +26,10 @@ fn resolve_gh(
             || req.split('/').any(|p| p == "skills")
             || req.ends_with("/SKILL.md");
         let name = if ex {
-            let ok = req.split('/').all(dispatch::scalar);
-            ok_or(ok, i18n::t("skill.err_member_exact"))?;
+            ok_t(
+                req.split('/').all(dispatch::scalar),
+                "skill.err_member_exact",
+            )?;
             if let Some(d) = loc {
                 let p = if req.ends_with("/SKILL.md") {
                     d.join(req)
@@ -36,20 +38,21 @@ fn resolve_gh(
                 };
                 dispatch::path_chain(d, &p)?;
                 let hd = read_head(&p).ok().and_then(|t| skill_name(&t));
-                hd.ok_or_else(|| i18n::t("skill.err_member_file_unverified"))?
+                need(hd, "skill.err_member_file_unverified")?
             } else {
                 let args = ["skill", "preview", src, req].map(str::to_owned);
                 let pv = query(ln, sc, &args, true)?;
-                ok_or(
+                ok_t(
                     pv.contains("── SKILL.md ──"),
-                    i18n::t("skill.err_native_preview_incomplete"),
+                    "skill.err_native_preview_incomplete",
                 )?;
                 let first = pv.lines().find(|x| !x.trim().is_empty());
-                let hd = first.and_then(|x| x.strip_suffix('/'));
-                let leaf = hd.and_then(|s| s.rsplit('/').next());
-                leaf.filter(|n| dispatch::scalar(n))
-                    .ok_or_else(|| i18n::t("skill.err_preview_missing_dest"))?
-                    .into()
+                let leaf = first.and_then(|x| x.strip_suffix('/')?.rsplit('/').next());
+                need(
+                    leaf.filter(|n| dispatch::scalar(n)),
+                    "skill.err_preview_missing_dest",
+                )?
+                .into()
             }
         } else {
             let hits: Vec<_> = cat.iter().filter(|(s, n)| s == req || n == req).collect();
@@ -65,14 +68,13 @@ fn resolve_gh(
     }
     let mut ds = BTreeSet::new();
     let ok_s = |(_, n): &Member| dispatch::scalar(n) && ds.insert(dest(n, GH));
-    ok_or(
+    ok_t(
         !sel.is_empty() && sel.iter().all(ok_s),
-        i18n::t("skill.err_select_members_or_all"),
+        "skill.err_select_members_or_all",
     )?;
-    let single = all || sel.len() == 1;
-    ok_or(single, i18n::t("skill.err_gh_single_or_all"))?;
+    ok_t(all || sel.len() == 1, "skill.err_gh_single_or_all")?;
     let loc_ok = loc.is_none() || all || cat.iter().filter(|(_, n)| *n == sel[0].1).count() == 1;
-    ok_or(loc_ok, i18n::t("skill.err_local_source_ambiguous"))?;
+    ok_t(loc_ok, "skill.err_local_source_ambiguous")?;
     let ns: Vec<_> = sel.iter().map(|(_, n)| n.clone()).collect();
     mutation_paths(sc, &ns, GH)?;
     Ok(sel)

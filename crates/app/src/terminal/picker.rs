@@ -18,32 +18,28 @@ type ShortFn<'a> = &'a dyn Fn(&str) -> Option<Ids>;
 type TickRes<T> = (Option<Row>, Option<T>);
 type ErrLock = io::StderrLock<'static>;
 
-struct Term(
-    #[allow(
-        dead_code,
-        reason = "RAII guard restoring terminal signal handlers on drop"
-    )]
-    super::SignalHold,
-    bool,
-    ErrLock,
-    Ids,
-    u16,
-);
+struct Term {
+    _sig: super::SignalHold,
+    rest: bool,
+    err: ErrLock,
+    widths: Ids,
+    cols: u16,
+}
 impl Term {
     fn clear(&mut self, cols: u16) -> Res<()> {
-        if self.3.is_empty() {
+        if self.widths.is_empty() {
             return Ok(());
         }
         let wid = usize::from(cols).max(1);
-        let rows: usize = self.3.drain(..).map(|w| w.div_ceil(wid).max(1)).sum();
+        let rows: usize = self.widths.drain(..).map(|w| w.div_ceil(wid).max(1)).sum();
         let up = MoveUp(u16::try_from(rows).unwrap_or(u16::MAX));
-        execute!(self.2, up, Clear(ClearType::FromCursorDown))
+        execute!(self.err, up, Clear(ClearType::FromCursorDown))
     }
 }
 impl Drop for Term {
     fn drop(&mut self) {
-        let _ = self.clear(self.4);
-        let _ = self.1.then(terminal::disable_raw_mode);
+        let _ = self.clear(self.cols);
+        let _ = self.rest.then(terminal::disable_raw_mode);
     }
 }
 fn session<T>(mut tick: impl FnMut((u16, u16), Option<Key>) -> TickRes<T>) -> Res<Option<T>> {
@@ -59,20 +55,26 @@ fn session<T>(mut tick: impl FnMut((u16, u16), Option<Key>) -> TickRes<T>) -> Re
         terminal::enable_raw_mode()?;
     }
     let (mut sz, mut ev) = (ui::size(), None);
-    let mut term = Term(sig, rest, io::stderr().lock(), vec![], sz.0);
+    let mut term = Term {
+        _sig: sig,
+        rest,
+        err: io::stderr().lock(),
+        widths: vec![],
+        cols: sz.0,
+    };
     loop {
         let (frame, done) = tick(sz, ev.take());
         if done.is_some() {
             return Ok(done);
         }
         if let Some(lines) = frame {
-            term.clear(term.4)?;
-            term.4 = sz.0;
+            term.clear(term.cols)?;
+            term.cols = sz.0;
             for t in &lines {
-                term.3.push(ui::plain_width(t));
-                write!(term.2, "{t}\r\n")?;
+                term.widths.push(ui::plain_width(t));
+                write!(term.err, "{t}\r\n")?;
             }
-            term.2.flush()?;
+            term.err.flush()?;
         }
         loop {
             match event::read()? {
@@ -541,13 +543,10 @@ fn hint_text(cfg: &Spec<'_>, st: &State, cols: usize, start: usize, size: usize)
         (_, _, _, true) => return i18n::t("picker.hint_search").into(),
         _ if mul && cols < 48 => i18n::tf("picker.hint_multi_narrow", &[("back", back)]),
         _ if mul && num == 0 => i18n::tf("picker.hint_multi_empty", &[("back", back)]),
-        _ if mul => {
-            let count = num.to_string();
-            i18n::tf(
-                "picker.hint_multi_count",
-                &[("count", &count), ("back", back)],
-            )
-        }
+        _ if mul => i18n::tf(
+            "picker.hint_multi_count",
+            &[("count", &num.to_string()), ("back", back)],
+        ),
         _ if cols < 48 => i18n::tf("picker.hint_narrow", &[("back", back)]),
         _ if has_k => i18n::tf("picker.hint_actions", &[("back", back)]),
         _ => i18n::tf("picker.hint_default", &[("back", back)]),

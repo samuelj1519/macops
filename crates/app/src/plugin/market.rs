@@ -82,10 +82,9 @@ fn pick(rows: Vec<Market>, act: Action<'_>, id: &str) -> Res<Option<Market>> {
     Ok(first)
 }
 pub(crate) fn list_markets(mgr: &str, scope: &Path, rows: &[Market]) -> Io {
-    let sc_disp = scope.display().to_string();
     let title = tf(
         "marketplace.list_title",
-        &[("mgr", mgr), ("scope", &sc_disp)],
+        &[("mgr", mgr), ("scope", &disp(scope))],
     );
     let ls: Vec<_> = rows.iter().map(line).collect();
     if tty() {
@@ -164,10 +163,7 @@ pub(crate) fn exec(
     };
     let (id, orig) = (&args[3], pick(inv()?, act, &args[3])?);
     if !matches!(act, Action::Add(_)) {
-        valid(
-            orig.as_ref()
-                .ok_or_else(|| t("marketplace.err.not_found"))?,
-        )?;
+        valid(util::need(orig.as_ref(), "marketplace.err.not_found")?)?;
     }
     let mut imp = orig
         .as_ref()
@@ -175,30 +171,31 @@ pub(crate) fn exec(
     if matches!(act, Action::Remove(_)) {
         let mname = orig.as_ref().map_or(id.as_str(), |m| m.name.as_str());
         let affected = if is_claude {
+            let suf = format!("@{mname}");
             claude::list(scope, ctx).map(|(ps, _)| {
                 ps.into_iter()
-                    .filter(|p| !p.candidate && p.id.ends_with(&format!("@{mname}")))
+                    .filter(|p| !p.candidate && p.id.ends_with(&suf))
                     .map(|p| p.id)
-                    .collect::<Vec<_>>()
-            })
-        } else {
-            codex::list_rows(Some(&disp(scope))).map(|(_, rows)| {
-                rows.into_iter()
-                    .filter(|((mn, _), p)| p.1 && mn == mname)
-                    .map(|(_, p)| p.0)
                     .collect()
             })
+        } else {
+            codex::market_installed_plugins(&disp(scope), mname)
         };
-        let extra = match affected {
-            Ok(ps) if !ps.is_empty() => Some(tf(
-                "marketplace.remove_affected",
-                &[("plugins", &ps.join(", "))],
-            )),
-            Err(e) => Some(tf("marketplace.remove_affected_unverified", &[("err", &e)])),
-            Ok(_) => None,
-        };
-        if let Some(ex) = extra {
-            imp = format!("{imp} · {ex}");
+        match affected {
+            Ok(ps) if !ps.is_empty() => {
+                imp = format!(
+                    "{imp} · {}",
+                    tf(
+                        "marketplace.remove_affected",
+                        &[("plugins", &ps.join(", "))]
+                    )
+                );
+            }
+            Err(e) => {
+                let m = tf("marketplace.remove_affected_unverified", &[("err", &e)]);
+                imp = format!("{imp} · {m}");
+            }
+            Ok(_) => {}
         }
     }
     let key = ObjectKey::new(mgr, id, &disp(scope));
@@ -206,9 +203,9 @@ pub(crate) fn exec(
     let read = || {
         let obs = pick(inv()?, act, id)?;
         obs.as_ref().map_or(Ok(()), &valid)?;
-        ok_or(
+        util::ok_t(
             obs.is_some() || matches!(act, Action::Remove(_)),
-            t("marketplace.err.cannot_verify"),
+            "marketplace.err.cannot_verify",
         )?;
         let msg = obs
             .as_ref()

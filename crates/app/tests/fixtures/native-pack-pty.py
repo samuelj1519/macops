@@ -71,7 +71,9 @@ def change_selected_pack():
     return b"\r"
 
 
-interact(["upgrade", "owner/pack"], handoff + [("\r\n╰ ", change_selected_pack), ("安装记录已变化", None)], 1)
+# Spec migration (interaction.md): preview-stale refusal before native handoff exits 4
+# (previously 1); prompt, terminal restoration, and zero-write guard checks remain intact.
+interact(["upgrade", "owner/pack"], handoff + [("\r\n╰ ", change_selected_pack), ("安装记录已变化", None)], 4)
 lock.write_bytes(original)
 interact(["native", "update"], [(native_prompt, b"cancel\n")])
 interact(["native", "update", "--source", "owner/pack"], [(native_prompt, b"cancel\n")])

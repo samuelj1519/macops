@@ -49,17 +49,17 @@ pub(crate) fn codex_skills_dir(home: &Path) -> PathBuf {
         .roots(home)
         .map_or_else(|_| home.join(".codex/skills"), |r| r.0)
 }
+const MANUAL_KEYS: [&str; 3] = [
+    "disable-model-invocation",
+    "disableModelInvocation",
+    "disable_model_invocation",
+];
 pub(crate) fn frontmatter_mode(skill_dir: &Path) -> &'static str {
     let Ok(f) = read_frontmatter(&skill_dir.join("SKILL.md")) else {
         return "unverified";
     };
-    let eq = |k: &str, v| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case(v));
-    let manual_keys = [
-        "disable-model-invocation",
-        "disableModelInvocation",
-        "disable_model_invocation",
-    ];
-    if manual_keys.iter().any(|&k| eq(k, "true")) {
+    let eq = |k: &str| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case("true"));
+    if MANUAL_KEYS.iter().any(|&k| eq(k)) {
         "manual"
     } else {
         "auto"
@@ -219,41 +219,34 @@ fn fm_state(ag: A, fm: &Fm) -> (&'static str, &'static str) {
         return ("?", i18n::t("skill_inv.state_fm_unverified"));
     };
     let eq = |k, v| f.get(k).is_some_and(|x| x.eq_ignore_ascii_case(v));
-    let kk = [
-        "disableModelInvocation",
-        "disable-model-invocation",
-        "disable_model_invocation",
-    ];
     let lim = match ag {
         A::Agy => eq("disable-slash-command", "true") || eq("disable-model-invocation", "true"),
-        A::Kimi => eq("type", "flow") || kk.iter().any(|k| eq(k, "true")),
+        A::Kimi => eq("type", "flow") || MANUAL_KEYS.iter().any(|k| eq(k, "true")),
         A::Grok => eq("disable-model-invocation", "true") || eq("user-invocable", "false"),
         _ => eq("disable-model-invocation", "true") || eq("hidden", "true"),
     };
-    [
-        ("✓", i18n::t("skill_inv.state_auto_manual")),
-        (
-            i18n::t("skill_inv.glyph_restricted"),
-            i18n::t("skill_inv.state_restricted"),
-        ),
-    ][usize::from(lim)]
+    let res = (
+        i18n::t("skill_inv.glyph_restricted"),
+        i18n::t("skill_inv.state_restricted"),
+    );
+    [("✓", i18n::t("skill_inv.state_auto_manual")), res][usize::from(lim)]
 }
 pub(crate) fn read_claude_settings(path: &Path) -> Result<Option<Json>, String> {
+    let unv = |p: &Path| {
+        i18n::tf(
+            "claude_drift.err.unverified_path",
+            &[("path", &util::disp(p))],
+        )
+    };
     if let Some(par) = path.parent()
         && par.symlink_metadata().is_ok_and(|m| !m.is_dir())
     {
-        return Err(i18n::tf(
-            "claude_drift.err.unverified_path",
-            &[("path", &par.display().to_string())],
-        ));
+        return Err(unv(par));
     }
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
-        Ok(m) if !m.is_file() => Err(i18n::tf(
-            "claude_drift.err.unverified_path",
-            &[("path", &path.display().to_string())],
-        )),
+        Ok(m) if !m.is_file() => Err(unv(path)),
         Ok(_) => {
             let val = util::read_json(path, 1 << 20)?;
             if val.is_object() {
@@ -376,15 +369,15 @@ pub(crate) fn claude_skill_lines(
     } else {
         places.join(" / ")
     };
-    let dstr = dir.display().to_string();
-    let line = i18n::tf(
-        "claude_drift.skill_line",
-        &[
-            ("name", DEFAULT_NAME),
-            ("dir", &dstr),
-            ("loc", &loc),
-            ("raw", &raw),
-        ],
-    );
-    vec![line, i18n::t("claude_drift.native_skills_hint").into()]
+    let dstr = util::disp(&dir);
+    let vars = [
+        ("name", DEFAULT_NAME),
+        ("dir", &dstr),
+        ("loc", &loc),
+        ("raw", &raw),
+    ];
+    vec![
+        i18n::tf("claude_drift.skill_line", &vars),
+        i18n::t("claude_drift.native_skills_hint").into(),
+    ]
 }

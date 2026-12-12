@@ -89,7 +89,7 @@ fn show_named(name: Opt<'_>, sel: &ObjectArgs, is_tty: bool, ctx: Context<'_>) -
             if is_tty {
                 return show_application(s, true, ctx);
             }
-            return detail(&dir, true).map(|()| ExitCode::SUCCESS);
+            return detail(&dir).map(|()| ExitCode::SUCCESS);
         }
         return if mgr.is_none_or(|x| x == "mise") && sc.is_none_or(|s| s == "global") {
             show_application(s, is_tty, ctx)
@@ -99,18 +99,42 @@ fn show_named(name: Opt<'_>, sel: &ObjectArgs, is_tty: bool, ctx: Context<'_>) -
     }
     if let Some(t_id) = tok
         && let Ok(builtin) = catalog::builtin()
-        && let Some(u) = catalog::user(builtin).0.into_iter().find(|a| {
-            a.executable.eq_ignore_ascii_case(t_id)
-                || a.name.eq_ignore_ascii_case(t_id)
-                || a.mise_id.as_deref() == Some(t_id)
-        })
     {
-        return show_tool(
-            (&u.name, &u.executable, u.mise_id.as_deref(), None),
-            std::slice::from_ref(&u),
-            is_tty,
-            ctx,
-        );
+        let hits: Vec<_> = catalog::user(builtin)
+            .0
+            .into_iter()
+            .filter(|a| {
+                (a.executable.eq_ignore_ascii_case(t_id)
+                    || a.name.eq_ignore_ascii_case(t_id)
+                    || a.mise_id.as_deref() == Some(t_id))
+                    && mgr.is_none_or(|m| m == "mise" && a.mise_id.is_some())
+                    && sc.is_none_or(|s| s == "global")
+            })
+            .collect();
+        match hits.as_slice() {
+            [u] => {
+                return show_tool(
+                    (&u.name, &u.executable, u.mise_id.as_deref(), None),
+                    std::slice::from_ref(u),
+                    is_tty,
+                    ctx,
+                );
+            }
+            [] => {}
+            _ => {
+                let ms: Vec<_> = hits
+                    .iter()
+                    .map(|u| format!("{} · {}", u.name, u.executable))
+                    .collect();
+                return app::stop_code(
+                    3,
+                    &tf(
+                        "mise_agents.err.ambiguous_target",
+                        &[("matches", &ms.join("\n"))],
+                    ),
+                );
+            }
+        }
     }
     app::stop(t("agent.err.claude_scope"))
 }
@@ -353,12 +377,10 @@ fn application_detail(tool: &Tool<'_>, ctx: Context<'_>) -> io::Result<()> {
     }
     Ok(())
 }
-fn detail(dir: &Path, show_inst: bool) -> io::Result<()> {
+fn detail(dir: &Path) -> io::Result<()> {
     let sp = claude_plugin::settings_path(dir);
+    let inst = mise::open(None).and_then(|s| s.claude()).ok().flatten();
     if cli::output_format() == op::OutputFormat::Json {
-        let inst = show_inst
-            .then(|| mise::open(None).and_then(|s| s.claude()).ok().flatten())
-            .flatten();
         return op::emit_json(&serde_json::json!({
             "agent": claude_plugin::DEFAULT_NAME,
             "config_dir": util::disp(dir),
@@ -369,8 +391,10 @@ fn detail(dir: &Path, show_inst: bool) -> io::Result<()> {
         }));
     }
     dispatch::print(&claude_plugin::label(dir))?;
-    if show_inst && let Ok(f) = mise::open(None).and_then(|s| s.claude()) {
-        claude_install::print(f.as_ref())?;
+    if let Some(f) = &inst {
+        claude_install::print(Some(f))?;
+    } else if mise::open(None).and_then(|s| s.claude()).is_ok() {
+        claude_install::print(None)?;
     }
     if sp.is_file() {
         let q = util::quote(&util::disp(&sp));

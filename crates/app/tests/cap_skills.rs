@@ -1856,7 +1856,9 @@ fn review_regressions_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<(
     assert!(pshow.status.success(), "{}", text(&pshow));
     assert!(text(&pshow).contains("demo"), "{}", text(&pshow));
 
-    // #16: Claude `skill show` with no local copy and no skillOverrides must not claim `effective mode on`.
+    // #16: Claude `skill show` with an official `~/.claude` dir, no local copy, and no skillOverrides
+    // actually renders the Claude line with `no local location recorded` + `not configured` and never fabricates `effective mode on`.
+    fs::create_dir_all(fixture.home().join(".claude"))?;
     let sshow = fixture.mo(&[
         "skill",
         "show",
@@ -1867,6 +1869,12 @@ fn review_regressions_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<(
         "skills",
     ])?;
     assert!(sshow.status.success(), "{}", text(&sshow));
+    assert!(
+        text(&sshow).contains("no local location recorded")
+            && text(&sshow).contains("not configured"),
+        "must actually render Claude skill status line:\n{}",
+        text(&sshow)
+    );
     assert!(
         !text(&sshow).contains("effective mode on"),
         "must not fabricate effective mode on:\n{}",
@@ -1896,6 +1904,231 @@ fn review_regressions_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<(
     assert!(
         text(&up).contains("no change observed"),
         "unchanged gh upgrade must report no change observed:\n{}",
+        text(&up)
+    );
+    Ok(())
+}
+
+#[test]
+fn round2_regressions_unverifiable_project_doctor_chezmoi_and_remove_eacces() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let proj = fixture.home().join("repo");
+    fs::create_dir_all(proj.join(".git/objects"))?;
+    fs::create_dir_all(proj.join(".git/refs"))?;
+    fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    fixture.skill("demo")?;
+    fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+    fixture.script(
+        "npx",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/npx.log\"\nexit 0\n",
+    )?;
+
+    // P1 #4a: project lockfile missing `source` blocks user-level uninstall (exit 4, 0 writes).
+    fs::create_dir_all(proj.join(".agents/skills/demo"))?;
+    fs::write(
+        proj.join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n",
+    )?;
+    fs::write(
+        proj.join("skills-lock.json"),
+        r#"{"version":3,"skills":{"demo":{}}}"#,
+    )?;
+    let rm_proj = || {
+        fixture.mo(&[
+            "--project-dir",
+            proj.to_str().unwrap(),
+            "skill",
+            "uninstall",
+            "demo",
+            "--manager",
+            "skills",
+        ])
+    };
+    let b1 = rm_proj()?;
+    assert_eq!(b1.status.code(), Some(4), "{}", text(&b1));
+    assert!(!fixture.home().join("npx.log").exists());
+
+    // P1 #4b: project skill dir chmod 000 blocks user-level uninstall (exit 4, 0 writes).
+    fs::write(
+        proj.join("skills-lock.json"),
+        r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#,
+    )?;
+    fs::set_permissions(
+        proj.join(".agents/skills/demo"),
+        fs::Permissions::from_mode(0o000),
+    )?;
+    let b2 = rm_proj()?;
+    fs::set_permissions(
+        proj.join(".agents/skills/demo"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+    assert_eq!(b2.status.code(), Some(4), "{}", text(&b2));
+    assert!(!fixture.home().join("npx.log").exists());
+
+    // P1 #4c: Git repo with `[include]` (unverifiable worktree) blocks silent fallback to user-level uninstall!
+    fs::write(proj.join(".git/config"), "[include]\n  path = other\n")?;
+    let b3 = Command::new(env!("CARGO_BIN_EXE_macops"))
+        .current_dir(&proj)
+        .env("HOME", fixture.home())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fixture.0.join("bin").display()),
+        )
+        .args(["skill", "uninstall", "demo", "--manager", "skills"])
+        .output()?;
+    assert_eq!(b3.status.code(), Some(4), "{}", text(&b3));
+    assert!(!fixture.home().join("npx.log").exists());
+
+    // P1 #5: PATH missing `chezmoi` when `~/.config/chezmoi` footprint exists refuses `doctor --fix` (exit 4)
+    // and preserves the dangling symlink.
+    let dangle = fixture.home().join(".agents/skills/broken-link");
+    symlink(fixture.home().join("missing-target"), &dangle)?;
+    fs::create_dir_all(fixture.home().join(".config/chezmoi"))?;
+    let doc_blk = Command::new(env!("CARGO_BIN_EXE_macops"))
+        .current_dir(fixture.home())
+        .env("HOME", fixture.home())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["skill", "doctor", "--fix"])
+        .output()?;
+    assert_eq!(doc_blk.status.code(), Some(4), "{}", text(&doc_blk));
+    assert!(
+        dangle.symlink_metadata().is_ok(),
+        "dangling symlink must be preserved when chezmoi footprint is unverified"
+    );
+    fs::remove_file(&dangle)?;
+    fs::remove_dir_all(fixture.home().join(".config/chezmoi"))?;
+
+    // P1 #7: `skill uninstall` when fake npx clears lock + chmod 000 `.agents/skills` exits 5, NOT `All removed`.
+    fixture.script(
+        "npx",
+        "#!/bin/sh\nprintf '{\"version\":3,\"skills\":{}}' > \"$HOME/.agents/.skill-lock.json\"\nchmod 000 \"$HOME/.agents/skills\"\nexit 0\n",
+    )?;
+    let rm_ea = fixture.mo(&[
+        "skill",
+        "uninstall",
+        "demo",
+        "--scope",
+        "user",
+        "--manager",
+        "skills",
+    ])?;
+    fs::set_permissions(
+        fixture.home().join(".agents/skills"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+    assert_eq!(rm_ea.status.code(), Some(5), "{}", text(&rm_ea));
+    assert!(!text(&rm_ea).contains("All removed"), "{}", text(&rm_ea));
+    Ok(())
+}
+
+#[test]
+fn round2_regressions_doctor_catalog_show_json_env_diff_and_gh_md_eacces() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let proj = fixture.home().join("repo");
+    fs::create_dir_all(proj.join(".git/objects"))?;
+    fs::create_dir_all(proj.join(".git/refs"))?;
+    fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    fixture.skill("demo")?;
+    fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+    fs::create_dir_all(proj.join(".agents/skills/demo"))?;
+    fs::write(
+        proj.join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n",
+    )?;
+    fs::write(
+        proj.join("skills-lock.json"),
+        r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#,
+    )?;
+
+    // P2 #10a: `skill doctor --fix --json` emits valid JSON even when clean.
+    let dj = fixture.mo(&["skill", "doctor", "--fix", "--json"])?;
+    assert!(dj.status.success(), "{}", text(&dj));
+    let dv: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&dj.stdout)).unwrap();
+    assert_eq!(dv["action"], "skill_doctor_fix");
+
+    // P2 #10b: `pack catalog owner/pack --json` emits pure JSON on stdout (network notice goes to stderr).
+    fixture.script(
+        "skills",
+        "#!/bin/sh\nprintf '│    Available Skills\\n│    demo\\n└\\n'\n",
+    )?;
+    let cj = fixture.mo(&["pack", "catalog", "owner/pack", "--json"])?;
+    assert!(cj.status.success(), "{}", text(&cj));
+    let cv: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&cj.stdout)).unwrap();
+    assert_eq!(cv[0]["Member"], "demo");
+
+    // P2 #14: ambiguous `skill show demo --json` exits 3 with empty stdout.
+    let sj = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap(),
+        "skill",
+        "show",
+        "demo",
+        "--json",
+    ])?;
+    assert_eq!(sj.status.code(), Some(3), "{}", text(&sj));
+    let sj_out = String::from_utf8_lossy(&sj.stdout);
+    assert!(
+        sj_out.trim().is_empty(),
+        "ambiguous JSON show must not print plain text to stdout:\n{sj_out}"
+    );
+
+    // P2 #12: project JSON preview `env_diff` includes stripped `GIT_DIR: null`.
+    fixture.script("npx", "#!/bin/sh\nexit 0\n")?;
+    let pv = Command::new(env!("CARGO_BIN_EXE_macops"))
+        .current_dir(&proj)
+        .env("HOME", fixture.home())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fixture.0.join("bin").display()),
+        )
+        .env("GIT_DIR", "/tmp/injected-git")
+        .args([
+            "skill",
+            "uninstall",
+            "demo",
+            "--scope",
+            "project",
+            "--manager",
+            "skills",
+            "--json",
+        ])
+        .output()?;
+    assert!(pv.status.success(), "{}", text(&pv));
+    let pvj: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&pv.stdout)).unwrap();
+    assert_eq!(
+        pvj["env_diff"]["GIT_DIR"],
+        serde_json::Value::Null,
+        "GIT_DIR strip must appear in env_diff: {pvj}"
+    );
+
+    // P2 #16: unreadable `SKILL.md` on `gh` upgrade readback exits 5.
+    let gh_json = format!(
+        r#"[{{"skillName":"demo","sourceURL":"https://github.com/owner/pack","version":"v1","path":"{}"}}]"#,
+        fixture.home().join(".agents/skills/demo").display()
+    );
+    fs::write(fixture.home().join("gh.json"), gh_json)?;
+    fixture.script(
+        "gh",
+        "#!/bin/sh\ncase \"$2\" in\nlist) cat \"$HOME/gh.json\" ;;\nupdate) chmod 000 \"$HOME/.agents/skills/demo/SKILL.md\"; exit 0 ;;\n*) exit 1 ;;\nesac\n",
+    )?;
+    let up = fixture.mo(&[
+        "skill",
+        "upgrade",
+        "demo",
+        "--scope",
+        "user",
+        "--manager",
+        "gh-skill",
+    ])?;
+    fs::set_permissions(
+        fixture.home().join(".agents/skills/demo/SKILL.md"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+    assert_eq!(
+        up.status.code(),
+        Some(5),
+        "unreadable SKILL.md on gh upgrade readback must exit 5:\n{}",
         text(&up)
     );
     Ok(())

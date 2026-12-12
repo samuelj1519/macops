@@ -27,8 +27,7 @@ pub(crate) fn parse() -> Result<Cli, ExitCode> {
             Err(ExitCode::SUCCESS)
         }
         _ => {
-            let raw_map = i18n::t("help.clap_errors");
-            let raw = err.to_string();
+            let (raw_map, raw) = (i18n::t("help.clap_errors"), err.to_string());
             let code = if err.kind() == ErrorKind::MissingRequiredArgument
                 && raw.contains("<HOME_PATH>")
             {
@@ -36,12 +35,8 @@ pub(crate) fn parse() -> Result<Cli, ExitCode> {
             } else {
                 2
             };
-            let m = if raw_map.is_empty() {
-                raw
-            } else {
-                let pairs = raw_map.lines().filter_map(|l| l.split_once('='));
-                pairs.fold(raw, |s, (a, b)| s.replace(a, b))
-            };
+            let pairs = raw_map.lines().filter_map(|l| l.split_once('='));
+            let m = pairs.fold(raw, |s, (a, b)| s.replace(a, b));
             let _ = writeln!(io::stderr(), "{}", output::sanitize(m.trim_end(), true));
             Err(ExitCode::from(code))
         }

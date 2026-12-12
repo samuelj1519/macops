@@ -14,6 +14,7 @@ const ATTRS: &str = "encrypted,modify,script,run,dot,private,readonly,executable
 #[derive(Debug)]
 pub(crate) enum AdapterError {
     Failed(Output),
+    Start(String),
     Text(String),
 }
 fn err<T>(msg: impl Into<String>) -> Res<T> {
@@ -173,21 +174,25 @@ impl Session {
         Ok(out)
     }
     pub(crate) fn diff_text(&self, e: &Entry) -> Res<String> {
-        let safe = !e.7 && !link_inside(e.scope(), &e.0);
-        ok_or(safe, t("chezmoi.err.link_uncertain"))?;
+        ok_or(
+            !e.7 && !link_inside(e.scope(), &e.0),
+            t("chezmoi.err.link_uncertain"),
+        )?;
         if self.2 {
             return Ok(String::new());
         }
         let abs = d(&e.0);
-        let args = [
-            "diff",
-            "--exclude=none",
-            "--use-builtin-diff",
-            "--recursive=false",
-            "--",
-            &abs,
-        ];
-        run_str(Some(e.scope()), &args)
+        run_str(
+            Some(e.scope()),
+            &[
+                "diff",
+                "--exclude=none",
+                "--use-builtin-diff",
+                "--recursive=false",
+                "--",
+                &abs,
+            ],
+        )
     }
     pub(crate) fn desired_file(&self, e: &Entry) -> Res<Vec<u8>> {
         let ok = !self.2
@@ -315,7 +320,7 @@ pub(crate) fn error_reason(e: &AdapterError) -> String {
                 &[("status", &o.status.to_string()), ("err", err.trim())],
             )
         }
-        AdapterError::Text(m) => m.clone(),
+        AdapterError::Start(m) | AdapterError::Text(m) => m.clone(),
     }
 }
 pub(crate) fn user_home() -> Res<PathBuf> {
@@ -325,9 +330,37 @@ pub(crate) fn user_home() -> Res<PathBuf> {
     ok_or(p.is_absolute(), t("chezmoi.err.home_not_abs"))?;
     Ok(lexical(&p))
 }
+fn has_chezmoi_footprint() -> bool {
+    let vars = [
+        "CHEZMOI_SOURCE_DIR",
+        "CHEZMOI_CONFIG",
+        "CHEZMOI_WORKING_TREE",
+    ];
+    if vars
+        .iter()
+        .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()))
+    {
+        return true;
+    }
+    let Ok(h) = user_home() else { return false };
+    let cfg = util::env_path("XDG_CONFIG_HOME").unwrap_or_else(|| h.join(".config"));
+    let data = util::env_path("XDG_DATA_HOME").unwrap_or_else(|| h.join(".local/share"));
+    [
+        cfg.join("chezmoi"),
+        data.join("chezmoi"),
+        h.join(".config/chezmoi"),
+        h.join(".local/share/chezmoi"),
+    ]
+    .iter()
+    .any(|p| p.symlink_metadata().is_ok())
+}
 pub(crate) fn managed_symlinks() -> Result<Option<Vec<PathBuf>>, String> {
     if crate::dispatch::executable("chezmoi", &[]).is_err() {
-        return Ok(None);
+        return if has_chezmoi_footprint() {
+            Err(t("chezmoi.err.cli_missing_with_footprint").into())
+        } else {
+            Ok(None)
+        };
     }
     let s = Session::open().map_err(|e| error_reason(&e))?;
     let root = util::canon_or(s.1.clone());
@@ -405,13 +438,29 @@ pub(crate) fn scan_source(root: &Path) -> Res<bool> {
     }
     Ok(risky)
 }
+fn unsafe_toml(v: &toml::Value) -> bool {
+    match v {
+        toml::Value::Table(m) => m.iter().any(|(k, x)| {
+            let k = k.to_ascii_lowercase();
+            matches!(k.as_str(), "hooks" | "externals" | "textconv")
+                || (k == "diff"
+                    && x.get("command")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|s| !s.is_empty()))
+                || unsafe_toml(x)
+        }),
+        toml::Value::Array(a) => a.iter().any(unsafe_toml),
+        _ => false,
+    }
+}
 fn check_config(home: &Path) -> Res<()> {
     let cfg = util::env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
     let dirs = env::var_os("XDG_CONFIG_DIRS")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "/etc/xdg".into());
-    let extra = env::split_paths(&dirs).filter(|p| !p.as_os_str().is_empty());
-    for base in std::iter::once(cfg).chain(extra) {
+    for base in
+        std::iter::once(cfg).chain(env::split_paths(&dirs).filter(|p| !p.as_os_str().is_empty()))
+    {
         ok_or(base.is_absolute(), t("chezmoi.err.xdg_relative"))?;
         let dir = match fs::canonicalize(base.join("chezmoi")) {
             Ok(p) if p.is_dir() => p,
@@ -422,38 +471,19 @@ fn check_config(home: &Path) -> Res<()> {
         let files =
             ["toml", "json", "jsonc", "yaml", "yml"].map(|x| dir.join(format!("chezmoi.{x}")));
         let mut found = files.into_iter().filter(|p| p.symlink_metadata().is_ok());
-        let Some(path) = found.next() else {
-            continue;
-        };
+        let Some(path) = found.next() else { continue };
         ok_or(found.next().is_none(), t("chezmoi.err.multiple_configs"))?;
         let text = fs::read_to_string(&path).map_err(|e| {
             AdapterError::Text(tf("chezmoi.err.read_config", &[("err", &e.to_string())]))
         })?;
         let low = text.to_ascii_lowercase();
-        let has_key = |v: &toml::Value| {
-            fn walk(v: &toml::Value) -> bool {
-                match v {
-                    toml::Value::Table(m) => m.iter().any(|(k, x)| {
-                        let k = k.to_ascii_lowercase();
-                        matches!(k.as_str(), "hooks" | "externals" | "textconv")
-                            || (k == "diff"
-                                && x.get("command")
-                                    .and_then(toml::Value::as_str)
-                                    .is_some_and(|s| !s.is_empty()))
-                            || walk(x)
-                    }),
-                    toml::Value::Array(a) => a.iter().any(walk),
-                    _ => false,
-                }
-            }
-            walk(v)
-        };
-        let doc = toml::from_str::<toml::Value>(&text).ok();
         let raw_bad = ["hooks", "externals", "textconv"]
             .iter()
             .any(|k| low.contains(k))
             || (low.contains("diff") && low.contains("command"));
-        let stop = doc.as_ref().map_or(raw_bad, has_key) || raw_bad || low.contains("\\x");
+        let stop = toml::from_str::<toml::Value>(&text).is_ok_and(|d| unsafe_toml(&d))
+            || raw_bad
+            || low.contains("\\x");
         ok_or(!stop, t("chezmoi.err.unsafe_config"))?;
         return Ok(());
     }
@@ -518,15 +548,13 @@ fn run_raw(dest: Option<&Path>, extra: &[&str]) -> Res<Output> {
     if let Some(dir) = dest {
         cmd.arg("--destination").arg(dir);
     }
-    let map_e = |e: io::Error| {
-        let m = if e.kind() == io::ErrorKind::NotFound {
+    let out = cmd.args(extra).output().map_err(|e| {
+        AdapterError::Start(if e.kind() == io::ErrorKind::NotFound {
             t("chezmoi.err.not_found").into()
         } else {
             e.to_string()
-        };
-        AdapterError::Text(m)
-    };
-    let out = cmd.args(extra).output().map_err(map_e)?;
+        })
+    })?;
     if out.status.success() {
         Ok(out)
     } else {

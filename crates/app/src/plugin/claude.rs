@@ -9,7 +9,7 @@ use crate::i18n::{t, tf};
 use crate::mise::{self, claude as claude_install};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::skill::vercel::read_json;
-use crate::util::{self, canon_or, jarr, jbool, jstr, ok_or};
+use crate::util::{self, canon_or, jarr, jbool, jstr, need, ok_or, ok_t};
 use crate::{app, object::ObjectKey};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -70,13 +70,13 @@ pub(crate) enum Action {
 }
 impl Action {
     pub(crate) fn title(self) -> &'static str {
-        match self {
-            Self::Install => t("claude_plugin.action.install"),
-            Self::Uninstall => t("claude_plugin.action.uninstall"),
-            Self::Enable => t("claude_plugin.action.enable"),
-            Self::Disable => t("claude_plugin.action.disable"),
-            Self::Update => t("claude_plugin.action.update"),
-        }
+        [
+            t("claude_plugin.action.install"),
+            t("claude_plugin.action.uninstall"),
+            t("claude_plugin.action.enable"),
+            t("claude_plugin.action.disable"),
+            t("claude_plugin.action.update"),
+        ][self as usize]
     }
     pub(crate) fn verb(self) -> &'static str {
         ["install", "uninstall", "enable", "disable", "update"][self as usize]
@@ -94,36 +94,33 @@ impl Target {
         let err = |e| claude_install::reason(&e);
         let s = mise::open(None).map_err(err)?;
         let (prog, read_from) = match s.claude() {
-            Ok(Some(i)) => match i.4 {
-                Some(p) => (p, None),
-                None if fb => {
-                    let p = s.installed_claude_program().map_err(err)?;
-                    let path = p.path.clone();
-                    (p, Some(path))
-                }
-                None => return Err(t("claude_plugin.err.no_global_claude").into()),
-            },
-            Ok(None) if fb => {
+            Ok(Some(i)) if i.4.is_some() => (i.4.ok_or_else(String::new)?, None),
+            Ok(_) if fb => {
                 let p = s.installed_claude_program().map_err(err)?;
                 let path = p.path.clone();
                 (p, Some(path))
             }
-            Ok(None) => return Err(t("claude_plugin.err.no_global_claude").into()),
-            Err(e) => {
-                if let Ok(p) = s.installed_claude_program() {
+            Ok(_) => return Err(t("claude_plugin.err.no_global_claude").into()),
+            Err(e) => match s.installed_claude_program() {
+                Ok(p) => {
                     let path = fb.then(|| p.path.clone());
                     (p, path)
-                } else {
-                    return Err(err(e));
                 }
-            }
+                Err(_) => return Err(err(e)),
+            },
         };
         let range = Identity::directory(dir)?;
         let mut env = environment(&cwd.path)?;
-        let val = range.path.as_os_str().to_owned();
-        env.insert("CLAUDE_CONFIG_DIR".into(), val);
-        let ln = Launch::with_env(prog.path, env);
-        Ok(Self(range, cwd, ln, read_from))
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            range.path.as_os_str().to_owned(),
+        );
+        Ok(Self(
+            range,
+            cwd,
+            Launch::with_env(prog.path, env),
+            read_from,
+        ))
     }
     fn cli_json(&self, args: &[&str]) -> Res<Value> {
         let a: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
@@ -136,9 +133,7 @@ impl Target {
             return Ok(r);
         }
         let doc = self.cli_json(&["plugin", "list", "--json"])?;
-        doc.as_array()
-            .cloned()
-            .ok_or_else(|| t("claude_plugin.err.list_not_array").into())
+        need(doc.as_array().cloned(), "claude_plugin.err.list_not_array")
     }
     fn markets(&self) -> Res<Vec<Value>> {
         check_paths(&self.0.path, &self.1.path, "user")?;
@@ -146,9 +141,7 @@ impl Target {
             return Ok(r);
         }
         let doc = self.cli_json(&["plugin", "marketplace", "list", "--json"])?;
-        doc.as_array()
-            .cloned()
-            .ok_or_else(|| t("claude_plugin.err.list_not_array").into())
+        need(doc.as_array().cloned(), "claude_plugin.err.list_not_array")
     }
     fn selected(&self, layer: &str, id: &str) -> Res<Option<Value>> {
         select_plugin(&self.installed(layer)?, &self.1.path, layer, id)
@@ -160,18 +153,23 @@ impl Target {
 fn select_plugin(rows: &[Value], cwd: &Path, layer: &str, id: &str) -> Res<Option<Value>> {
     let mut hit = None;
     for r in rows {
-        if jstr(r, "id") != Some(id) || jstr(r, "scope") != Some(layer) {
+        if jstr(r, "id") != Some(id) {
             continue;
         }
-        if layer != "user"
-            && Path::new(
-                jstr(r, "projectPath").ok_or_else(|| t("claude_plugin.err.missing_worktree"))?,
-            ) != cwd
-        {
+        let sc = need(jstr(r, "scope"), "claude_plugin.err.ambiguous_state")?;
+        if sc != layer {
             continue;
         }
-        let ok = hit.is_none() && jbool(r, "enabled").is_some();
-        ok_or(ok, t("claude_plugin.err.ambiguous_state"))?;
+        if layer != "user" {
+            let pp = need(jstr(r, "projectPath"), "claude_plugin.err.missing_worktree")?;
+            if Path::new(pp) != cwd {
+                continue;
+            }
+        }
+        ok_t(
+            hit.is_none() && jbool(r, "enabled").is_some(),
+            "claude_plugin.err.ambiguous_state",
+        )?;
         hit = Some(r.clone());
     }
     Ok(hit)
@@ -207,48 +205,59 @@ fn check_paths(range: &Path, cwd: &Path, layer: &str) -> Res {
     }
     Ok(())
 }
-fn read_enabled(base: &Path, path: &Path) -> Res<BTreeMap<String, bool>> {
+fn read_enabled(base: &Path, path: &Path) -> Res<BTreeMap<String, Option<bool>>> {
     let Some(doc) = read_json(base, path, 0)? else {
         return Ok(BTreeMap::new());
     };
-    let map = doc.get("enabledPlugins").and_then(Value::as_object);
-    let kv = |(k, v): (&String, &Value)| v.as_bool().map(|b| (k.clone(), b));
-    Ok(map.into_iter().flatten().filter_map(kv).collect())
+    let Some(raw) = doc.get("enabledPlugins") else {
+        return Ok(BTreeMap::new());
+    };
+    let map = need(raw.as_object(), "claude_plugin.err.ambiguous_state")?;
+    Ok(map.iter().map(|(k, v)| (k.clone(), v.as_bool())).collect())
 }
 fn read_installed(range: &Path) -> Res<Option<Vec<Value>>> {
     let Some(doc) = read_json(range, &range.join("plugins/installed_plugins.json"), 0)? else {
         return Ok(None);
     };
-    let ps = doc
-        .get("plugins")
-        .and_then(Value::as_object)
-        .ok_or_else(|| t("claude_plugin.err.missing_plugins"))?;
+    let ps = need(
+        doc.get("plugins").and_then(Value::as_object),
+        "claude_plugin.err.missing_plugins",
+    )?;
     let user_on = read_enabled(range, &range.join("settings.json"))?;
     let mut rows = Vec::new();
     for (id, entries) in ps {
-        for entry in entries
-            .as_array()
-            .ok_or_else(|| t("claude_plugin.err.plugin_record_not_array"))?
-        {
+        for entry in need(
+            entries.as_array(),
+            "claude_plugin.err.plugin_record_not_array",
+        )? {
+            let mut obj = entry.as_object().cloned().unwrap_or_else(Map::new);
+            obj.insert("id".into(), Value::String(id.clone()));
             let Some(sc) = jstr(entry, "scope") else {
+                obj.remove("enabled");
+                rows.push(Value::Object(obj));
                 continue;
             };
             let on = match sc {
-                "user" => user_on.get(id).copied().unwrap_or(false),
+                "user" => user_on.get(id).copied().unwrap_or(Some(false)),
                 "project" | "local" => {
                     let sf = [".claude/settings.local.json", ".claude/settings.json"]
                         [usize::from(sc == "project")];
-                    let dir = jstr(entry, "projectPath").map(Path::new);
-                    let rd = |d: &Path| read_enabled(d, &d.join(sf)).ok();
-                    dir.and_then(rd)
-                        .and_then(|e| e.get(id).copied())
-                        .unwrap_or(false)
+                    match jstr(entry, "projectPath")
+                        .map(Path::new)
+                        .map(|d| read_enabled(d, &d.join(sf)))
+                    {
+                        Some(Ok(m)) => m.get(id).copied().unwrap_or(Some(false)),
+                        Some(Err(_)) => None,
+                        None => Some(false),
+                    }
                 }
-                _ => false,
+                _ => Some(false),
             };
-            let mut obj = entry.as_object().cloned().unwrap_or_else(Map::new);
-            obj.insert("id".into(), Value::String(id.clone()));
-            obj.insert("enabled".into(), Value::Bool(on));
+            if let Some(b) = on {
+                obj.insert("enabled".into(), Value::Bool(b));
+            } else {
+                obj.remove("enabled");
+            }
             rows.push(Value::Object(obj));
         }
     }
@@ -259,10 +268,10 @@ fn read_markets(range: &Path) -> Res<Option<Vec<Value>>> {
         return Ok(None);
     };
     let mut rows = Vec::new();
-    for (name, entry) in doc
-        .as_object()
-        .ok_or_else(|| t("claude_plugin.err.known_markets_not_object"))?
-    {
+    for (name, entry) in need(
+        doc.as_object(),
+        "claude_plugin.err.known_markets_not_object",
+    )? {
         let mut obj = Map::from_iter([("name".into(), Value::String(name.clone()))]);
         if let Some(src) = entry.get("source").and_then(Value::as_object) {
             obj.extend(src.clone());
@@ -275,9 +284,7 @@ fn read_markets(range: &Path) -> Res<Option<Vec<Value>>> {
     Ok(Some(rows))
 }
 fn market_row(r: &Value) -> Res<Mkt> {
-    let name = jstr(r, "name")
-        .ok_or_else(|| t("claude_plugin.err.market_missing_name"))?
-        .into();
+    let name = need(jstr(r, "name"), "claude_plugin.err.market_missing_name")?.into();
     let kind = jstr(r, "source")
         .unwrap_or_else(|| t("claude_plugin.market.native_source"))
         .into();
@@ -431,16 +438,15 @@ pub(crate) fn marketplace(dir: &Path, act: MarketAction<'_>, pv: bool, ctx: Cont
     run().unwrap_or_else(|r| app::stop(&format!("{} · {r}", label(dir))))
 }
 fn check_market(target: &Target, mname: &str) -> Res<PathBuf> {
-    let m = target
-        .market(mname)?
-        .ok_or_else(|| t("claude_plugin.err.market_not_registered"))?;
-    let not_ai = jstr(&m.record, "source") != Some("claudeai");
-    ok_or(not_ai, t("claude_plugin.err.account_market_unverified"))?;
-    let actual = m
-        .actual
-        .as_ref()
-        .ok_or_else(|| t("claude_plugin.err.market_location_unverified"))?;
-    Ok(actual.clone())
+    let m = need(
+        target.market(mname)?,
+        "claude_plugin.err.market_not_registered",
+    )?;
+    ok_t(
+        jstr(&m.record, "source") != Some("claudeai"),
+        "claude_plugin.err.account_market_unverified",
+    )?;
+    need(m.actual, "claude_plugin.err.market_location_unverified")
 }
 pub(crate) fn write(
     dir: &Path,
@@ -472,7 +478,11 @@ pub(crate) fn write(
             if lay == "user" {
                 Ok(row.and_then(|v| jbool(v, "enabled")))
             } else {
-                Ok(read_enabled(base, &settings)?.get(id).copied())
+                match read_enabled(base, &settings)?.get(id).copied() {
+                    Some(Some(b)) => Ok(Some(b)),
+                    Some(None) => Err(t("claude_plugin.err.ambiguous_state").into()),
+                    None => Ok(row.map(|_| false)),
+                }
             }
         };
         let before = tgt.selected(lay, id)?;
@@ -488,18 +498,19 @@ pub(crate) fn write(
         let sc = format!("{} · {lay} · {}", dir.display(), tgt.1.path.display());
         let key = ObjectKey::new(MANAGER, id, &sc);
         let args = ["plugin", act.verb(), "--scope", lay, id].map(str::to_owned);
-        let (rl, md, sd) = (
-            label(dir),
-            mkt.display().to_string(),
-            settings.display().to_string(),
-        );
         let imp = tf(
             "claude_plugin.impact",
-            &[("profile", &rl), ("market", &md), ("settings", &sd)],
+            &[
+                ("profile", &label(dir)),
+                ("market", &mkt.display().to_string()),
+                ("settings", &settings.display().to_string()),
+            ],
         );
-        let env: &[&str] = &["CLAUDE_CONFIG_DIR"];
-        let head = (act.title(), &key, imp.as_str());
-        let op = Operation::new(head, (&tgt.2, &tgt.1.path, &args), (lay != "user", env));
+        let op = Operation::new(
+            (act.title(), &key, imp.as_str()),
+            (&tgt.2, &tgt.1.path, &args),
+            (lay != "user", &["CLAUDE_CONFIG_DIR"]),
+        );
         let verify = || {
             check_paths(dir, &tgt.1.path, lay)?;
             let same = check_market(&tgt, mname)? == mkt && tgt.selected(lay, id)? == before;
@@ -562,19 +573,17 @@ fn parse_values(items: &[Value], filter: Option<(&str, &Path)>) -> Res<Vec<Plugi
         {
             continue;
         }
-        let id = jstr(i, "id")
-            .filter(|x| valid_id(x))
-            .ok_or_else(|| t("claude_plugin.err.missing_full_id"))?;
-        let valid_s = |s: &&str| matches!(*s, "user" | "project" | "local" | "managed");
-        let scope = sc
-            .filter(valid_s)
-            .ok_or_else(|| t("claude_plugin.err.missing_scope"))?;
-        let enabled = jbool(i, "enabled").ok_or_else(|| t("claude_plugin.err.missing_enabled"))?;
+        let id = need(
+            jstr(i, "id").filter(|x| valid_id(x)),
+            "claude_plugin.err.missing_full_id",
+        )?;
+        let ok_s = |s: &&str| matches!(*s, "user" | "project" | "local" | "managed");
+        let scope = need(sc.filter(ok_s), "claude_plugin.err.missing_scope")?;
+        let enabled = need(jbool(i, "enabled"), "claude_plugin.err.missing_enabled")?;
         if !id.ends_with("@builtin") {
-            let (id, scope) = (id.into(), scope.into());
             out.push(Plugin {
-                id,
-                scope,
+                id: id.into(),
+                scope: scope.into(),
                 enabled,
                 candidate: false,
             });

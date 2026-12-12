@@ -14,6 +14,12 @@ type Res<T> = Result<T, String>;
 pub(crate) fn ok_or(ok: bool, msg: &str) -> Res<()> {
     if ok { Ok(()) } else { Err(msg.into()) }
 }
+pub(crate) fn ok_t(ok: bool, key: &'static str) -> Res<()> {
+    if ok { Ok(()) } else { Err(i18n::t(key).into()) }
+}
+pub(crate) fn need<T>(val: Option<T>, key: &'static str) -> Res<T> {
+    val.ok_or_else(|| i18n::t(key).into())
+}
 pub(crate) fn disp(p: &Path) -> String {
     p.display().to_string()
 }
@@ -28,6 +34,13 @@ pub(crate) fn present(p: &Path) -> Res<bool> {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.to_string()),
+    }
+}
+pub(crate) fn read_dir_checked(dir: &Path) -> io::Result<Option<Vec<std::fs::DirEntry>>> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => rd.collect::<io::Result<Vec<_>>>().map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 pub(crate) fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {

@@ -30,11 +30,15 @@ pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs,
     let hit = |s: &BuiltinAgent, t: &str| {
         s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
     };
-    let (name, ver) = match tok.rsplit_once('@') {
-        Some((n, v)) if versioned && !v.is_empty() && agents.iter().any(|s| hit(s, n)) => {
-            (n, Some(v))
+    let (name, ver) = if agents.iter().any(|s| hit(s, tok)) {
+        (tok, None)
+    } else {
+        match tok.rsplit_once('@') {
+            Some((n, v)) if versioned && !v.is_empty() && agents.iter().any(|s| hit(s, n)) => {
+                (n, Some(v))
+            }
+            _ => (tok, None),
         }
-        _ => (tok, None),
     };
     let hits: Vec<_> = agents.iter().filter(|s| hit(s, name)).collect();
     let [spec] = hits.as_slice() else {
@@ -71,7 +75,11 @@ pub(crate) fn resolve_app_target(
     let (Some(tok), Some(rid)) = (raw.id.as_deref(), rec.id.as_deref()) else {
         return Ok(rec);
     };
-    let base = rid.rsplit_once('@').map_or(rid, |(b, _)| b);
+    let base = if managed(rid).is_some() {
+        rid
+    } else {
+        rid.rsplit_once('@').map_or(rid, |(b, _)| b)
+    };
     if tok == base || tok == rid {
         return Ok(rec);
     }
@@ -80,29 +88,40 @@ pub(crate) fn resolve_app_target(
     if nat_any.iter().any(|(s, i)| s.records[*i].key.id == tok) {
         return Ok(raw.clone());
     }
-    let has_mise = super::open(None).is_ok_and(|s| {
-        s.agent_inventory(&[])
-            .is_ok_and(|m| m.get(base).is_some_and(|v| !v.is_empty()))
-            || (base == claude::ID && s.claude().ok().flatten().is_some())
-    });
+    let mise_sc = raw.scope.as_deref().is_none_or(|s| s == "global");
+    let has_mise = if mise_sc && let Some(spec) = managed(base) {
+        match super::open(None) {
+            Ok(s) => {
+                let inst = s.agent_checked(spec).map_err(|e| (4, claude::reason(&e)))?;
+                let cl = base == claude::ID
+                    && s.claude().map_err(|e| (4, claude::reason(&e)))?.is_some();
+                !inst.is_empty() || cl
+            }
+            Err(super::MiseError::NotFound) => false,
+            Err(e) if is_write => return Err((4, claude::reason(&e))),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     if !nat_any.is_empty() {
         if !has_mise {
             return Ok(raw.clone());
         }
-        let mut lines = vec![format!(
+        let mut ls = vec![format!(
             "mise  {rid}  global  --manager mise --id {rid} --scope global"
         )];
         for (s, i) in &nat_any {
-            let r = &s.records[*i];
-            lines.push(format!(
+            let k = &s.records[*i].key;
+            ls.push(format!(
                 "{}  {}  {}  {}",
-                r.key.manager,
-                r.key.id,
-                r.key.scope,
-                r.key.flags()
+                k.manager,
+                k.id,
+                k.scope,
+                k.flags()
             ));
         }
-        return Err((3, tf("app.err.ambiguous", &[("items", &lines.join("\n"))])));
+        return Err((3, tf("app.err.ambiguous", &[("items", &ls.join("\n"))])));
     }
     if is_write && inv.notices.iter().any(|n| n.2) {
         return Err((4, t("app.err.query_incomplete").into()));
@@ -145,26 +164,38 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Option<Installed> {
     Some((version, prog))
 }
 impl Session {
+    pub(crate) fn agent_checked(&self, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
+        let Some(dir) = spec.mise_directory.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let root = self.4.join("installs").join(dir);
+        let rerr = |p: &Path, e: &io::Error| err(super::read_file_msg(p, e));
+        let Some(entries) = crate::util::read_dir_checked(&root).map_err(|e| rerr(&root, &e))?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for e in entries {
+            let p = e.path();
+            p.symlink_metadata().map_err(|err| rerr(&p, &err))?;
+            if let Ok(v) = e.file_name().into_string()
+                && let Some(r) = scan_one(&p, v, &spec.executable)
+            {
+                rows.push(r);
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
+    }
     pub(crate) fn agent_inventory(&self, users: &[UserAgent]) -> Res<Inventory> {
         let (installs, mut inv) = (self.4.join("installs"), Inventory::new());
         for spec in &catalog::builtin().map_err(err)?.agents {
-            let Some(dir) = spec.mise_directory.as_deref() else {
-                continue;
-            };
-            let mut rows = Vec::new();
-            for e in fs::read_dir(installs.join(dir))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                if let Ok(v) = e.file_name().into_string()
-                    && let Some(r) = scan_one(&e.path(), v, &spec.executable)
-                {
-                    rows.push(r);
-                }
+            if spec.mise_directory.is_some() {
+                inv.insert(
+                    spec.id.clone(),
+                    self.agent_checked(spec).unwrap_or_default(),
+                );
             }
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-            inv.insert(spec.id.clone(), rows);
         }
         let um: Vec<_> = users
             .iter()
@@ -225,12 +256,11 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
     };
     let (s, bin, before, vstr) = match (|| -> Res<_> {
         let (s, bin) = (super::open(None)?, claude::Program::at(&find_mise()?)?);
-        let before = s.agent_inventory(&[])?;
-        let known = before.get(&spec.id).map_or(&[][..], Vec::as_slice);
-        let ok =
-            !known.is_empty() && ver.is_none_or(|v| known.iter().filter(|r| r.0 == v).count() == 1);
+        let before = s.agent_checked(spec)?;
+        let ok = !before.is_empty()
+            && ver.is_none_or(|v| before.iter().filter(|r| r.0 == v).count() == 1);
         verified(ok, t("mise_agents.err.target_unverified"))?;
-        let vstr = vers(known);
+        let vstr = vers(&before);
         Ok((s, bin, before, vstr))
     })() {
         Ok(v) => v,
@@ -265,21 +295,17 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
     let check = || {
         let ok = find_mise().is_ok_and(|p| p == s.2)
             && claude::Program::at(&s.2).is_ok_and(|p| p == bin)
-            && s.agent_inventory(&[])
-                .is_ok_and(|a| a.get(&spec.id) == before.get(&spec.id));
+            && s.agent_checked(spec).is_ok_and(|a| a == before);
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let after = s.agent_inventory(&[]).map_err(|e| claude::reason(&e))?;
-        let cur = vers(after.get(&spec.id).map_or(&[][..], Vec::as_slice));
-        Ok((
-            cur != vstr,
-            if cur.is_empty() {
-                t("mise_agents.none").to_owned()
-            } else {
-                cur
-            },
-        ))
+        let cur = vers(&s.agent_checked(spec).map_err(|e| claude::reason(&e))?);
+        let disp = if cur.is_empty() {
+            t("mise_agents.none").to_owned()
+        } else {
+            cur.clone()
+        };
+        Ok((cur != vstr, disp))
     };
     op.exec(preview, check, read)
 }

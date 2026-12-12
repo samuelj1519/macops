@@ -305,3 +305,54 @@ fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
     let zv: serde_json::Value = serde_json::from_str(&stdout(&zjson)).unwrap();
     assert_eq!(zv["executable"], "zcode");
 }
+
+#[test]
+fn round2_regression_user_agent_ambiguity_and_filters() {
+    let env = TestEnv::new("agent-r2-user");
+    // P2 #17: duplicate user agent names in agents.toml return exit 3 (ambiguous), and
+    // `--manager` / `--scope` filters are respected on user agents.
+    let cfg_dir = env.root.join("xdg/config/mo");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let d1 = env.write_exec("user-bin/dup1", "#!/bin/sh\nexit 0\n");
+    let _d2 = env.write_exec("user-bin/dup2", "#!/bin/sh\nexit 0\n");
+    let upath = format!("{}:/usr/bin:/bin", d1.parent().unwrap().display());
+    fs::write(
+        cfg_dir.join("agents.json"),
+        r#"{"schema_version":1,"agents":[{"name":"Dup","executable":"dup1"},{"name":"Dup","executable":"dup2"}]}"#,
+    )
+    .unwrap();
+    let dup = env
+        .mo()
+        .env("PATH", &upath)
+        .args(["agent", "show", "Dup"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dup.status.code(),
+        Some(3),
+        "duplicate user agent must exit 3:\n{}",
+        text(&dup)
+    );
+    let filtered = env
+        .mo()
+        .env("PATH", &upath)
+        .args(["agent", "show", "dup1", "--manager", "homebrew"])
+        .output()
+        .unwrap();
+    assert!(
+        !filtered.status.success(),
+        "mismatched --manager must not match user agent:\n{}",
+        text(&filtered)
+    );
+    let bad_sc = env
+        .mo()
+        .env("PATH", &upath)
+        .args(["agent", "show", "dup1", "--scope", "project"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_sc.status.success(),
+        "mismatched --scope must not match user agent:\n{}",
+        text(&bad_sc)
+    );
+}

@@ -13,26 +13,21 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(test)]
 use std::cell::Cell;
-
 #[cfg(test)]
 thread_local! {
     static TEST_LANG: Cell<Option<Lang>> = const { Cell::new(None) };
 }
-
 const EN_RAW: &str = include_str!("../locales/en.toml");
 const ZH_RAW: &str = include_str!("../locales/zh-CN.toml");
-
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static SOURCE: AtomicU8 = AtomicU8::new(0);
 static EN_MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 static ZH_MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lang {
     En = 0,
     ZhCn = 1,
 }
-
 impl Lang {
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -41,22 +36,10 @@ impl Lang {
             _ => None,
         }
     }
-
     pub(crate) const fn code(self) -> &'static str {
-        match self {
-            Self::En => "en",
-            Self::ZhCn => "zh-CN",
-        }
-    }
-
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::ZhCn,
-            _ => Self::En,
-        }
+        ["en", "zh-CN"][self as usize]
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Default = 0,
@@ -64,27 +47,11 @@ pub(crate) enum Source {
     Env = 2,
     Flag = 3,
 }
-
 impl Source {
     pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Config => "config",
-            Self::Env => "env",
-            Self::Flag => "flag",
-        }
-    }
-
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Config,
-            2 => Self::Env,
-            3 => Self::Flag,
-            _ => Self::Default,
-        }
+        ["default", "config", "env", "flag"][self as usize]
     }
 }
-
 pub(crate) fn init() {
     let flag = scan_lang_flag(std::env::args_os().skip(1));
     let env = std::env::var("MO_LANG").ok();
@@ -93,32 +60,23 @@ pub(crate) fn init() {
     ACTIVE.store(lang as u8, Ordering::Relaxed);
     SOURCE.store(src as u8, Ordering::Relaxed);
 }
-
 pub(crate) fn resolve_with(
     flag: Option<&str>,
     env: Option<&str>,
-    cfg_text: Option<&str>,
+    cfg: Option<&str>,
 ) -> (Lang, Source) {
-    if let Some(l) = flag.and_then(Lang::parse) {
-        return (l, Source::Flag);
+    for (v, s) in [(flag, Source::Flag), (env, Source::Env)] {
+        if let Some(l) = v.and_then(Lang::parse) {
+            return (l, s);
+        }
     }
-    if let Some(l) = env.and_then(Lang::parse) {
-        return (l, Source::Env);
-    }
-    if let Some(l) = cfg_text.and_then(parse_config_lang) {
-        return (l, Source::Config);
-    }
-    (Lang::En, Source::Default)
+    cfg.and_then(parse_config_lang)
+        .map_or((Lang::En, Source::Default), |l| (l, Source::Config))
 }
-
 pub(crate) fn parse_config_lang(raw: &str) -> Option<Lang> {
-    let table: toml::Table = toml::from_str(raw).ok()?;
-    table
-        .get("lang")
-        .and_then(toml::Value::as_str)
-        .and_then(Lang::parse)
+    let doc = toml::from_str::<toml::Table>(raw).ok()?;
+    doc.get("lang")?.as_str().and_then(Lang::parse)
 }
-
 fn scan_lang_flag(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<String> {
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -135,15 +93,13 @@ fn scan_lang_flag(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<
     }
     None
 }
-
 pub(crate) fn current() -> Lang {
     #[cfg(test)]
     if let Some(l) = TEST_LANG.with(Cell::get) {
         return l;
     }
-    Lang::from_u8(ACTIVE.load(Ordering::Relaxed))
+    [Lang::En, Lang::ZhCn][ACTIVE.load(Ordering::Relaxed).min(1) as usize]
 }
-
 #[cfg(test)]
 pub(crate) fn with_test_lang<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<Lang>);
@@ -152,38 +108,29 @@ pub(crate) fn with_test_lang<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
             TEST_LANG.with(|c| c.set(self.0));
         }
     }
-    let prev = TEST_LANG.with(|c| c.replace(Some(lang)));
-    let _guard = Reset(prev);
+    let _guard = Reset(TEST_LANG.with(|c| c.replace(Some(lang))));
     f()
 }
-
 pub(crate) fn source() -> Source {
-    Source::from_u8(SOURCE.load(Ordering::Relaxed))
+    [Source::Default, Source::Config, Source::Env, Source::Flag]
+        [SOURCE.load(Ordering::Relaxed).min(3) as usize]
 }
-
 pub(crate) fn set(lang: Lang) {
     ACTIVE.store(lang as u8, Ordering::Relaxed);
 }
-
 pub(crate) fn is_zh() -> bool {
     current() == Lang::ZhCn
 }
-
 pub(crate) fn config_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        let p = PathBuf::from(xdg);
-        if p.is_absolute() {
-            return Some(p.join("macops").join("config.toml"));
-        }
+    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        && p.is_absolute()
+    {
+        return Some(p.join("macops/config.toml"));
     }
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".config")
-            .join("macops")
-            .join("config.toml")
-    })
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/macops/config.toml"))
 }
-
 fn flatten_table(prefix: &str, table: &toml::Table, out: &mut BTreeMap<String, String>) {
     for (k, v) in table {
         let full = if prefix.is_empty() {
@@ -200,7 +147,6 @@ fn flatten_table(prefix: &str, table: &toml::Table, out: &mut BTreeMap<String, S
         }
     }
 }
-
 pub(crate) fn parse_catalog(raw: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Ok(table) = toml::from_str::<toml::Table>(raw) {
@@ -208,79 +154,61 @@ pub(crate) fn parse_catalog(raw: &str) -> BTreeMap<String, String> {
     }
     out
 }
-
 fn en_map() -> &'static BTreeMap<String, String> {
     EN_MAP.get_or_init(|| parse_catalog(EN_RAW))
 }
-
 fn zh_map() -> &'static BTreeMap<String, String> {
     ZH_MAP.get_or_init(|| parse_catalog(ZH_RAW))
 }
-
 pub(crate) fn t_en(key: &'static str) -> &'static str {
     en_map().get(key).map_or(key, String::as_str)
 }
-
-pub(crate) fn t(key: &'static str) -> &'static str {
-    let primary = match current() {
-        Lang::En => en_map(),
-        Lang::ZhCn => zh_map(),
-    };
-    primary
-        .get(key)
-        .or_else(|| en_map().get(key))
-        .map_or(key, String::as_str)
+pub(crate) fn canonical_label(val: &str) -> &str {
+    if !is_zh() {
+        return val;
+    }
+    zh_map()
+        .iter()
+        .find(|(_, v)| v.as_str() == val)
+        .and_then(|(k, _)| en_map().get(k))
+        .map_or(val, String::as_str)
 }
-
+pub(crate) fn t(key: &'static str) -> &'static str {
+    t_dyn(key).unwrap_or(key)
+}
 pub(crate) fn t_dyn(key: &str) -> Option<&'static str> {
-    let primary = match current() {
-        Lang::En => en_map(),
-        Lang::ZhCn => zh_map(),
+    let primary = if current() == Lang::En {
+        en_map()
+    } else {
+        zh_map()
     };
     primary
         .get(key)
         .or_else(|| en_map().get(key))
         .map(String::as_str)
 }
-
 pub(crate) fn tf(key: &'static str, vars: &[(&str, &str)]) -> String {
-    let mut s = t(key).to_owned();
-    for (name, val) in vars {
-        let pat = format!("{{{name}}}");
-        s = s.replace(&pat, val);
-    }
-    s
+    vars.iter().fold(t(key).to_owned(), |s, (n, v)| {
+        s.replace(&format!("{{{n}}}"), v)
+    })
 }
-
 #[cfg(test)]
 pub(crate) fn raw_catalogs() -> (&'static str, &'static str) {
     (EN_RAW, ZH_RAW)
 }
-
 pub(crate) fn run(lang: Option<&str>, preview: bool) -> io::Result<ExitCode> {
-    match lang {
-        None => show(),
-        Some(raw) => set_config(raw, preview),
-    }
+    lang.map_or_else(show, |raw| set_config(raw, preview))
 }
 
 fn show() -> io::Result<ExitCode> {
-    let lang = current();
-    let src = source();
-    let path = config_path();
-    let path_str = path
-        .as_deref()
-        .map_or_else(String::new, |p| p.display().to_string());
+    let (lang, src, path) = (current(), source(), config_path());
+    let path_str = path.as_deref().map_or_else(String::new, crate::util::disp);
     let exists = path.as_deref().is_some_and(Path::is_file);
     match output_format() {
         OutputFormat::Json => {
-            let v = json!({
-                "lang": lang.code(),
-                "source": src.id(),
-                "config_path": path_str,
-                "config_exists": exists,
-            });
-            writeln!(io::stdout(), "{v}")?;
+            op::emit_json(
+                &json!({"lang": lang.code(), "source": src.id(), "config_path": path_str, "config_exists": exists}),
+            )?;
         }
         OutputFormat::Tsv => {
             writeln!(
@@ -292,17 +220,13 @@ fn show() -> io::Result<ExitCode> {
             )?;
         }
         OutputFormat::Text => {
-            let src_lbl = match src {
-                Source::Default => t("lang.src.default"),
-                Source::Config => t("lang.src.config"),
-                Source::Env => t("lang.src.env"),
-                Source::Flag => t("lang.src.flag"),
-            };
-            let state = if exists {
-                t("lang.state.exists")
-            } else {
-                t("lang.state.missing")
-            };
+            let src_lbl = [
+                t("lang.src.default"),
+                t("lang.src.config"),
+                t("lang.src.env"),
+                t("lang.src.flag"),
+            ][src as usize];
+            let state = [t("lang.state.missing"), t("lang.state.exists")][usize::from(exists)];
             let mut out = io::stdout();
             writeln!(out, "{}  {}", t("lang.field.current"), lang.code())?;
             writeln!(out, "{}  {src_lbl}", t("lang.field.source"))?;
@@ -317,22 +241,13 @@ fn show() -> io::Result<ExitCode> {
     }
     Ok(ExitCode::SUCCESS)
 }
-
 fn check_no_symlink(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(tf(
-            "lang.err.symlink",
-            &[(
-                "path",
-                &output::sanitize(&path.display().to_string(), false),
-            )],
-        ));
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let p = output::sanitize(&crate::util::disp(path), false);
+        return Err(tf("lang.err.symlink", &[("path", &p)]));
     }
     Ok(())
 }
-
 fn is_lang_key_line(trimmed: &str) -> bool {
     let Some((lhs, _)) = trimmed.split_once('=') else {
         return false;
@@ -342,19 +257,12 @@ fn is_lang_key_line(trimmed: &str) -> bool {
         && toml::from_str::<toml::Table>(&format!("{lhs} = 0"))
             .is_ok_and(|t| t.len() == 1 && t.contains_key("lang"))
 }
-
 fn multiline_delim(val: &str) -> Option<&'static str> {
     let v = val.trim_start();
-    for d in ["\"\"\"", "'''"] {
-        if let Some(rest) = v.strip_prefix(d)
-            && !rest.contains(d)
-        {
-            return Some(d);
-        }
-    }
-    None
+    ["\"\"\"", "'''"]
+        .into_iter()
+        .find(|&d| v.strip_prefix(d).is_some_and(|r| !r.contains(d)))
 }
-
 fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
     let entry = format!("lang = \"{}\"", lang.code());
     if !path.exists() {
@@ -399,35 +307,33 @@ fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
 }
 
 fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
+    let fail = |c: u8, m: &str| {
+        op::error(m)?;
+        Ok(ExitCode::from(c))
+    };
     let Some(lang) = Lang::parse(raw) else {
-        op::error(&tf(
-            "lang.err.invalid",
-            &[("value", &output::sanitize(raw, false))],
-        ))?;
-        return Ok(ExitCode::from(2));
+        return fail(
+            2,
+            &tf(
+                "lang.err.invalid",
+                &[("value", &output::sanitize(raw, false))],
+            ),
+        );
     };
-    let Some(path) = config_path() else {
-        op::error(t("lang.err.no_home"))?;
-        return Ok(ExitCode::from(4));
+    let Some((path, parent)) =
+        config_path().and_then(|p| p.parent().map(|d| (p.clone(), d.to_path_buf())))
+    else {
+        return fail(4, t("lang.err.no_home"));
     };
-    let Some(parent) = path.parent() else {
-        op::error(t("lang.err.no_home"))?;
-        return Ok(ExitCode::from(4));
-    };
-    if let Err(m) = check_no_symlink(parent).and_then(|()| check_no_symlink(&path)) {
-        op::error(&m)?;
-        return Ok(ExitCode::from(4));
-    }
-    let content = match build_config_content(&path, lang) {
+    let content = match check_no_symlink(&parent)
+        .and_then(|()| check_no_symlink(&path))
+        .and_then(|()| build_config_content(&path, lang))
+    {
         Ok(c) => c,
-        Err(m) => {
-            op::error(&m)?;
-            return Ok(ExitCode::from(4));
-        }
+        Err(m) => return fail(4, &m),
     };
-    let preview = crate::cli::preview_only(preview);
     let disp = output::sanitize(&path.display().to_string(), false);
-    if preview {
+    if crate::cli::preview_only(preview) {
         if output_format() == OutputFormat::Json {
             let doc = json!({ "action": "lang_set", "preview": true, "path": disp, "lang": lang.code(), "content": content });
             return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
@@ -440,7 +346,7 @@ fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
         write!(io::stdout(), "{content}")?;
         return Ok(ExitCode::SUCCESS);
     }
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(&parent)?;
     let tmp = parent.join(format!(".config.toml.{}.tmp", std::process::id()));
     fs::write(&tmp, &content)?;
     fs::rename(&tmp, &path)?;

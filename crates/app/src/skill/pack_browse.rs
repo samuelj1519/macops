@@ -1,6 +1,6 @@
 //! Skill pack listing, detail output, and interactive TTY browser (`mo pack`).
 
-use super::pack::{change, pack_groups, res_scopes};
+use super::pack::{change, pack_groups};
 use super::vercel::source_id;
 use super::{Ctx, Io, Res, Scope, Skill, invocation, open_skill};
 use crate::cli::{self, ObjectArgs};
@@ -45,29 +45,33 @@ pub(super) fn finish_remove(
     }
     code
 }
+const PACK_COLS: [&str; 4] = [
+    "cap_skills.col_source",
+    "cap_skills.col_manager",
+    "cap_skills.col_scope",
+    "cap_skills.col_skill_count",
+];
 pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) -> Res<Io> {
     let empty = ObjectArgs::default();
     let tgt = target.unwrap_or(&empty);
     let ok = (!show || tgt.id.is_some()) && tgt.id.as_deref().is_none_or(source_id);
     ok_or(ok, i18n::t("cap_skills.err_pack_source_format"))?;
-    let scopes = res_scopes(tgt.scope.as_deref(), ctx)?;
+    let (scopes, scope_notices) = super::pack::res_scopes_checked(tgt.scope.as_deref(), ctx)?;
     if !show && tty() {
         return Ok(browse_packs(tgt, &scopes, ctx));
     }
-    let (groups, notices) = pack_groups(&scopes, tgt.manager.as_deref(), tgt.id.as_deref())?;
+    let (groups, mut notices) = pack_groups(&scopes, tgt.manager.as_deref(), tgt.id.as_deref())?;
+    notices.extend(scope_notices);
     Ok((|| {
+        for n in &notices {
+            operation::warning(n)?;
+        }
         if !show && !tty() {
             let one = |((s, m, d), v): (&(String, &str, PathBuf), &Vec<Skill>)| {
                 vec![s.clone(), (*m).into(), disp(d), v.len().to_string()]
             };
             let tbl: Vec<_> = groups.iter().map(one).collect();
-            let hdr = [
-                "cap_skills.col_source",
-                "cap_skills.col_manager",
-                "cap_skills.col_scope",
-                "cap_skills.col_skill_count",
-            ];
-            if cli::output_format().emit_keys(&hdr, &tbl)? {
+            if cli::output_format().emit_keys(&PACK_COLS, &tbl)? {
                 return Ok(ExitCode::SUCCESS);
             }
         }
@@ -80,28 +84,25 @@ pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) 
             let items: Vec<_> = groups
                 .iter()
                 .map(|((s, m, d), ms)| {
-                    serde_json::json!({
-                        "source": s, "manager": m, "scope": disp(d),
-                        "members": ms.iter().map(|r| serde_json::json!({
-                            "name": r.0, "version": r.3, "path": disp(&r.4)
-                        })).collect::<Vec<_>>(),
-                    })
+                    let mems: Vec<_> = ms
+                        .iter()
+                        .map(|r| serde_json::json!({"name": r.0, "version": r.3, "path": disp(&r.4)}))
+                        .collect();
+                    serde_json::json!({"source": s, "manager": m, "scope": disp(d), "members": mems})
                 })
                 .collect();
             return operation::emit_json(&serde_json::Value::Array(items))
                 .map(|()| ExitCode::SUCCESS);
         }
         for ((s, m, d), ms) in &groups {
-            let line = i18n::tf(
-                "cap_skills.pack_summary_line",
-                &[
-                    ("source", s),
-                    ("manager", m),
-                    ("dir", &d.display().to_string()),
-                    ("count", &ms.len().to_string()),
-                ],
-            );
-            dispatch::print(&line)?;
+            let (ds, cnt) = (disp(d), ms.len().to_string());
+            let vs = [
+                ("source", s.as_str()),
+                ("manager", *m),
+                ("dir", &ds),
+                ("count", &cnt),
+            ];
+            dispatch::print(&i18n::tf("cap_skills.pack_summary_line", &vs))?;
             if show {
                 ms.iter().try_for_each(|r| dispatch::print(&r.line()))?;
             }
@@ -109,7 +110,6 @@ pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) 
         Ok(ExitCode::SUCCESS)
     })())
 }
-
 fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
     let home = match dispatch::home() {
         Ok(h) => h.path,
@@ -123,26 +123,19 @@ fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
         vec![s.clone(), (*m).into(), disp(d), v.len().to_string()]
     };
     let open = |((src, mgr, dir), ms): &((String, &str, PathBuf), Vec<Skill>)| {
-        let pairs: Vec<_> = ms
-            .iter()
-            .map(|r| {
-                (
-                    r.0.clone(),
-                    if r.3 == "—" {
-                        String::new()
-                    } else {
-                        r.3.clone()
-                    },
-                )
-            })
-            .collect();
-        let (meta, w) = (
-            i18n::tf(
-                "cap_skills.pack_meta",
-                &[("manager", mgr), ("count", &ms.len().to_string())],
-            ),
-            presentation::table_width(),
-        );
+        let pair = |r: &Skill| {
+            (
+                r.0.clone(),
+                if r.3 == "—" {
+                    String::new()
+                } else {
+                    r.3.clone()
+                },
+            )
+        };
+        let pairs: Vec<_> = ms.iter().map(pair).collect();
+        let (cnt, w) = (ms.len().to_string(), presentation::table_width());
+        let meta = i18n::tf("cap_skills.pack_meta", &[("manager", mgr), ("count", &cnt)]);
         let notes = presentation::aligned_members(&disp(dir), &meta, &pairs, w);
         let acts = [
             ActionItem::new(i18n::t("cap_skills.act_upgrade_pack")).key('u'),
@@ -164,10 +157,8 @@ fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
                 }
                 2 => {
                     let rs: Vec<_> = ms.iter().collect();
-                    picker::message(
-                        i18n::t("cap_skills.title_agent_matrix"),
-                        &invocation::matrix(&rs, &home, w),
-                    )?;
+                    let ttl = i18n::t("cap_skills.title_agent_matrix");
+                    picker::message(ttl, &invocation::matrix(&rs, &home, w))?;
                 }
                 3 => {
                     let rs: Vec<_> = ms.iter().map(|r| vec![r.0.clone(), r.3.clone()]).collect();
@@ -186,19 +177,8 @@ fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
         }
         Ok(Flow::Stay)
     };
-    let hdr = [
-        i18n::t("cap_skills.col_source"),
-        i18n::t("cap_skills.col_manager"),
-        i18n::t("cap_skills.col_scope"),
-        i18n::t("cap_skills.col_skill_count"),
-    ];
-    picker::browse_table(
-        i18n::t("cap_skills.title_packs"),
-        &hdr,
-        false,
-        load,
-        cell,
-        open,
-    )?;
+    let hdr = PACK_COLS.map(i18n::t);
+    let ttl = i18n::t("cap_skills.title_packs");
+    picker::browse_table(ttl, &hdr, false, load, cell, open)?;
     Ok(ExitCode::SUCCESS)
 }

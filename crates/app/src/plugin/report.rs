@@ -40,31 +40,22 @@ fn yn(v: Option<bool>) -> &'static str {
 pub(crate) fn print_detail(dir: &Path, layer: &str, id: &str, ctx: Context<'_>) -> io::Result<()> {
     let r = detail_report(dir, layer, id, ctx).0;
     if crate::cli::output_format() == crate::terminal::operation::OutputFormat::Json {
-        return crate::terminal::operation::emit_json(&serde_json::json!({
-            "host": "claude",
-            "label": r.0,
-            "layer": layer,
-            "id": id,
-            "installed": r.1,
-            "enabled": r.2,
-            "settings": r.3,
-            "market": r.4,
-            "evidence": r.5,
-        }));
+        let doc = serde_json::json!({
+            "host": "claude", "label": r.0, "layer": layer, "id": id,
+            "installed": r.1, "enabled": r.2, "settings": r.3, "market": r.4, "evidence": r.5,
+        });
+        return crate::terminal::operation::emit_json(&doc);
     }
-    let line = tf(
-        "claude_drift.plugin_line",
-        &[
-            ("label", &r.0),
-            ("layer", layer),
-            ("id", id),
-            ("installed", yn(r.1)),
-            ("enabled", yn(r.2)),
-            ("settings", &r.3),
-            ("market", &r.4),
-        ],
-    );
-    dispatch::print(&line)?;
+    let vars = [
+        ("label", r.0.as_str()),
+        ("layer", layer),
+        ("id", id),
+        ("installed", yn(r.1)),
+        ("enabled", yn(r.2)),
+        ("settings", &r.3),
+        ("market", &r.4),
+    ];
+    dispatch::print(&tf("claude_drift.plugin_line", &vars))?;
     r.5.iter().try_for_each(|ev| dispatch::print(ev))
 }
 pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -> PluginReport {
@@ -115,36 +106,33 @@ pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -
             ev.push(t("claude_drift.member_location_unverified").into());
         } else if Identity::directory(&inst.join("skills")).is_ok() {
             let host = id.split_once('@').map_or("", |(h, _)| h);
-            for e in fs::read_dir(inst.join("skills"))
+            let rd = fs::read_dir(inst.join("skills"))
                 .into_iter()
                 .flatten()
-                .flatten()
-            {
+                .flatten();
+            for e in rd {
                 let sk = e.path().join("SKILL.md");
                 if sk.symlink_metadata().is_ok_and(|m| m.is_file())
                     && Identity::at(&sk).is_ok()
                     && let Ok(mem) = e.file_name().into_string()
                 {
-                    let sk_disp = sk.display().to_string();
-                    ev.push(tf(
-                        "claude_drift.plugin_skill_line",
-                        &[
-                            ("label", &lbl),
-                            ("layer", lay),
-                            ("host", host),
-                            ("member", &mem),
-                            ("path", &sk_disp),
-                        ],
-                    ));
+                    let sk_d = disp(&sk);
+                    let vs = [
+                        ("label", lbl.as_str()),
+                        ("layer", lay),
+                        ("host", host),
+                        ("member", &mem),
+                        ("path", &sk_d),
+                    ];
+                    ev.push(tf("claude_drift.plugin_skill_line", &vs));
                 }
             }
         }
     }
-    let (sf, ins) = (
-        sf_p.as_deref()
-            .map_or_else(|| t("claude_drift.unverified").into(), disp),
-        plug.as_ref().ok().map(Option::is_some),
-    );
+    let sf = sf_p
+        .as_deref()
+        .map_or_else(|| t("claude_drift.unverified").into(), disp);
+    let ins = plug.as_ref().ok().map(Option::is_some);
     PluginReport(DetailRow(lbl, ins, enabled, sf, mp, ev))
 }
 fn detail_market_path(mkt: &Result<Option<Market>, String>, owner: &Path) -> String {

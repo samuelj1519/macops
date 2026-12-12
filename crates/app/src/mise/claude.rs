@@ -265,21 +265,18 @@ pub(crate) fn run(action: Action<'_>, sel: &ObjectArgs, preview: bool) -> io::Re
         let mo = format!("mo config re-add {}", util::quote(&util::disp(cfg)));
         let nat = chezmoi::preview_line(&chezmoi::write_args("re-add", Path::new(&key.scope), cfg));
         let text = || {
-            writeln!(
-                io::stdout(),
-                "{}",
-                tf(
-                    "claude_install.hint.readd_line",
-                    &[("mo", &mo), ("nat", &nat)],
-                )
-            )
+            let line = tf(
+                "claude_install.hint.readd_line",
+                &[("mo", &mo), ("nat", &nat)],
+            );
+            writeln!(io::stdout(), "{line}")
         };
         operation::suggestion(t("claude_install.hint.readd_title"), None, &mo, &nat, text)?;
     }
     Ok(code)
 }
 fn clean_diff(p: &Path) -> Result<ObjectKey, String> {
-    let dp = p.display().to_string();
+    let dp = util::disp(p);
     match chezmoi::strict_file_diff(p) {
         Ok((k, diff)) if diff.is_empty() => Ok(k),
         Ok(_) => Err(tf("claude_install.err.chezmoi_dirty", &[("path", &dp)])),
@@ -296,22 +293,20 @@ pub(crate) fn description(f: &ClaudeInstall) -> String {
     let st = match &f.4 {
         Some(p) => tf(
             "claude_install.desc.installed",
-            &[("version", &f.3), ("path", &p.path.display().to_string())],
+            &[("version", &f.3), ("path", &util::disp(&p.path))],
         ),
         None => t("claude_install.desc.declared_only").to_owned(),
     };
-    let (k, cfg) = (&f.0, f.1.display().to_string());
-    tf(
-        "claude_install.desc.summary",
-        &[
-            ("manager", &k.manager),
-            ("id", &k.id),
-            ("scope", &k.scope),
-            ("request", &f.2),
-            ("status", &st),
-            ("config", &cfg),
-        ],
-    )
+    let (k, cfg) = (&f.0, util::disp(&f.1));
+    let vs = [
+        ("manager", k.manager.as_str()),
+        ("id", &k.id),
+        ("scope", &k.scope),
+        ("request", &f.2),
+        ("status", &st),
+        ("config", &cfg),
+    ];
+    tf("claude_install.desc.summary", &vs)
 }
 pub(crate) fn print(facts: Option<&ClaudeInstall>) -> io::Result<()> {
     let line = facts.map_or_else(
@@ -323,13 +318,13 @@ pub(crate) fn print(facts: Option<&ClaudeInstall>) -> io::Result<()> {
 pub(crate) fn reason(e: &MiseError) -> String {
     match e {
         MiseError::Text(m) => m.clone(),
-        MiseError::Native(o) => tf(
-            "claude_install.err.mise_exit",
-            &[
-                ("status", &o.status.to_string()),
-                ("stderr", String::from_utf8_lossy(&o.stderr).trim()),
-            ],
-        ),
+        MiseError::Native(o) => {
+            let (st, se) = (o.status.to_string(), String::from_utf8_lossy(&o.stderr));
+            tf(
+                "claude_install.err.mise_exit",
+                &[("status", &st), ("stderr", se.trim())],
+            )
+        }
         MiseError::NotFound => t("claude_install.err.mise_not_found").to_owned(),
         MiseError::Start(x) => x.to_string(),
     }

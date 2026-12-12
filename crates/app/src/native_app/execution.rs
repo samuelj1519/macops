@@ -58,6 +58,7 @@ impl Launch {
             .args(args);
         c
     }
+    #[cfg(test)]
     pub(crate) fn line(&self, args: &[String]) -> String {
         let parts: Vec<_> = self.leading.iter().chain(args).cloned().collect();
         util::command_line(&self.program, &parts)

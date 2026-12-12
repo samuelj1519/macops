@@ -10,7 +10,7 @@ use crate::terminal::presentation::{PanelLine as Pl, tty};
 use crate::terminal::{self, operation};
 use crate::{app, util};
 use std::io::{self, IsTerminal as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::process::{Command, ExitCode, Stdio};
 use std::{cell::Cell, collections::BTreeMap, env, ffi::OsString, fs, path::Path};
 
@@ -177,19 +177,18 @@ fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
     let run_v = |tool, cmd: &mut Command, title| -> io::Result<()> {
         operation::native(tool)?;
         if let Err(err) = terminal::handoff(cmd, true) {
-            return picker::message(
-                title,
-                &[tf(
-                    "config.err.view_failed",
-                    &[("title", title), ("err", &format!("{err:?}"))],
-                )],
+            let m = tf(
+                "config.err.view_failed",
+                &[("title", title), ("err", &format!("{err:?}"))],
             );
+            return picker::message(title, &[m]);
         }
         operation::end_native_view()
     };
     if !diff && e.4 == Kind::Dir {
-        let dir = fs::symlink_metadata(&e.0).is_ok_and(|m| m.is_dir());
-        if !dir || chezmoi::link_inside(e.scope(), &e.0) {
+        let ok = fs::symlink_metadata(&e.0).is_ok_and(|m| m.is_dir())
+            && !chezmoi::link_inside(e.scope(), &e.0);
+        if !ok {
             return picker::message(
                 t("config.title.view_dir"),
                 &[t("config.err.dir_changed").into()],
@@ -203,10 +202,8 @@ fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
     let mut local = match chezmoi::local_file(e) {
         Ok(file) => file,
         Err(err) => {
-            return picker::message(
-                title,
-                &[tf("config.err.open_local", &[("err", &err.to_string())])],
-            );
+            let m = tf("config.err.open_local", &[("err", &err.to_string())]);
+            return picker::message(title, &[m]);
         }
     };
     if !diff {
@@ -223,17 +220,16 @@ fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
     let res = (|| -> io::Result<()> {
         let mut opt = fs::OpenOptions::new();
         opt.write(true).create_new(true).mode(0o600);
-        let (local_name, managed_name) =
-            (t("config.diff.local_name"), t("config.diff.managed_name"));
-        io::copy(&mut local, &mut opt.open(dir.join(local_name))?)?;
-        opt.open(dir.join(managed_name))?.write_all(&desired)?;
+        let (ln, mn) = (t("config.diff.local_name"), t("config.diff.managed_name"));
+        io::copy(&mut local, &mut opt.open(dir.join(ln))?)?;
+        opt.open(dir.join(mn))?.write_all(&desired)?;
         let mut vim = Command::new("/usr/bin/vim");
         let tail = [
             "--cmd",
             "set encoding=utf-8 nomodeline shortmess+=F",
             "--",
-            local_name,
-            managed_name,
+            ln,
+            mn,
         ];
         vim.current_dir(&dir)
             .args("-d -O -R -M -n -i NONE -u NONE".split(' '))
@@ -284,6 +280,31 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
     }
     perform(&ses, verb, &entry, preview)
 }
+type FileSnap = Option<(Vec<u8>, u32)>;
+fn file_snap(p: &Path) -> Result<FileSnap, String> {
+    match fs::symlink_metadata(p) {
+        Err(x) if x.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(x) => Err(format!("{} · {x}", util::disp(p))),
+        Ok(m) if m.is_file() => Ok(Some((
+            fs::read(p).map_err(|x| format!("{} · {x}", util::disp(p)))?,
+            m.mode() & 0o7777,
+        ))),
+        Ok(m) => Ok(Some((Vec::new(), m.mode() & 0o7777))),
+    }
+}
+fn dir_snaps(s: &Session, dir: &Path) -> Result<Vec<(std::path::PathBuf, FileSnap)>, String> {
+    let mut out = Vec::new();
+    for m in s.list(false).map_err(|x| chezmoi::error_reason(&x))? {
+        if m.4 == Kind::File && m.0.starts_with(dir) {
+            let full = s
+                .open_path(&util::disp(&m.0))
+                .map_err(|x| chezmoi::error_reason(&x))?;
+            let src = full.first().and_then(|x| x.9.as_deref());
+            out.push((m.0, src.map(file_snap).transpose()?.flatten()));
+        }
+    }
+    Ok(out)
+}
 fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<ExitCode> {
     if !verb.writes() {
         return match ses.decorate(e).and_then(|x| render_detail(ses, &x)) {
@@ -302,18 +323,37 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         env_m.insert(OsString::from("EDITOR"), OsString::from("/usr/bin/vim"));
     }
     let launch = Launch::with_env("chezmoi", env_m);
-    let head = (action, &e.2, t("config.impact.single_file"));
+    let imp = if e.4 == Kind::Dir {
+        t("config.impact.directory")
+    } else {
+        t("config.impact.single_file")
+    };
     let ek: &[&str] = if vim { &["EDITOR"] } else { &[] };
-    let op = Operation::new(head, (&launch, e.scope(), &args), (false, ek));
+    let op = Operation::new(
+        (action, &e.2, imp),
+        (&launch, e.scope(), &args),
+        (false, ek),
+    );
     let check = || match chezmoi::verify_before_write(e) {
         Ok(true) => Ok(()),
         Ok(false) => Err(t("config.err.plan_stale").into()),
         Err(err) => Err(chezmoi::error_reason(&err)),
     };
-    let need_apply = Cell::new(false);
-    let before_local = fs::read(&e.0).ok();
-    let before_src = e.9.as_ref().and_then(|p| fs::read(p).ok());
-    let before_diff = e.3;
+    let pv_only = cli::preview_only(preview);
+    let snap_f = !pv_only && e.4 == Kind::File;
+    let before_local = if snap_f { file_snap(&e.0) } else { Ok(None) };
+    let before_src = if snap_f {
+        e.9.as_deref()
+            .map(file_snap)
+            .transpose()
+            .map(Option::flatten)
+    } else {
+        Ok(None)
+    };
+    let before_dir = (!pv_only && e.4 == Kind::Dir && verb == Verb::ReAdd)
+        .then(|| dir_snaps(ses, &e.0).ok())
+        .flatten();
+    let (need_apply, before_diff) = (Cell::new(false), e.3);
     let read = || -> Result<(bool, String), String> {
         let er = |x| chezmoi::error_reason(&x);
         let open = Session::open().and_then(|s| Ok((s.open_path(&util::disp(&e.0))?, s)));
@@ -334,11 +374,16 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         let cur = s.decorate(fresh).map_err(er)?;
         need_apply.set(cur.3.suggests_apply());
         let lbl = format!("{disp} · {}", cur.3.label());
-        let changed = if verb == Verb::Apply {
-            fs::read(&e.0).ok() != before_local
+        let changed = if e.4 == Kind::Dir && verb == Verb::ReAdd {
+            let before = before_dir
+                .as_ref()
+                .ok_or_else(|| t("config.err.plan_stale").to_owned())?;
+            dir_snaps(&s, &e.0)? != *before
+        } else if verb == Verb::Apply {
+            file_snap(&e.0)? != before_local.as_ref().map_err(Clone::clone)?.clone()
         } else {
-            let after_src = fresh.9.as_ref().and_then(|p| fs::read(p).ok());
-            after_src != before_src
+            let after_src = fresh.9.as_deref().map(file_snap).transpose()?.flatten();
+            after_src != before_src.as_ref().map_err(Clone::clone)?.clone()
                 || (cur.3 != DiffState::Pending
                     && before_diff != DiffState::Pending
                     && cur.3 != before_diff)
@@ -347,21 +392,24 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
     };
     let (code, _) = op.run_plan(preview, check, Some(&read))?;
     if code == ExitCode::SUCCESS && need_apply.get() {
-        let cmd = chezmoi::preview_line(&chezmoi::write_args("apply", e.scope(), &e.0));
-        let tgt =
-            e.1.strip_prefix("~/")
-                .map_or_else(|| util::quote(&e.1), |r| format!("~/{}", util::quote(r)));
-        let mo = format!("mo config apply {tgt}");
-        let plain = || {
-            writeln!(
-                io::stdout(),
-                "{}",
-                tf("config.next.plain", &[("mo", &mo), ("cmd", &cmd)])
-            )
-        };
-        operation::suggestion(t("config.next.title"), None, &mo, &cmd, plain)?;
+        suggest_apply(e)?;
     }
     Ok(code)
+}
+fn suggest_apply(e: &Entry) -> io::Result<()> {
+    let cmd = chezmoi::preview_line(&chezmoi::write_args("apply", e.scope(), &e.0));
+    let tgt =
+        e.1.strip_prefix("~/")
+            .map_or_else(|| util::quote(&e.1), |r| format!("~/{}", util::quote(r)));
+    let mo = format!("mo config apply {tgt}");
+    let plain = || {
+        writeln!(
+            io::stdout(),
+            "{}",
+            tf("config.next.plain", &[("mo", &mo), ("cmd", &cmd)])
+        )
+    };
+    operation::suggestion(t("config.next.title"), None, &mo, &cmd, plain)
 }
 fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
     let ok = e.5 && e.4 == Kind::File && !e.7 && !e.6;
@@ -442,6 +490,7 @@ fn adapt(err: &AdapterError) -> io::Result<ExitCode> {
         AdapterError::Failed(o) => {
             operation::query_output("chezmoi", o).map(|()| util::exit_code(o.status))
         }
+        AdapterError::Start(m) => app::stop_code(6, m),
         e @ AdapterError::Text(_) => app::stop_code(4, &chezmoi::error_reason(e)),
     }
 }

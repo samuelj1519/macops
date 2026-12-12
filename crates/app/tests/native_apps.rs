@@ -518,4 +518,140 @@ fn review_regressions_bare_node_mise_eacces_and_global_caller() {
         "unreadable installs dir must not claim Installation removed:\n{}",
         text(&eacces)
     );
+    // P2 #14: post-write mise readback failure must NOT claim "No write executed".
+    assert!(
+        !stderr(&eacces).contains("No write executed"),
+        "readback failure after write must not say No write executed:\n{}",
+        text(&eacces)
+    );
+}
+
+#[test]
+fn round2_regressions_cross_manager_node_dsh_and_three_manager_codex() {
+    let env = TestEnv::new("apps-r2-cross");
+    let (brew_prefix, node_prefix, marker, base_path) = seed_brew_and_node_stubs(&env);
+    env.write_exec("node/bin/pnpm", "#!/bin/sh\nexit 0\n");
+    seed_formula(&brew_prefix, "homebrew/core", "node", "22.14.0");
+    seed_formula(&brew_prefix, "homebrew/core", "dsh", "0.5.0");
+    seed_formula(&brew_prefix, "homebrew/core", "codex", "0.20.0");
+    seed_npm_pkg(&node_prefix, "codex", "0.20.0");
+    let (mise_data, mise_log) = seed_fake_mise_node_and_codex(&env);
+    env.write_exec(
+        "xdg/data/mise/installs/npm-deepseek-ai-dsh/0.5.0/bin/dsh",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let path = format!("{}:{base_path}", env.bin.display());
+    let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+
+    // P1 #1: Homebrew + mise Node -> bare `app uninstall --id node` exits 3 (ambiguous), 0 writes.
+    let node_amb = run(&["app", "uninstall", "--id", "node"]);
+    assert_eq!(node_amb.status.code(), Some(3), "{}", text(&node_amb));
+    assert!(!marker.exists() && !mise_log.exists());
+    let node_brew = run(&[
+        "app",
+        "uninstall",
+        "--manager",
+        "homebrew",
+        "--id",
+        "node",
+        "--preview",
+    ]);
+    assert!(
+        node_brew.status.success() && stdout(&node_brew).contains("brew uninstall"),
+        "{}",
+        text(&node_brew)
+    );
+
+    // P1 #2: mise `npm:@deepseek-ai/dsh` + Homebrew `dsh` -> bare `app upgrade --id dsh` exits 3;
+    // explicit `--id npm:@deepseek-ai/dsh --preview` targets mise.
+    let dsh_amb = run(&["app", "upgrade", "--id", "dsh"]);
+    assert_eq!(dsh_amb.status.code(), Some(3), "{}", text(&dsh_amb));
+    let dsh_mise = run(&[
+        "app",
+        "upgrade",
+        "--id",
+        "npm:@deepseek-ai/dsh",
+        "--preview",
+    ]);
+    assert!(
+        dsh_mise.status.success() && stdout(&dsh_mise).contains("mise"),
+        "{}",
+        text(&dsh_mise)
+    );
+
+    // P2 #18: 3-manager (npm + brew + mise) exact ID `codex` picks npm; explicit Cellar `--scope` skips mise.
+    let npm_pick = run(&["app", "upgrade", "--id", "codex", "--preview"]);
+    assert!(
+        npm_pick.status.success() && stdout(&npm_pick).contains("update -g --prefix"),
+        "{}",
+        text(&npm_pick)
+    );
+    let cellar = brew_prefix.join("Cellar").display().to_string();
+    let brew_sc = run(&[
+        "app",
+        "upgrade",
+        "--id",
+        "codex",
+        "--scope",
+        &cellar,
+        "--preview",
+    ]);
+    assert!(
+        brew_sc.status.success() && stdout(&brew_sc).contains("brew upgrade"),
+        "{}",
+        text(&brew_sc)
+    );
+
+    // P1 #3: chmod 000 on mise `installs/aqua-openai-codex` stops `app upgrade --id codex` (0 brew writes).
+    fs::remove_dir_all(node_prefix.join("lib/node_modules/codex")).unwrap();
+    let codex_dir = mise_data.join("installs/aqua-openai-codex");
+    fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = run(&["app", "upgrade", "--id", "codex"]);
+    fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(blocked.status.code(), Some(4), "{}", text(&blocked));
+    assert!(
+        !marker.exists(),
+        "unreadable mise agent dir must not fall through to brew"
+    );
+}
+
+#[test]
+fn round2_regressions_app_claude_json_and_mise_raw_scope() {
+    let env = TestEnv::new("apps-r2-json");
+    let (_, _, _, base_path) = seed_brew_and_node_stubs(&env);
+    let _ = seed_fake_mise_node_and_codex(&env);
+    let path = format!("{}:{base_path}", env.bin.display());
+    let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+
+    // P2 #10: `app show claude --json` emits valid JSON.
+    let cl = run(&["app", "show", "claude", "--json"]);
+    assert!(cl.status.success(), "{}", text(&cl));
+    let cv: serde_json::Value = serde_json::from_str(&stdout(&cl)).unwrap();
+    assert_eq!(cv["id"], "aqua:anthropics/claude-code");
+
+    // P2 #11: `app ls --manager mise --json` emits raw `Scope` that round-trips to `--scope`.
+    let ls = run(&["app", "ls", "--manager", "mise", "--json"]);
+    assert!(ls.status.success(), "{}", text(&ls));
+    let arr: serde_json::Value = serde_json::from_str(&stdout(&ls)).unwrap();
+    let raw_scope = arr[0]["Scope"].as_str().unwrap();
+    assert!(
+        !raw_scope.starts_with("Install path ") && !raw_scope.starts_with("Global "),
+        "mise JSON Scope must be raw path/scope, got: {raw_scope}"
+    );
+    let show = run(&[
+        "app",
+        "show",
+        "--manager",
+        "mise",
+        "--id",
+        arr[0]["ID"].as_str().unwrap(),
+        "--scope",
+        raw_scope,
+        "--json",
+    ]);
+    assert!(
+        show.status.success(),
+        "round-trip --scope must succeed:\n{}",
+        text(&show)
+    );
 }

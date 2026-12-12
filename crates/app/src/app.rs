@@ -25,9 +25,6 @@ const COLS: [&str; 6] = [
     "app.col.id",
 ];
 const OUT_KEYS: [&str; 4] = [COLS[1], COLS[5], COLS[4], COLS[3]];
-fn cols() -> [&'static str; 6] {
-    COLS.map(t)
-}
 type Opt<'a> = Option<&'a str>;
 type IoCode = io::Result<ExitCode>;
 type ClaudeRes = Result<Option<Arc<mise::claude::ClaudeInstall>>, MiseError>;
@@ -80,27 +77,23 @@ impl Item {
                     t("app.status.active"),
                     t("app.status.active"),
                 ][i];
-                let sc = format!("{} {}", r.2.label(), key.scope);
-                ("Node", &r.1, st, sc)
+                ("Node", &r.1, st, format!("{} {}", r.2.label(), key.scope))
             }
             Self::Inst(i, ok) => {
                 ex = (!*ok).then(|| t("app.note.mise_unverified").into());
                 let st =
                     [t("app.status.installed_only"), t("app.status.installed")][usize::from(*ok)];
-                let sc = tf(
-                    "app.scope.install",
-                    &[("path", &i.canonical.display().to_string())],
-                );
+                let sc = tf("app.scope.install", &[("path", &disp(&i.canonical))]);
                 ("Node", &i.version, st, sc)
             }
             Self::Nat(s, idx) => {
                 let (rec, lim) = (&s.records[*idx], s.listing_limit(*idx));
                 ex = lim.map(str::to_owned);
                 let grp = rec.group.as_deref().and_then(Path::file_name);
-                let fb = || key.scope.clone();
-                let sc = grp.map_or_else(fb, |x| {
-                    tf("app.scope.group", &[("name", &x.to_string_lossy())])
-                });
+                let sc = grp.map_or_else(
+                    || key.scope.clone(),
+                    |x| tf("app.scope.group", &[("name", &x.to_string_lossy())]),
+                );
                 let st = [t("app.status.installed"), t("app.status.view_only")]
                     [usize::from(lim.is_some())];
                 (&rec.name, &rec.version, st, sc)
@@ -115,23 +108,21 @@ impl Item {
         ([name.into(), m, ver.into(), st.into(), sc, i], ex)
     }
     fn out_row(&self) -> Vec<String> {
-        let ([name, mgr, ver, st, sc, id], _) = self.fields();
-        vec![mgr, id, sc, format!("{name} · {ver} · {st}")]
+        let ([n, m, v, s, _, id], _) = self.fields();
+        vec![m, id, self.key().scope.clone(), format!("{n} · {v} · {s}")]
     }
     fn notes(&self, ok: bool) -> Vec<String> {
-        let ([name, mgr, ver, st, sc, id], ex) = self.fields();
-        let st = if ok {
-            st
-        } else {
-            format!("{st} · {}", t("app.status.view_only"))
-        };
-        let mut out = vec![format!("{name} {ver}")];
+        let ([n, m, v, mut st, sc, id], ex) = self.fields();
+        if !ok {
+            st = format!("{st} · {}", t("app.status.view_only"));
+        }
         let fs = [
             (t("app.field.status"), st),
-            (t("app.field.source"), mgr),
+            (t("app.field.source"), m),
             (t("app.field.id"), id),
             (t("app.field.scope"), sc),
         ];
+        let mut out = vec![format!("{n} {v}")];
         out.extend(picker::field_notes(&fs));
         out.extend(ex);
         out
@@ -203,13 +194,8 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         return open_claude(ctx, tty && !list);
     }
     let view = load_view(ctx, mgr, sc, cl, verb == Verb::Show);
-    dispatch(
-        &view,
-        verb,
-        Selector::new(mgr, id, sc),
-        (prev, tty, list),
-        ctx,
-    )
+    let sel = Selector::new(mgr, id, sc);
+    dispatch(&view, verb, sel, (prev, tty, list), ctx)
 }
 type Flags = (bool, bool);
 fn route_agent(
@@ -255,13 +241,11 @@ fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) 
         let cj = cl.then(|| s.spawn(|| mise::open(None)?.claude().map(|v| v.map(Arc::new))));
         let (mut ses, mut err, mut world) = (None, None, World::empty());
         if mgr.is_none_or(|m| m == "mise") {
-            let mut go = || -> Result<_, MiseError> {
-                let cwd = env::current_dir()
-                    .map_err(|e| MiseError::Text(tf("app.err.cwd", &[("err", &e.to_string())])))?;
-                let x = mise::open(
-                    mise::resolve(&cwd, ctx.0, ctx.1, sc != Some("global"))?.as_deref(),
-                )?;
-                match x.discover() {
+            let r = env::current_dir()
+                .map_err(|e| MiseError::Text(tf("app.err.cwd", &[("err", &e.to_string())])))
+                .and_then(|c| mise::resolve(&c, ctx.0, ctx.1, sc != Some("global")))
+                .and_then(|p| mise::open(p.as_deref()))
+                .and_then(|x| match x.discover() {
                     Ok(w) => Ok((x, w)),
                     Err(e) => {
                         if list {
@@ -269,25 +253,18 @@ fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) 
                         }
                         Err(e)
                     }
-                }
-            };
-            match go() {
+                });
+            match r {
                 Ok((x, w)) => (ses, world) = (Some(x), w),
                 Err(e) => err = Some(e),
             }
         }
-        View(
-            (ses, world, err),
-            nj.and_then(|j| j.join().ok()).unwrap_or_default(),
-            cj.and_then(|j| j.join().ok()),
-        )
+        let inv = nj.and_then(|j| j.join().ok()).unwrap_or_default();
+        View((ses, world, err), inv, cj.and_then(|j| j.join().ok()))
     })
 }
-fn view_items(v: &View, sel: Selector<'_>, node_wildcard: bool) -> Vec<Item> {
-    let (mut out, id) = (
-        Vec::new(),
-        sel.id.filter(|i| !node_wildcard || *i != "node"),
-    );
+fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
+    let (mut out, id) = (Vec::new(), sel.id.filter(|i| *i != "node"));
     let sc_ok = |cls: Option<Class>, p: &Path| match (sel.scope, cls) {
         (None, _)
         | (Some("project"), Some(Class::Project))
@@ -335,10 +312,8 @@ fn print_notices(v: &View) -> io::Result<()> {
         claude_err(e)?;
     }
     if let Some(e) = &v.0.2 {
-        let _ = stop(&tf(
-            "app.notice.mise",
-            &[("msg", &claude_install::reason(e))],
-        ));
+        let r = claude_install::reason(e);
+        let _ = stop(&tf("app.notice.mise", &[("msg", &r)]));
     }
     for n in &v.1.notices {
         let _ = stop(&tf(
@@ -349,14 +324,16 @@ fn print_notices(v: &View) -> io::Result<()> {
     Ok(())
 }
 fn query_notices(v: &View) -> Vec<(String, String)> {
-    let mut out: Vec<_> =
+    let m =
         v.0.2
             .iter()
-            .map(|e| ("mise".into(), claude_install::reason(e)))
-            .collect();
-    let pend = v.1.notices.iter().filter(|n| n.2 && !n.3);
-    out.extend(pend.map(|n| (n.0.name().into(), n.1.clone())));
-    out
+            .map(|e| ("mise".into(), claude_install::reason(e)));
+    let p =
+        v.1.notices
+            .iter()
+            .filter(|n| n.2 && !n.3)
+            .map(|n| (n.0.name().into(), n.1.clone()));
+    m.chain(p).collect()
 }
 fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCode {
     if let Item::Nat(snap, idx) = item {
@@ -395,19 +372,23 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
     } else {
         &[]
     };
-    let head = (verb.title(), item.key(), t("app.impact.mise"));
-    let oper = dispatch::Operation::new(head, (&launch, &plan.0, &plan.1), (false, ek));
-    let err = |e: MiseError| claude_install::reason(&e);
-    let chk = || ses.recheck(&plan).map_err(err);
+    let oper = dispatch::Operation::new(
+        (verb.title(), item.key(), t("app.impact.mise")),
+        (&launch, &plan.0, &plan.1),
+        (false, ek),
+    );
+    let chk = || ses.recheck(&plan).map_err(|e| claude_install::reason(&e));
     let rd = || {
-        let rm = ses.read_removed(&plan).map_err(err)?;
+        let rm = ses
+            .read_removed(&plan)
+            .map_err(|e| claude_install::reason(&e))?;
         let idx = usize::from(verb == Verb::Unuse) * 2 + usize::from(rm);
-        let msg = [
-            t("app.verify.install_remains"),
-            t("app.verify.install_removed"),
-            t("app.verify.request_remains"),
-            t("app.verify.request_removed"),
-        ][idx];
+        let msg = match idx {
+            0 => t("app.verify.install_remains"),
+            1 => t("app.verify.install_removed"),
+            2 => t("app.verify.request_remains"),
+            _ => t("app.verify.request_removed"),
+        };
         Ok((rm, msg.into()))
     };
     let (code, ver) = oper.run_plan(prev, chk, Some(&rd))?;
@@ -418,7 +399,7 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
 }
 type Fl3 = (bool, bool, bool);
 fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) -> IoCode {
-    let ((prev, tty, list), mut items) = (fl, view_items(v, sel, verb == Verb::Show));
+    let ((prev, tty, list), mut items) = (fl, view_items(v, sel));
     let avail = v.0.0.is_some()
         || !v.0.1.3.is_empty()
         || v.1.available()
@@ -457,7 +438,7 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
     } else {
         let rows: Vec<Vec<String>> = items.iter().map(|i| i.fields().0.into()).collect();
         let ns = query_notices(v);
-        picker::rows_with_notices(&cols(), &rows, &ns, t("app.title.multi_objects"), 0)?
+        picker::rows_with_notices(&COLS.map(t), &rows, &ns, t("app.title.multi_objects"), 0)?
             .map(|i| items[i].clone())
     };
     let Some(item) = chosen else {
@@ -471,7 +452,8 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
         if cli::output_format() == OutputFormat::Json {
             let ([n, m, ver, st, sc, id], _) = item.fields();
             let a: Vec<_> = acts.iter().map(|(vb, _)| vb.title()).collect();
-            return op::emit_json(&serde_json::json!({"name":n,"manager":m,"id":id,"version":ver,"status":st,"scope":sc,"actions":a})).map(|()| ExitCode::SUCCESS);
+            let doc = serde_json::json!({"name":n,"manager":m,"id":id,"version":ver,"status":st,"scope":item.key().scope,"scope_label":sc,"actions":a});
+            return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
         }
         let ls: Vec<_> = item
             .notes(!acts.is_empty())
@@ -480,39 +462,41 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
             .collect();
         return op::panel(t("app.title.detail"), &ls).map(|()| ExitCode::SUCCESS);
     }
+    if matches!(item, Item::Inst(..) | Item::Req(_)) && sel.id.is_some_and(|x| x != item.key().id) {
+        return stop_code(4, t("app.err.no_match"));
+    }
     exec_item(v, verb, &item, prev, false)
 }
 fn browse(ctx: Context<'_>) -> IoCode {
     let (mut v, mut sel) = (load_view(ctx, None, None, true, true), None);
     loop {
-        let (items, notices) = (view_items(&v, Selector::default(), true), query_notices(&v));
-        if items.is_empty() && notices.is_empty() {
+        let (items, ns) = (view_items(&v, Selector::default()), query_notices(&v));
+        if items.is_empty() && ns.is_empty() {
             return print_world(&v.0.1, &items);
         }
         let eq = |it: &Item| Some(it.key()) == sel.as_ref();
         let pos = items.iter().position(eq).unwrap_or(0);
         let rows: Vec<Vec<String>> = items.iter().map(|i| i.fields().0.into()).collect();
-        let Some(idx) =
-            picker::rows_with_notices(&cols(), &rows, &notices, t("app.title.browse"), pos)?
-        else {
+        let title = t("app.title.browse");
+        let Some(idx) = picker::rows_with_notices(&COLS.map(t), &rows, &ns, title, pos)? else {
             let ok = v.0.0.is_some() || v.1.available() || !items.is_empty();
             return Ok([ExitCode::FAILURE, ExitCode::SUCCESS][usize::from(ok)]);
         };
         sel = Some(items[idx].key().clone());
-        match &items[idx] {
-            Item::Claude(_) => {
-                let _ = open_claude(ctx, true)?;
-                v = load_view(ctx, None, None, true, true);
-            }
+        let reload = match &items[idx] {
+            Item::Claude(_) => open_claude(ctx, true).map(|_| true)?,
             other => {
                 let acts = actions_for(&v.0.1, other);
                 let dock: Vec<_> = acts.iter().map(|(_, a)| a.clone()).collect();
                 let notes = other.notes(!acts.is_empty());
-                if let Some(ai) = picker::dock(&notes, &dock, t("app.title.detail"))? {
-                    let _ = exec_item(&v, acts[ai].0, other, false, true)?;
-                    v = load_view(ctx, None, None, true, true);
+                match picker::dock(&notes, &dock, t("app.title.detail"))? {
+                    Some(ai) => exec_item(&v, acts[ai].0, other, false, true).map(|_| true)?,
+                    None => false,
                 }
             }
+        };
+        if reload {
+            v = load_view(ctx, None, None, true, true);
         }
     }
 }
@@ -521,13 +505,23 @@ fn open_claude(ctx: Context<'_>, tty: bool) -> IoCode {
         return agent::show_application(spec, true, ctx);
     }
     let facts = mise::open(None).and_then(|x| x.claude());
-    match &facts {
-        Ok(f) => claude_install::print(f.as_ref())?,
-        Err(e) => claude_err(e)?,
+    if let Err(e) = &facts {
+        claude_err(e)?;
     }
-    let has_claude = claude_plugin::config_dir(None).is_ok_and(|d| d.is_dir());
-    let fail = facts.is_err() && !has_claude;
-    Ok([ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(fail)])
+    if cli::output_format() == OutputFormat::Json {
+        let f = facts.as_ref().ok().and_then(Option::as_ref);
+        let p = f.and_then(|x| x.4.as_ref().map(|p| disp(&p.path)));
+        let doc = serde_json::json!({
+            "name": "Claude Code", "manager": "mise", "id": ID, "scope": "global",
+            "declared": f.is_some(), "request": f.map(|x| &x.2), "version": f.map(|x| &x.3),
+            "config": f.map(|x| disp(&x.1)), "path": p
+        });
+        op::emit_json(&doc)?;
+    } else if let Ok(f) = &facts {
+        claude_install::print(f.as_ref())?;
+    }
+    let has = claude_plugin::config_dir(None).is_ok_and(|d| d.is_dir());
+    Ok([ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(facts.is_err() && !has)])
 }
 fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
     let key = item.key();
@@ -537,20 +531,22 @@ fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
         (vb, if dng { act.danger() } else { act })
     };
     let uniq = |v: &str| {
-        let hit = |x: &&Install| x.installed && x.version == v;
-        world.3.iter().filter(hit).count() == 1
+        world
+            .3
+            .iter()
+            .filter(|x| x.installed && x.version == v)
+            .count()
+            == 1
     };
     match item {
         Item::Req(r) if r.note().is_empty() => vec![mk(Verb::Unuse, 'U', true)],
         Item::Inst(i, true) if i.installed && uniq(&i.version) => {
             vec![mk(Verb::Uninstall, 'x', true)]
         }
-        Item::Nat(s, idx) if s.listing_limit(*idx).is_none() => {
-            vec![
-                mk(Verb::Upgrade(false), 'u', false),
-                mk(Verb::Uninstall, 'x', true),
-            ]
-        }
+        Item::Nat(s, i) if s.listing_limit(*i).is_none() => vec![
+            mk(Verb::Upgrade(false), 'u', false),
+            mk(Verb::Uninstall, 'x', true),
+        ],
         _ => vec![],
     }
 }
@@ -564,14 +560,16 @@ fn print_world(w: &World, items: &[Item]) -> IoCode {
     let lim = ui::interactive().then(ui::table_width).unwrap_or(4096);
     write!(io::stdout(), "{}", ui::table(&OUT_KEYS.map(t), &rows, lim))?;
     for item in items {
-        if let Item::Req(r) = item
-            && (r.2 == Class::Unknown || r.6.is_some())
-        {
-            dispatch::print(&format!("{} · {}", r.0.scope, r.note()))?;
-        } else if matches!(item, Item::Claude(_))
-            && let Ok(d) = claude_plugin::config_dir(None)
-        {
-            let _ = dispatch::print(&claude_plugin::label(&d));
+        match item {
+            Item::Req(r) if r.2 == Class::Unknown || r.6.is_some() => {
+                dispatch::print(&format!("{} · {}", r.0.scope, r.note()))?;
+            }
+            Item::Claude(_) => {
+                if let Ok(d) = claude_plugin::config_dir(None) {
+                    let _ = dispatch::print(&claude_plugin::label(&d));
+                }
+            }
+            _ => {}
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -586,14 +584,14 @@ pub(crate) fn stop(reason: &str) -> IoCode {
 pub(crate) fn adapt(error: MiseError) -> IoCode {
     match error {
         MiseError::Text(m) => stop(&m),
+        MiseError::NotFound => stop(t("app.err.mise_not_found")),
+        MiseError::Start(e) => {
+            stop_code(6, &tf("app.err.start_failed", &[("err", &e.to_string())]))
+        }
         MiseError::Native(out) => {
             op::query_output("mise", &out)?;
             let _ = stop(t("app.err.query_incomplete"));
             Ok([exit_code(out.status), ExitCode::FAILURE][usize::from(out.status.success())])
-        }
-        MiseError::NotFound => stop(t("app.err.mise_not_found")),
-        MiseError::Start(e) => {
-            stop_code(6, &tf("app.err.start_failed", &[("err", &e.to_string())]))
         }
     }
 }

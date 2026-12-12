@@ -12,7 +12,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(test)]
+use std::process::Command;
+use std::process::ExitCode;
 use std::{env, fs, io, sync::Arc};
 
 type Result<T> = std::result::Result<T, String>;
@@ -192,24 +194,27 @@ impl Inventory {
     }
     pub(crate) fn rows(&self, id: Opt<'_>, scope: Opt<'_>) -> Vec<(Arc<Snapshot>, usize)> {
         let want = scope.map(|s| physical(Path::new(s)).unwrap_or_else(|_| PathBuf::from(s)));
-        let mut out = Vec::new();
+        let (mut exact, mut named) = (Vec::new(), Vec::new());
         for snap in &self.entries {
             let glob = self.unique_global(snap.manager);
             for (idx, r) in snap.records.iter().enumerate() {
-                // CE-E3: match versioned formulae short names (python@3.13) too.
-                let ok_id = id.is_none_or(|x| x == r.key.id || x == r.name);
                 let ok_sc = want.as_ref().is_none_or(|s| {
                     (s == Path::new("global") && glob)
                         || s == Path::new(&r.key.scope)
                         || s == &r.path
                         || r.group.as_ref() == Some(s)
                 });
-                if ok_id && ok_sc {
-                    out.push((Arc::clone(snap), idx));
+                if !ok_sc {
+                    continue;
+                }
+                if id.is_none_or(|x| x == r.key.id) {
+                    exact.push((Arc::clone(snap), idx));
+                } else if id == Some(r.name.as_str()) {
+                    named.push((Arc::clone(snap), idx));
                 }
             }
         }
-        out
+        if exact.is_empty() { named } else { exact }
     }
     fn unique_global(&self, m: Manager) -> bool {
         let n: usize = self
@@ -268,15 +273,8 @@ impl Inventory {
             Ok(self.ws(plan.before.manager)?.cwd.clone())
         }
     }
-    /// Preserves `launch.env` for Homebrew/Node test & execution verification (CE-E1).
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "invoked by unit tests to verify launch environment"
-        )
-    )]
-    pub(crate) fn command(&self, plan: &Plan) -> Result<Command> {
+    #[cfg(test)]
+    pub(crate) fn command(&self, plan: &Plan) -> Result<std::process::Command> {
         Ok(plan.before.launch.command(&self.cwd(plan)?, &plan.args))
     }
     pub(crate) fn deliver(
@@ -286,32 +284,16 @@ impl Inventory {
         prev: bool,
         pause: bool,
     ) -> io::Result<ExitCode> {
+        const AMBIENT: &str = "HOME PWD PATH TERM USER LOGNAME LANG LC_ALL LC_CTYPE \
+            XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME";
         let cwd = match self.cwd(pl) {
             Ok(c) => c,
             Err(r) => return app::stop(&r),
         };
-        let ambient = |k: &str| {
-            matches!(
-                k,
-                "HOME"
-                    | "PWD"
-                    | "PATH"
-                    | "TERM"
-                    | "USER"
-                    | "LOGNAME"
-                    | "LANG"
-                    | "LC_ALL"
-                    | "LC_CTYPE"
-                    | "XDG_CONFIG_HOME"
-                    | "XDG_DATA_HOME"
-                    | "XDG_CACHE_HOME"
-                    | "XDG_STATE_HOME"
-            )
-        };
         let keys = pl.before.launch.env.keys();
         let mut env: Vec<_> = keys
             .filter_map(|k| k.to_str())
-            .filter(|k| !ambient(k))
+            .filter(|k| !AMBIENT.split_whitespace().any(|a| a == *k))
             .collect();
         if pl.before.manager == Manager::Brew && !env.contains(&"HOMEBREW_PREFIX") {
             env.push("HOMEBREW_PREFIX");
@@ -427,13 +409,7 @@ impl Plan {
         let r = &before.records[idx];
         prepare_plan(before, act, r.key.clone(), &r.name, Some(idx))
     }
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "invoked by unit tests to inspect planned command line"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn command_line(&self) -> String {
         self.before.launch.line(&self.args)
     }

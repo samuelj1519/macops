@@ -118,20 +118,21 @@ impl Skill {
         } else {
             &self.3
         };
-        let (qn, qr) = (util::quote(&self.0), util::quote(&disp(&self.5)));
-        let path = self.4.display().to_string();
-        i18n::tf(
-            "skill.detail_line",
-            &[
-                ("name", &self.0),
-                ("manager", self.1),
-                ("source", &self.2),
-                ("version", ver),
-                ("path", &path),
-                ("qname", &qn),
-                ("qroot", &qr),
-            ],
-        )
+        let (qn, qr, path) = (
+            util::quote(&self.0),
+            util::quote(&disp(&self.5)),
+            disp(&self.4),
+        );
+        let vars = [
+            ("name", self.0.as_str()),
+            ("manager", self.1),
+            ("source", &self.2),
+            ("version", ver),
+            ("path", &path),
+            ("qname", &qn),
+            ("qroot", &qr),
+        ];
+        i18n::tf("skill.detail_line", &vars)
     }
 }
 pub(crate) fn run(c: Option<&SkillCommand>, caller: Option<&str>, proj: Option<&str>) -> Io {
@@ -464,12 +465,16 @@ fn view_inventory(
             return Ok(ExitCode::SUCCESS);
         }
     }
-    rows.iter().try_for_each(|r| dispatch::print(&r.line()))?;
-    if rows.is_empty() {
-        dispatch::print(i18n::t("skill.empty_local"))?;
+    let json_show = show && cli::output_format() == operation::OutputFormat::Json;
+    if !json_show {
+        rows.iter().try_for_each(|r| dispatch::print(&r.line()))?;
+        if rows.is_empty() {
+            dispatch::print(i18n::t("skill.empty_local"))?;
+        }
     }
     if show {
-        app::stop(i18n::t("skill.err_missing_or_ambiguous"))
+        let code = if rows.len() > 1 { 3 } else { 4 };
+        app::stop_code(code, i18n::t("skill.err_missing_or_ambiguous"))
     } else {
         Ok(ExitCode::SUCCESS)
     }
@@ -490,7 +495,13 @@ pub(super) fn catalog(ln: &Launch, sc: &Scope, mgr: &str, src: &str) -> Res<Vec<
 }
 pub(super) fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
     if !Path::new(src).is_absolute() {
-        dispatch::print(i18n::t("skill.notice_network_query")).map_err(|e| e.to_string())?;
+        let n = i18n::t("skill.notice_network_query");
+        let w = if cli::output_format() == operation::OutputFormat::Text {
+            dispatch::print(n)
+        } else {
+            writeln!(io::stderr(), "{n}")
+        };
+        w.map_err(|e| e.to_string())?;
     }
     let rows = catalog(&launch(mgr, sc, None)?, sc, mgr, src)?;
     Ok((|| {
@@ -498,22 +509,17 @@ pub(super) fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
             .iter()
             .map(|(s, n)| vec![s.clone(), n.clone()])
             .collect();
-        let hdr = ["skill.col_member", "skill.col_skill_name"];
-        if cli::output_format().emit_keys(&hdr, &cells)? {
+        if cli::output_format().emit_keys(&["skill.col_member", "skill.col_skill_name"], &cells)? {
             return Ok(ExitCode::SUCCESS);
         }
         let header = i18n::tf(
             "skill.pack_header",
-            &[
-                ("source", src),
-                ("manager", mgr),
-                ("dir", &sc.1.display().to_string()),
-            ],
+            &[("source", src), ("manager", mgr), ("dir", &disp(&sc.1))],
         );
         dispatch::print(&header)?;
-        rows.iter().try_for_each(|(s, _)| {
-            dispatch::print(&i18n::tf("skill.member_line", &[("member", s)]))
-        })?;
+        for (s, _) in &rows {
+            dispatch::print(&i18n::tf("skill.member_line", &[("member", s)]))?;
+        }
         Ok(ExitCode::SUCCESS)
     })())
 }
