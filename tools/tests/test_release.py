@@ -40,7 +40,9 @@ class ReleaseTests(unittest.TestCase):
                 require_successful_main({**info, **fields}, commit)
 
     def test_prop_help_requires_a_command_heading_and_unmodified_home(self):
-        seed = int(os.getenv("MO_PROP_SEED", "1292"), 0)
+        raw = os.getenv("MO_PROP_SEED", "1292").strip()
+        seed = int(raw, 16 if raw.lower().startswith("0x") else 10)
+        self.assertIn(seed, range(1 << 64))
         rng = random.Random(seed)
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

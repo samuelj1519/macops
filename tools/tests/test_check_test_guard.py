@@ -79,7 +79,9 @@ class CheckTestGuardTests(unittest.TestCase):
                 self.assertEqual(run(mode, parent).returncode, 0)
 
     def test_prop_push_history_includes_a_weakening_at_any_position(self):
-        seed = int(os.getenv("MO_PROP_SEED", "1293"), 0)
+        raw = os.getenv("MO_PROP_SEED", "1293").strip()
+        seed = int(raw, 16 if raw.lower().startswith("0x") else 10)
+        self.assertIn(seed, range(1 << 64))
         rng = random.Random(seed)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

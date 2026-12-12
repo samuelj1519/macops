@@ -131,6 +131,8 @@ fn termination_rejects_cycles_even_if_an_exit_is_reachable() {
 enum DispatchBug {
     None,
     SkipPreflight,
+    SkipRetry,
+    PendingSuccess,
     WidenCommand,
     ExitOnlyForget,
     HintWhenUnread,
@@ -401,8 +403,8 @@ fn run_dispatch_model(bug: DispatchBug) -> ModelReport {
                 pend.readbacks = s.readbacks.saturating_add(1);
                 pend.observed = Observed::Pending;
                 pend.hint_shown = bug == DispatchBug::HintWhenUnread;
-                pend.session_exit_zero =
-                    s.mode == EntryMode::BrowseTty || s.native_exit == NativeExit::Zero;
+                pend.session_exit_zero = s.mode == EntryMode::BrowseTty
+                    || (bug == DispatchBug::PendingSuccess && s.native_exit == NativeExit::Zero);
                 pend.pc = if s.pc == Pc::Readback {
                     Pc::Pending
                 } else {
@@ -411,12 +413,12 @@ fn run_dispatch_model(bug: DispatchBug) -> ModelReport {
                 out.push(pend);
             }
             Pc::Pending => {
-                // Either stop with pending diagnostic, or issue ONE read-only requery (0 extra writes).
-                let mut stop = s.clone();
-                stop.pc = Pc::Done;
-                out.push(stop);
                 let mut req = s.clone();
-                req.pc = Pc::Requery;
+                req.pc = if bug == DispatchBug::SkipRetry {
+                    Pc::Done
+                } else {
+                    Pc::Requery
+                };
                 out.push(req);
             }
             Pc::BadRequest
@@ -468,6 +470,14 @@ fn run_dispatch_model(bug: DispatchBug) -> ModelReport {
         //    must have completed at least one readback (never aborted mid-signal).
         if s.pc == Pc::Done && s.writes == 1 && (s.readbacks == 0 || s.observed == Observed::None) {
             return Err("InterruptReadback: native exit skipped wait/readback".into());
+        }
+        if s.pc == Pc::Done && s.observed == Observed::Pending {
+            if s.readbacks != 2 {
+                return Err("PendingRetry: must requery exactly once".into());
+            }
+            if s.mode != EntryMode::BrowseTty && s.session_exit_zero {
+                return Err("PendingExit: unverified result reported success".into());
+            }
         }
         // 4. ScopedEffect: launched write must have valid pre-launch target and match scoped preview.
         if s.writes == 1 {
@@ -535,6 +545,8 @@ fn formal_dispatch_model_proves_all_invariants_and_catches_all_negative_controls
     // Negative controls MUST catch the exact intended invariant!
     for (bug, expected) in [
         (DispatchBug::SkipPreflight, "ScopedEffect"),
+        (DispatchBug::SkipRetry, "PendingRetry"),
+        (DispatchBug::PendingSuccess, "PendingExit"),
         (DispatchBug::WidenCommand, "ScopedEffect"),
         (DispatchBug::ExitOnlyForget, "AccurateOutcome"),
         (DispatchBug::HintWhenUnread, "PairedHint"),
