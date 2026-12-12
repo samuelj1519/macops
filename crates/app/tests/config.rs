@@ -1331,3 +1331,161 @@ fn native_chezmoi_copied_preview_applies_only_the_selected_control_character_pat
         assert!(!env.home.join(b).exists());
     }
 }
+
+#[path = "common/property.rs"]
+pub mod property;
+
+#[test]
+fn prop_config_list_and_basename_use_the_same_unique_scoped_paths() {
+    use std::fmt::Write as _;
+    property::check_prop(
+        "managed path index",
+        1004,
+        14,
+        |r| (r.range(10000), (r.range(8), r.bool())),
+        |(id, (count, zh))| {
+            let env = TestEnv::new("index");
+            env.write("source/data", "source");
+            env.write_exec(
+                "bin/chezmoi",
+                r#"#!/bin/sh
+case " $* " in
+ *" source-path -- "*) echo "$HOME/../source/data";;
+ *" source-path "*) echo "$HOME/../source";;
+ *" target-path "*) echo "$HOME";;
+ *" managed --include=files "*) cat "$HOME/../files";;
+ *" managed --include=dirs "*) printf '%s\0' "$HOME/a" "$HOME";;
+ *" status "*) ;;
+ *) echo "$*" >> "$HOME/log"; exit 97;;
+esac
+"#,
+            );
+            let name = format!("文 件-{id}");
+            let mut expected = vec!["a".to_string(), "a.b".into(), "a/b".into()];
+            expected.extend((0..*count).map(|n| format!("d{n}/{name}")));
+            let mut paths = String::from("/outside\0");
+            for rel in expected.iter().rev() {
+                let h = env.home.display();
+                write!(paths, "{h}/{rel}\0{h}/./tmp/../{rel}\0").unwrap();
+            }
+            env.write("files", &paths);
+            let lang = if *zh { "zh" } else { "en" };
+            let list = env.run(&["config", "ls", "--json", "--lang", lang]);
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&list.stdout).map_err(|_| text(&list))?;
+            let matches = rows
+                .iter()
+                .zip(&expected)
+                .all(|(row, p)| row["Home path"] == format!("~/{p}") && row["Diff"].is_string());
+            let out = env.run(&["config", "apply", &name, "--json", "--lang", lang]);
+            let ok = match count {
+                0 => out.status.code() == Some(4),
+                1 => {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                    out.status.success() && v["id"] == format!("d0/{name}") && v["preview"] == true
+                }
+                _ => out.status.code() == Some(3),
+            };
+            if !list.status.success()
+                || rows.len() != expected.len()
+                || !matches
+                || !ok
+                || env.home.join("log").exists()
+            {
+                return Err(format!("{} {}", text(&list), text(&out)));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_config_readback_is_scoped_to_the_written_file_and_original_root() {
+    property::check_prop(
+        "file effect and readback",
+        1005,
+        12,
+        |r| (r.range(9999), (r.range(4), r.range(80))),
+        |(id, (effect, failure))| {
+            let env = TestEnv::new("cfg-effect");
+            let name = format!("item {id}'{{scope}}");
+            let target = env.write(&format!("home/sub/{name}"), "v1");
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            let src = env.write("source/record", "v1");
+            let neighbor = env.write("home/sub/other", "unchanged");
+            env.write_exec("bin/chezmoi", r#"#!/bin/sh
+set -eu
+case " $* " in
+ *" source-path -- "*) if [ -f "$SRC" ]; then echo "$SRC"; else echo "$SRC.new"; fi;;
+ *" source-path "*) echo "$HOME/../source";;
+ *" target-path "*) if [ "$E" = 3 ] && [ -f "$HOME/log" ]; then echo "$HOME"; else echo "$HOME/sub"; fi;;
+ *" managed --include=files "*) printf '%s\0' "$FILE";;
+ *" managed --include=dirs "*) ;;
+ *" status "*) if [ -n "${FAIL:-}" ]; then printf 'partial-%s' "$FAIL"; echo failed >&2; exit "$FAIL"; fi;;
+ *" apply "*|*" forget "*|*" re-add "*)
+    printf '%s\0' "$@" >> "$HOME/log"
+    case "$E" in 1) chmod 0600 "$FILE";; 2) mv "$SRC" "$SRC.new";; esac;;
+ *) exit 93;;
+esac
+"#);
+            let run = |args: &[&str]| {
+                env.mo()
+                    .env("SRC", &src)
+                    .env("FILE", &target)
+                    .env("E", effect.to_string())
+                    .arg("config")
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            let fail = failure + 7;
+            let bad = env
+                .mo()
+                .env("E", "0")
+                .env("FILE", &target)
+                .env("FAIL", fail.to_string())
+                .args(["config", "ls", "--format=json"])
+                .output()
+                .unwrap();
+            if bad.status.code() != i32::try_from(fail).ok()
+                || !bad.stdout.is_empty()
+                || !stderr(&bad).contains(&format!("partial-{fail}"))
+            {
+                return Err(text(&bad));
+            }
+            let verb = ["apply", "apply", "re-add", "forget"][*effect];
+            let path = target.to_str().unwrap();
+            let log = env.home.join("log");
+            let preview = run(&[verb, path, "--json"]);
+            let json: serde_json::Value =
+                serde_json::from_slice(&preview.stdout).map_err(|_| text(&preview))?;
+            if log.exists()
+                || json["id"] != name.as_str()
+                || json["argv"].as_array().unwrap().last().unwrap() != path
+            {
+                return Err(text(&preview));
+            }
+            let out = run(&[verb, path]);
+            let expected: Vec<_> = json["argv"].as_array().unwrap()[1..]
+                .iter()
+                .flat_map(|x| x.as_str().unwrap().bytes().chain([0]))
+                .collect();
+            let msg = text(&out);
+            let ok = match effect {
+                0 => msg.contains("no change observed"),
+                1 | 2 => msg.contains("· change observed ·"),
+                _ => msg.contains("readback unverified") && !msg.contains("nothing was written"),
+            };
+            if !ok
+                || !msg.contains(&name)
+                || out.status.code() != Some(if *effect == 3 { 5 } else { 0 })
+                || fs::read(log).unwrap_or_default() != expected
+                || fs::read(neighbor).unwrap() != b"unchanged"
+            {
+                return Err(msg);
+            }
+            Ok(())
+        },
+    );
+}

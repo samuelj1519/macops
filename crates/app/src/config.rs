@@ -46,7 +46,7 @@ pub(crate) fn run(command: Option<&ConfigCommand>) -> io::Result<ExitCode> {
     let (verb, prev, path) = match command {
         None if ui => return browse(),
         None | Some(ConfigCommand::List) => {
-            let list = match Session::open().and_then(|s| s.list(true)) {
+            let list = match Session::open().and_then(|s| s.list(None)) {
                 Ok(v) => v,
                 Err(e) => return adapt(&e),
             };
@@ -89,7 +89,7 @@ pub(crate) fn open_range_settings(path: &Path) -> io::Result<ExitCode> {
 }
 fn browse() -> io::Result<ExitCode> {
     let (mut err, hdr) = (false, [t("config.col.home_path"), t("config.col.diff")]);
-    let load = || match Session::open().and_then(|s| s.list(true)) {
+    let load = || match Session::open().and_then(|s| s.list(None)) {
         Ok(fs) if fs.is_empty() => {
             cli::output_format().rows(io::stdout(), &hdr, &[])?;
             Ok(Vec::new())
@@ -171,7 +171,7 @@ fn focus(entry: &Entry) -> io::Result<bool> {
 fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
     let run_v = |tool, cmd: &mut Command, title| -> io::Result<()> {
         operation::native(tool)?;
-        if let Err(err) = terminal::handoff(cmd, true) {
+        if let Err(err) = terminal::handoff(cmd) {
             let es = format!("{err:?}");
             let m = crate::i18n::tf2("config.err.view_failed", "title", title, "err", &es);
             return picker::message(title, &[m]);
@@ -322,16 +322,12 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         Err(err) => Err(chezmoi::error_reason(&err)),
     };
     let (pv_only, is_f) = (cli::preview_only(preview), e.4 == Kind::File);
-    let snap_f = !pv_only && is_f;
     let src_snap = |p: Option<&Path>| p.map(file_snap).transpose().map(Option::flatten);
-    let before_local = snap_f
-        .then(|| file_snap(&e.0))
-        .transpose()
-        .map(Option::flatten);
-    let before_src = snap_f
-        .then(|| src_snap(e.9.as_deref()))
-        .transpose()
-        .map(Option::flatten);
+    let before = match verb {
+        _ if pv_only || !is_f || verb == Verb::Forget => Ok(None),
+        Verb::Apply => file_snap(&e.0),
+        _ => src_snap(e.9.as_deref()),
+    };
     let before_dir = (!pv_only && !is_f && verb == Verb::ReAdd).then(|| dir_snaps(ses, &e.0));
     let (need_apply, before_diff) = (Cell::new(false), e.3);
     let read = || -> Result<(bool, String), String> {
@@ -365,11 +361,11 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
                 .ok_or_else(|| t("config.err.plan_stale").to_owned())?;
             dir_snaps(&s, &e.0)? != *b.as_ref().map_err(Clone::clone)?
         } else if verb == Verb::Apply {
-            file_snap(&e.0)? != before_local.as_ref().map_err(Clone::clone)?.clone()
+            &file_snap(&e.0)? != before.as_ref().map_err(Clone::clone)?
         } else {
             let after_src = src_snap(fresh.9.as_deref())?;
             fresh.9 != e.9
-                || after_src != before_src.as_ref().map_err(Clone::clone)?.clone()
+                || &after_src != before.as_ref().map_err(Clone::clone)?
                 || (cur.3 != DiffState::Pending
                     && before_diff != DiffState::Pending
                     && cur.3 != before_diff)

@@ -1,10 +1,11 @@
 //! chezmoi adapter. Queries pass `--color=false` and `--no-pager`; write commands pin `--destination`.
 use crate::i18n::{t, tf, tf1};
 use crate::{object::ObjectKey, util, util::disp as d};
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
-use std::{collections::HashMap, env, fs, io};
+use std::{env, fs, io};
 type Res<T> = Result<T, AdapterError>;
 const CLEAN: DiffState = DiffState::Known(' ', ' ');
 const ATTRS: &str = "encrypted,modify,script,run,dot,private,readonly,executable,empty,exact,create,remove,symlink,literal";
@@ -110,8 +111,7 @@ impl Session {
         &self.1
     }
     pub(crate) fn dir_file_sources(&self, dir: &Path) -> Res<Vec<(PathBuf, Option<PathBuf>)>> {
-        let raw_fs = managed_paths(&self.1, "files", Some(dir))?;
-        let mut fs: Vec<_> = raw_fs.into_iter().map(|p| lexical(&p)).collect();
+        let mut fs = managed_paths(&self.1, "files", Some(dir))?;
         fs.retain(|p| p != &self.1 && p.starts_with(dir));
         fs.sort();
         fs.dedup();
@@ -140,18 +140,24 @@ impl Session {
         let out = run_str(Some(&self.1), &["source-path", "--", &d(p)])?;
         Ok(src_if_file(&out))
     }
-    pub(crate) fn list(&self, with_status: bool) -> Res<Vec<Entry>> {
-        let mut out: Vec<Entry> = Vec::new();
+    pub(crate) fn list(&self, basename: Option<&str>) -> Res<Vec<Entry>> {
+        // Sort by native string, not path components: "a.b" precedes "a/b".
+        let mut paths = BTreeMap::new();
         for (inc, kind) in [("files", Kind::File), ("dirs", Kind::Dir)] {
-            for raw in managed_paths(&self.1, inc, None)? {
-                let p = lexical(&raw);
-                if p != self.1 && p.starts_with(&self.1) && !out.iter().any(|e| e.0 == p) {
-                    out.push(self.entry(&p, kind, (true, false), None));
+            for p in managed_paths(&self.1, inc, None)? {
+                if p != self.1
+                    && p.starts_with(&self.1)
+                    && basename.is_none_or(|name| p.file_name().is_some_and(|n| n == name))
+                {
+                    paths.entry(p.into_os_string()).or_insert(kind);
                 }
             }
         }
-        out.sort_by(|a, b| a.2.id.cmp(&b.2.id));
-        if with_status && !self.2 && !out.is_empty() && out.iter().all(|e| path_ok(&e.0)) {
+        let mut out: Vec<_> = paths
+            .into_iter()
+            .map(|(p, kind)| self.entry(Path::new(&p), kind, (true, false), None))
+            .collect();
+        if basename.is_none() && !self.2 && !out.is_empty() && out.iter().all(|e| path_ok(&e.0)) {
             let map = query_status(&self.1, None)?;
             for e in &mut out {
                 e.3 = map.get(&e.0).copied().unwrap_or(CLEAN);
@@ -182,8 +188,7 @@ impl Session {
             ok_or(ok, t("chezmoi.err.link_aborted"))?;
             return Ok(vec![self.inspect(&path)?]);
         }
-        let mut hits = self.list(false)?;
-        hits.retain(|e| Path::new(&e.2.id).file_name().is_some_and(|n| n == raw));
+        let hits = self.list(Some(raw))?;
         match hits.as_slice() {
             [] => err(tf("chezmoi.err.no_match", &[("path", raw)])),
             [h] if link_inside(&self.1, &h.0) => err(t("chezmoi.err.link_aborted")),
@@ -235,18 +240,13 @@ impl Session {
     fn inspect(&self, path: &Path) -> Res<Entry> {
         let fs = managed_paths(&self.1, "files", Some(path))?;
         let ds = managed_paths(&self.1, "dirs", Some(path))?;
-        let (ef, ed) = (
-            fs.iter().any(|p| lexical(p) == path),
-            ds.iter().any(|p| lexical(p) == path),
-        );
-        let ch = fs.iter().chain(&ds).any(|p| {
-            let l = lexical(p);
-            l.starts_with(path) && l != path
-        });
+        let ef = fs.iter().any(|p| p == path);
+        let ch = ds.iter().any(|p| p.starts_with(path))
+            || fs.iter().any(|p| p != path && p.starts_with(path));
         let dd = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-        let (kind, managed, conflict) = match (ef, ed || ch, dd) {
+        let (kind, managed, conflict) = match (ef, ch, dd) {
             (true, _, true) => (Kind::File, true, true),
-            (_, true, _) | (_, _, true) => (Kind::Dir, ed || ch, false),
+            (_, true, _) | (_, _, true) => (Kind::Dir, ch, false),
             _ => (Kind::File, ef, false),
         };
         let src = (ef && !conflict)
@@ -256,9 +256,12 @@ impl Session {
         Ok(self.entry(path, kind, (managed, conflict), src))
     }
     fn entry(&self, path: &Path, k: Kind, (mg, cf): (bool, bool), src: Option<PathBuf>) -> Entry {
-        let (a, b) = (self.0.clone(), self.1.clone());
-        let rel = d(path.strip_prefix(&b).unwrap_or(path));
-        let shown = if b == a { format!("~/{rel}") } else { d(path) };
+        let rel = d(path.strip_prefix(&self.1).unwrap_or(path));
+        let shown = if self.1 == self.0 {
+            format!("~/{rel}")
+        } else {
+            d(path)
+        };
         let disk = match fs::symlink_metadata(path) {
             Ok(md) if md.is_file() => Disk::File,
             Ok(md) if md.is_dir() => Disk::Dir,
@@ -266,8 +269,8 @@ impl Session {
             _ => Disk::Unknown,
         };
         let (key, lnk) = (
-            ObjectKey::new("chezmoi", &rel, &d(&b)),
-            link_inside(&b, path),
+            ObjectKey::new("chezmoi", &rel, &d(&self.1)),
+            link_inside(&self.1, path),
         );
         let cfl = cf || (k == Kind::File && disk == Disk::Dir);
         Entry(
@@ -397,8 +400,7 @@ pub(crate) fn managed_symlinks() -> Result<Option<Vec<PathBuf>>, String> {
     let root = util::canon_or(s.1.clone());
     let mut out = Vec::new();
     for inc in ["symlinks", "files"] {
-        for raw in managed_paths(&s.1, inc, None).map_err(|e| error_reason(&e))? {
-            let p = lexical(&raw);
+        for p in managed_paths(&s.1, inc, None).map_err(|e| error_reason(&e))? {
             if p != s.1 && p.starts_with(&s.1) {
                 if let Ok(rel) = p.strip_prefix(&s.1) {
                     out.push(root.join(rel));
@@ -563,7 +565,7 @@ fn managed_paths(dest: &Path, inc: &str, path: Option<&Path>) -> Res<Vec<PathBuf
     Ok(raw
         .split('\0')
         .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
+        .map(|p| lexical(Path::new(p)))
         .collect())
 }
 fn run_raw(dest: Option<&Path>, extra: &[&str]) -> Res<Output> {

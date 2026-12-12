@@ -324,7 +324,7 @@ impl<'a> Operation<'a> {
                 child.env_remove(n);
             }
         }
-        let (code, ok) = match terminal::handoff(&mut child, true) {
+        let (code, ok) = match terminal::handoff(&mut child) {
             Ok(st) => {
                 op::status(st)?;
                 (util::exit_code(st), st.success())
