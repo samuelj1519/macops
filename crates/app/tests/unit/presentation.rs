@@ -157,7 +157,11 @@ fn prop_fit_middle_keeps_both_ends_within_the_budget() {
         "short",
         "\t中文\u{0007}路径",
     ];
-    for sample in samples {
+    let mut rng = crate::prop_tests::property::Rng::from_salt(992);
+    let random: Vec<String> = (0..20)
+        .map(|_| rng.string_from(&['a', '中', '🐾', ' ', '/'], 50))
+        .collect();
+    for sample in samples.into_iter().chain(random.iter().map(String::as_str)) {
         for columns in 0..=60 {
             let fitted = fit_middle(sample, columns);
             assert!(width(&fitted) <= columns, "{sample:?} {columns} {fitted:?}");
@@ -253,7 +257,11 @@ fn prop_aligned_members_hoists_root_and_aligns_within_budget() {
         ("中文技能名".into(), "⚠ 同名冲突".into()),
         ("tdd".into(), String::new()),
     ];
-    for cols in [12, 24, 40, 80] {
+    let mut rng = crate::prop_tests::property::Rng::from_salt(994);
+    for cols in [12, 24, 40, 80]
+        .into_iter()
+        .chain((0..48).map(|_| 12 + rng.range(96)))
+    {
         let lines = aligned_members(root, "gh-skill · 3 个技能", &tagged, cols);
         assert!(
             lines

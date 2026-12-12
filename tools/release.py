@@ -51,6 +51,15 @@ def require_ci(repo, commit):
     print(info["url"])
 
 
+def check_help(help_text, home):
+    if (
+        "mo " not in help_text
+        or ("Usage" not in help_text and "用法" not in help_text)
+        or any(home.iterdir())
+    ):
+        raise ValueError("release binary failed the read-only help probe")
+
+
 def verify(repo, tag):
     if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag):
         raise ValueError("a version tag such as v0.4.1 is required")
@@ -89,12 +98,7 @@ def verify(repo, tag):
         home.mkdir()
         help_text = output("env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin",
                            str(binary), "--help")
-        if (
-            "mo " not in help_text
-            or ("Usage" not in help_text and "用法" not in help_text)
-            or any(home.iterdir())
-        ):
-            raise ValueError("release binary failed the read-only help probe")
+        check_help(help_text, home)
     print(entry["url"])
 
 

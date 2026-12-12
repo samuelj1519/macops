@@ -1,3 +1,5 @@
+import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -5,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_test_guard import check_diff, is_guarded_test_path
+from check_test_guard import check_diff, ci_ranges, is_guarded_test_path
 
 
 def _git(root: Path, *args: str) -> None:
@@ -75,6 +77,32 @@ class CheckTestGuardTests(unittest.TestCase):
             parent = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=root, text=True).strip()
             for mode in ["--push-before", "--pr-base"]:
                 self.assertEqual(run(mode, parent).returncode, 0)
+
+    def test_prop_push_history_includes_a_weakening_at_any_position(self):
+        seed = int(os.getenv("MO_PROP_SEED", "1293"), 0)
+        rng = random.Random(seed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            path = root / "crates/app/tests/cli.rs"
+            original = path.read_text()
+            for i in range(5):
+                base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+                size = rng.randrange(2, 6)
+                lost = rng.randrange(size) if i else None
+                for j in range(size):
+                    if j == lost:
+                        path.write_text(original.replace("assert!(true);", ""))
+                    (root / "README.md").write_text(f"doc {i}.{j}")
+                    _git(root, "add", ".")
+                    _git(root, "commit", "-qm", f"change {j}")
+                with self.subTest(seed=seed, size=size, lost=lost):
+                    for before, pr in [(base, None), (None, base), ("0" * 40, None)]:
+                        pairs = ci_ranges(root, before, pr)
+                        rejected = any(check_diff(root, base=a, head=b)[0] for a, b in pairs)
+                        self.assertEqual(rejected, lost is not None)
+                path.write_text(original)
+                _git(root, "commit", "--allow-empty", "-qam", "restore fixture")
 
     def test_recognizes_rust_and_python_test_paths(self):
         self.assertEqual(is_guarded_test_path("crates/app/tests/cli.rs"), "rust")

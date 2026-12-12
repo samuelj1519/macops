@@ -1,9 +1,13 @@
+import os
+import random
 import runpy
+import tempfile
 import unittest
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1]
-require_successful_main = runpy.run_path(str(TOOLS / "release.py"))["require_successful_main"]
+release = runpy.run_path(str(TOOLS / "release.py"))
+require_successful_main = release["require_successful_main"]
 
 
 class ReleaseTests(unittest.TestCase):
@@ -34,6 +38,27 @@ class ReleaseTests(unittest.TestCase):
         ):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 require_successful_main({**info, **fields}, commit)
+
+    def test_prop_help_requires_a_command_heading_and_unmodified_home(self):
+        seed = int(os.getenv("MO_PROP_SEED", "1292"), 0)
+        rng = random.Random(seed)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for i in range(60):
+                heading = rng.choice(["Usage", "用法", "Usage:", ""])
+                command = rng.choice(["mo config list", "mo lang", ""])
+                dirty = rng.choice([True, False])
+                marker = home / str(i)
+                if dirty:
+                    marker.touch()
+                text = f"{heading}\n{' ' * rng.randrange(12)}{command}\n"
+                with self.subTest(seed=seed, text=text, dirty=dirty):
+                    if heading and command and not dirty:
+                        release["check_help"](text, home)
+                    else:
+                        with self.assertRaises(ValueError):
+                            release["check_help"](text, home)
+                marker.unlink(missing_ok=True)
 
     def test_release_help_probe_matches_current_usage_heading(self):
         source = (TOOLS / "release.py").read_text(encoding="utf-8")
