@@ -868,3 +868,102 @@ case "$*" in *uninstall*) echo "$*" >> "$HOME/write";; *) echo '[]';; esac
     assert!(!out.status.success());
     assert!(!env.home.join("write").exists());
 }
+
+#[test]
+fn project_link_stays_local_and_a_new_global_link_prevents_unuse() {
+    for kind in ["same-dir", "alias-dir", "late-global", "out-of-layer"] {
+        let env = TestEnv::new("node-origin");
+        let base = env.root.join("cfg");
+        fs::create_dir(&base).unwrap();
+        symlink(&base, env.root.join("cfg-alias")).unwrap();
+        let target = if kind == "out-of-layer" {
+            env.root.join("shared.toml")
+        } else {
+            env.work.join("shared.toml")
+        };
+        let entry = env.work.join("mise.toml");
+        let global = base.join("config.toml");
+        let initial = "[tools]\nnode='22'\n";
+        fs::write(&target, initial).unwrap();
+        symlink(&target, &entry).unwrap();
+        if kind == "alias-dir" {
+            fs::remove_file(&entry).unwrap();
+            fs::rename(&target, &entry).unwrap();
+            symlink(&entry, &global).unwrap();
+        }
+        env.write_exec(
+            "bin/mise",
+            r#"#!/bin/sh
+set -eu
+g=$MISE_CONFIG_DIR/config.toml
+p=$PWD/mise.toml
+case "$*" in
+ *"config ls --json"*)
+   case "$*" in
+     *"--cd $PWD "*) f="$p";;
+     *) if [ ! -f "$g" ]; then echo '[]';exit 0;fi; f="$g";;
+   esac
+   printf '[{"path":"%s","tools":["node"],"override":false}]\n' "$f";;
+ *"ls --current"*)
+   echo x >> "$HOME/calls"
+   if [ "$MODE" = late-global ] && [ "$(wc -l < "$HOME/calls")" -eq 2 ];then ln -s "$p" "$g";fi
+   echo '[]';;
+ *"unuse"*) echo "$*" >> "$HOME/write"; : > "$p";;
+ *) exit 99;;
+esac
+"#,
+        );
+        let run = |args: &[&str]| {
+            env.mo()
+                .env("MODE", kind)
+                .env("MISE_CONFIG_DIR", env.root.join("cfg-alias"))
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        if kind == "alias-dir" {
+            let ls = run(&[
+                "app",
+                "ls",
+                "--manager",
+                "mise",
+                "--scope",
+                "global",
+                "--project-dir",
+                ".",
+                "--json",
+            ]);
+            assert!(
+                stdout(&ls).contains("cfg-alias/config.toml"),
+                "{}",
+                text(&ls)
+            );
+        }
+        let out = run(&[
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--scope",
+            "project",
+            "--id",
+            "node@22",
+        ]);
+        let log = env.home.join("write");
+        if kind == "same-dir" {
+            assert!(out.status.success(), "{}", text(&out));
+            assert!(entry.is_symlink());
+            assert!(stdout(&out).contains(entry.to_str().unwrap()));
+            assert!(
+                fs::read_to_string(log)
+                    .unwrap()
+                    .contains(&format!("--path {} node@22", target.display()))
+            );
+            assert_eq!(fs::read_to_string(target).unwrap(), "");
+        } else {
+            assert_eq!(out.status.code(), Some(4), "{kind} {}", text(&out));
+            assert!(!log.exists());
+            assert_eq!(fs::read_to_string(entry).unwrap(), initial);
+        }
+    }
+}

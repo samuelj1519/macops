@@ -1275,3 +1275,44 @@ fn exact_agent_version_filters_before_selection_and_actions_roundtrip() {
             .is_file()
     );
 }
+
+#[test]
+fn missing_mise_binary_does_not_hide_an_installed_alias_from_brew_selection() {
+    let env = TestEnv::new("agent-missing-mise");
+    let (_, _, log, path) = seed_brew_and_node_stubs(&env);
+    env.write(
+        "brew/Cellar/codex/1.2.3/INSTALL_RECEIPT.json",
+        r#"{"source":{"tap":"homebrew/core"}}"#,
+    );
+    let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+    let solo = run(&["app", "uninstall", "--id", "codex", "--preview"]);
+    assert!(
+        solo.status.success() && stdout(&solo).contains("brew uninstall"),
+        "{}",
+        text(&solo)
+    );
+    let exe = env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 83\n",
+    );
+    for verb in ["uninstall", "upgrade", "show"] {
+        let both = run(&["app", verb, "--id", "codex"]);
+        assert_eq!(both.status.code(), Some(3), "{verb} {}", text(&both));
+        assert!(
+            stderr(&both).contains("homebrew/core/codex")
+                && stderr(&both).contains("aqua:openai/codex")
+        );
+    }
+    assert!(!log.exists() && exe.is_file());
+    let exact = run(&[
+        "app",
+        "uninstall",
+        "--manager",
+        "homebrew",
+        "--id",
+        "homebrew/core/codex",
+    ]);
+    assert_eq!(exact.status.code(), Some(77), "{}", text(&exact));
+    assert_eq!(fs::read_to_string(log).unwrap(), "brew\n");
+    assert!(exe.is_file());
+}

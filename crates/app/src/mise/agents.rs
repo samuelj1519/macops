@@ -29,12 +29,7 @@ fn add_versions(
     uninstall: bool,
 ) -> Result<(), Failure> {
     let bad = |e| (4, claude::reason(&e));
-    let s = match super::open(None) {
-        Ok(s) => s,
-        Err(super::MiseError::NotFound) => return Ok(()),
-        Err(e) => return Err(bad(e)),
-    };
-    let rows = s.agent_checked(sp).map_err(bad)?;
+    let rows = scan_agent(&super::data_dir().map_err(bad)?, sp).map_err(bad)?;
     let key = |id: &str| ObjectKey::new("mise", id, "global");
     if uninstall {
         for (v, _) in rows {
@@ -42,7 +37,13 @@ fn add_versions(
                 keys.push(key(&format!("{}@{v}", sp.id)));
             }
         }
-    } else if !rows.is_empty() || sp.id == claude::ID && s.claude().map_err(bad)?.is_some() {
+    } else if !rows.is_empty()
+        || sp.id == claude::ID
+            && super::open(None)
+                .and_then(|s| s.claude())
+                .map_err(bad)?
+                .is_some()
+    {
         keys.push(key(&sp.id));
     }
     Ok(())
@@ -174,8 +175,8 @@ pub(crate) fn recognize(
 pub(crate) type StandaloneRow = (&'static BuiltinAgent, ObjectKey, String);
 pub(crate) fn standalone_list(ses: Option<&Session>) -> (Vec<StandaloneRow>, Option<String>) {
     let (mut out, mut err) = (Vec::new(), None);
-    let owned = ses.is_none().then(|| super::open(None).ok()).flatten();
-    let Some((ms, cat)) = ses.or(owned.as_ref()).zip(catalog::builtin().ok()) else {
+    let dir = ses.map_or_else(super::data_dir, |s| Ok(s.4.clone()));
+    let (Ok(dir), Ok(cat)) = (dir, catalog::builtin()) else {
         return (out, err);
     };
     for sp in cat
@@ -183,7 +184,7 @@ pub(crate) fn standalone_list(ses: Option<&Session>) -> (Vec<StandaloneRow>, Opt
         .iter()
         .filter(|s| s.id != claude::ID && s.mise_directory.is_some())
     {
-        match ms.agent_checked(sp) {
+        match scan_agent(&dir, sp) {
             Ok(vs) => {
                 for (v, _) in vs {
                     out.push((
@@ -262,28 +263,30 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
     verified(!linked, t("mise_agents.err.target_unverified"))?;
     Ok(None)
 }
-impl Session {
-    pub(crate) fn agent_checked(&self, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
-        let Some(dir) = spec.mise_directory.as_deref() else {
-            return Ok(Vec::new());
-        };
-        let root = self.4.join("installs").join(dir);
-        let rerr = |p: &Path, e: &io::Error| err(super::read_file_msg(p, e));
-        let Some(entries) = crate::util::read_dir_checked(&root).map_err(|e| rerr(&root, &e))?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut rows = Vec::new();
-        for e in entries {
-            let p = e.path();
-            if let Ok(v) = e.file_name().into_string()
-                && let Some(r) = scan_one(&p, v, &spec.executable)?
-            {
-                rows.push(r);
-            }
+fn scan_agent(data: &Path, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
+    let Some(dir) = spec.mise_directory.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let root = data.join("installs").join(dir);
+    let rerr = |p: &Path, e: &io::Error| err(super::read_file_msg(p, e));
+    let Some(entries) = crate::util::read_dir_checked(&root).map_err(|e| rerr(&root, &e))? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    for e in entries {
+        let p = e.path();
+        if let Ok(v) = e.file_name().into_string()
+            && let Some(r) = scan_one(&p, v, &spec.executable)?
+        {
+            rows.push(r);
         }
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(rows)
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows)
+}
+impl Session {
+    fn agent_checked(&self, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
+        scan_agent(&self.4, spec)
     }
     pub(crate) fn agent_inventory(&self, users: &[UserAgent]) -> (Inventory, Vec<String>) {
         let (installs, mut inv, mut errs) = (self.4.join("installs"), Inventory::new(), Vec::new());

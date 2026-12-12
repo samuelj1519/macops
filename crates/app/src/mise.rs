@@ -2,7 +2,8 @@
 use crate::i18n::{t, tf1};
 use crate::object::ObjectKey;
 use crate::util::{self, canon_or, disp as d, env_path as ep};
-use serde::Deserialize;
+use source::Listed;
+mod source;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt as _;
@@ -118,37 +119,6 @@ pub(crate) struct NodePlan(
     Option<Request>,
     RefCell<Vec<String>>,
 );
-#[derive(Deserialize)]
-struct Listed {
-    #[serde(rename = "path")]
-    entry: PathBuf,
-    tools: Vec<String>,
-    #[serde(rename = "override")]
-    override_flag: bool,
-}
-impl Listed {
-    fn requests(&self, canon: &Path) -> Res<(Vec<String>, bool)> {
-        let text = read_config(canon)?;
-        let path = d(&self.entry);
-        if let Some(r) = dynamic_reason(&text) {
-            return Err(err(crate::i18n::tf2(
-                "mise.err.dynamic_config",
-                "reason",
-                r,
-                "path",
-                &path,
-            )));
-        }
-        let result = node_requests_meta(canon, &self.entry, &text)?;
-        for v in &result.0 {
-            if v.contains("://") || matches!(v.as_str(), "latest" | "lts") || v.starts_with("lts-")
-            {
-                return Err(err(tf1("mise.err.network_node_version", "path", &path)));
-            }
-        }
-        Ok(result)
-    }
-}
 // 0: ceiling, 1: neutral, 2: mise, 3: project, 4: data_dir
 pub(crate) struct Session(PathBuf, PathBuf, PathBuf, Option<PathBuf>, PathBuf);
 impl Drop for Session {
@@ -188,10 +158,13 @@ pub(crate) fn resolve(
             .map(Some),
     }
 }
+fn data_dir() -> Res<PathBuf> {
+    xdg_dir("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share")
+        .ok_or_else(|| err(t("mise.err.no_data_dir")))
+}
 pub(crate) fn open(proj: Option<&Path>) -> Res<Session> {
     let mise = find_mise()?;
-    let data = xdg_dir("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share");
-    let data_dir = data.ok_or_else(|| err(t("mise.err.no_data_dir")))?;
+    let data_dir = data_dir()?;
     let ceiling = unique_dir("macops-mise-query")?;
     let neutral = ceiling.join("dir");
     let mk_e = |e: io::Error| err(tf1("mise.err.create_neutral_dir", "err", &e.to_string()));
@@ -228,9 +201,16 @@ impl Session {
         }
         let mut requests = Vec::new();
         let cdir = xdg_dir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config");
-        let global = ep("MISE_GLOBAL_CONFIG_FILE");
+        let explicit = ep("MISE_GLOBAL_CONFIG_FILE");
+        let global_path = explicit
+            .clone()
+            .or_else(|| Some(cdir.as_ref()?.join("config.toml")));
         let in_cfg = |p: &Path| {
-            cdir.as_ref().is_some_and(|c| p.starts_with(c)) || global.as_deref() == Some(p)
+            let parent = p.parent().map(|d| canon_or(d.into()));
+            parent
+                .zip(cdir.as_ref())
+                .is_some_and(|(d, c)| d.starts_with(c))
+                || explicit.as_deref() == Some(p)
         };
         for row in &listed {
             if !row
@@ -243,14 +223,15 @@ impl Session {
             let id = file_id(&row.entry).ok_or_else(|| unverified(d(&row.entry)))?;
             // mise may deduplicate a global link using the project spelling.
             let origin = base.iter().find(|g| {
-                (in_cfg(&g.entry) || g.override_flag || is_system(&g.entry))
+                (row.entry != g.entry || in_cfg(&g.entry) || g.override_flag || is_system(&g.entry))
                     && file_id(&g.entry) == Some(id)
             });
             let l = origin.unwrap_or(row);
             let canon = l.entry.canonicalize().map_err(unverified)?;
             let (reqs, multi_alias) = l.requests(&canon)?;
             let global = origin.is_some() || self.3.is_none() && in_cfg(&l.entry);
-            let (class, blk) = self.classify(l, &canon, &cs, global, in_cfg(&canon));
+            let late_global = global_path.as_deref().and_then(file_id) == Some(id);
+            let (class, blk) = self.classify(l, &canon, &cs, global, in_cfg(&canon), late_global);
             let edit = matches!(class, Class::Project | Class::Global);
             let (scope, mut seen) = (d(&l.entry), HashSet::new());
             for lit in reqs.iter().filter(|x| seen.insert(*x)) {
@@ -274,37 +255,6 @@ impl Session {
             ins,
             ins_err,
         ))
-    }
-    fn classify(
-        &self,
-        l: &Listed,
-        canon: &Path,
-        cs: &[PathBuf],
-        global: bool,
-        target_global: bool,
-    ) -> (Class, Option<&'static str>) {
-        if l.override_flag {
-            return (Class::Override, None);
-        }
-        if is_system(&l.entry) || is_system(canon) {
-            return (Class::System, Some(t("mise.note.no_remove")));
-        }
-        if global {
-            let bad = !is_toml(&l.entry) || !is_toml(canon) || !target_global;
-            return (Class::Global, bad.then(|| t("mise.note.no_remove")));
-        }
-        let fname = l.entry.file_name().and_then(OsStr::to_str);
-        if matches!(fname, Some(".tool-versions" | ".node-version" | ".nvmrc")) {
-            return (Class::VersionFile, None);
-        }
-        if let Some(p) = &self.3 {
-            let mut parents = p.ancestors().take_while(|a| !cs.iter().any(|c| c == a));
-            if parents.any(|a| l.entry.starts_with(a) && canon.starts_with(a)) {
-                let blk = (l.entry != canon).then(|| t("mise.note.symlink_mismatch"));
-                return (Class::Project, blk);
-            }
-        }
-        (Class::Unknown, None)
     }
     pub(crate) fn recheck(&self, p: &NodePlan) -> Res<()> {
         if let Some(req) = &p.4 {
