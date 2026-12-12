@@ -1,6 +1,6 @@
 //! Explicit user-level packs installed by Skills CLI into one host's skill directory.
+use super::vercel::{Lock, vercel_lock_at, vercel_name};
 use super::vercel::{Npx, ask_source, display_source, exact_pack_source, source_id};
-use super::vercel::{vercel_lock_at, vercel_name};
 use super::{Io, Res, Skill, VERCEL, invocation};
 use crate::cli::{self, PackCommand, PackHost, PackTarget};
 use crate::dispatch::{self, Identity, Operation};
@@ -29,7 +29,7 @@ enum Act {
 struct Host(PackHost, Identity, PathBuf);
 type SMap = BTreeMap<String, String>;
 #[derive(PartialEq, Eq)]
-struct Snap(BTreeMap<String, Value>, SMap, BTreeSet<String>);
+struct Snap(Lock, SMap, BTreeSet<String>);
 fn meta(k: PackHost) -> (&'static str, &'static str, &'static str) {
     match k {
         PackHost::Claude => ("Claude Code", "claude-code", ".claude"),
@@ -91,19 +91,20 @@ impl Host {
         for n in names {
             let sh = self.1.path.join(".agents/skills").join(n);
             dispatch::path_chain(&self.1.path, &sh)?;
-            let msg = tf1("hosted_pack.err_shared_skill_exists", "path", &disp(&sh));
-            ok_or(!present(&sh)?, &msg)?;
+            if present(&sh)? {
+                return Err(tf1(
+                    "hosted_pack.err_shared_skill_exists",
+                    "path",
+                    &disp(&sh),
+                ));
+            }
         }
         Ok(())
     }
-    fn md_map(&self, s: &Snap) -> Res<BTreeMap<String, Vec<u8>>> {
+    fn manifests(&self, s: &Snap) -> Res<Vec<Vec<u8>>> {
+        let root = self.skills();
         s.1.keys()
-            .map(|n| {
-                let p = self.skills().join(n).join("SKILL.md");
-                fs::read(&p)
-                    .map(|b| (n.clone(), b))
-                    .map_err(|e| format!("{} · {e}", disp(&p)))
-            })
+            .map(|name| super::manifest(&root.join(name)))
             .collect()
     }
     fn read_removed(&self, ms: &[String]) -> Res<(bool, bool, String)> {
@@ -124,10 +125,11 @@ impl Host {
         Ok((rem.len() != ms.len(), !rem.is_empty(), msg))
     }
     fn check_unique(s: &Snap) -> Res {
+        let names = super::unique_by(s.0.keys(), |k| vercel_name(k));
         for n in s.1.keys() {
-            let cnt = s.0.keys().filter(|k| vercel_name(k) == *n).count();
-            let msg = tf1("hosted_pack.err_skill_not_unique", "name", n);
-            ok_or(dispatch::scalar(n) && cnt == 1, &msg)?;
+            if !dispatch::scalar(n) || !matches!(names.get(n), Some(Some(_))) {
+                return Err(tf1("hosted_pack.err_skill_not_unique", "name", n));
+            }
         }
         Ok(())
     }
@@ -175,9 +177,9 @@ impl Host {
             (false, env),
         );
         let before_md = if pv || act == Act::Remove {
-            BTreeMap::new()
+            Vec::new()
         } else {
-            self.md_map(&before)?
+            self.manifests(&before)?
         };
         let still_kept = Cell::new(false);
         let read = || {
@@ -192,7 +194,7 @@ impl Host {
                 return Err(t("hosted_pack.err_unverified_members").into());
             }
             Self::check_unique(&after)?;
-            let after_md = self.md_map(&after)?;
+            let after_md = self.manifests(&after)?;
             let ks: Vec<_> = after.1.keys().cloned().collect();
             let msg = if ks.is_empty() {
                 t("hosted_pack.no_host_skills_read").into()
@@ -218,7 +220,7 @@ impl Host {
     fn groups(&self, src: Option<&str>) -> Res<BTreeMap<String, Vec<String>>> {
         let snap = self.snap(src)?;
         let mut out = BTreeMap::<String, Vec<String>>::new();
-        for (n, v) in snap.1.into_iter().filter(|(n, _)| !snap.2.contains(n)) {
+        for (n, v) in snap.1 {
             out.entry(v).or_default().push(n);
         }
         Ok(out)

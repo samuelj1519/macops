@@ -2795,13 +2795,12 @@ fn wrong_host_field_types_are_not_default_values() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn project_upgrade_rechecks_selected_worktree_after_picker() -> io::Result<()> {
+fn project_upgrade(f: &Fixture, case: &str, subdir: &str) -> io::Result<Output> {
     let driver = r#"
-import os,pty,select,shutil,subprocess,sys,time
-mo,home,path,case=sys.argv[1:]
+import json,os,pty,select,shutil,subprocess,sys,time
+mo,home,path,case,subdir=sys.argv[1:]
 root=os.path.join(home,'proj')
-sub=os.path.join(root,'sub')
+sub=os.path.join(root,subdir)
 os.makedirs(os.path.join(root,'.agents/skills/demo'))
 os.makedirs(sub)
 def init(repo):
@@ -2836,6 +2835,16 @@ try:
                 os.rename(root,root+'-old')
                 shutil.copytree(root+'-old',root)
             elif case=='nested': init(sub)
+            elif case=='collision':
+                k='peer-'+os.path.basename(sub)
+                lock=root+'/skills-lock.json'
+                data=json.load(open(lock))
+                data['skills'][k]={'source':'owner/pack'}
+                data['skills'][k.upper()]={'source':'other/pack'}
+                json.dump(data,open(lock,'w'))
+            elif case=='link':
+                os.rename(root+'/.agents/skills',home+'/away')
+                os.symlink(home+'/away',root+'/.agents/skills')
             else: open(root+'/unrelated','w').write('local edit')
             seen=True
             os.write(m,b'\r')
@@ -2847,18 +2856,23 @@ finally:
 sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
+    f.script(
+        "npx",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/npx.log\"\n",
+    )?;
+    let path = format!("{}:/usr/bin:/bin", f.0.join("bin").display());
+    Command::new("python3")
+        .args(["-c", driver, env!("CARGO_BIN_EXE_macops")])
+        .arg(f.home())
+        .args([&path, case, subdir])
+        .output()
+}
+
+#[test]
+fn project_upgrade_rechecks_selected_worktree_after_picker() -> io::Result<()> {
     for case in ["edit", "single", "lost", "replace", "nested"] {
         let f = Fixture::new()?;
-        f.script(
-            "npx",
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/npx.log\"\n",
-        )?;
-        let path = format!("{}:/usr/bin:/bin", f.0.join("bin").display());
-        let out = Command::new("python3")
-            .args(["-c", driver, env!("CARGO_BIN_EXE_macops")])
-            .arg(f.home())
-            .args([&path, case])
-            .output()?;
+        let out = project_upgrade(&f, case, "sub")?;
         let log = f.home().join("npx.log");
         if matches!(case, "edit" | "single") {
             assert_eq!(out.status.code(), Some(0), "{case}: {}", text(&out));
@@ -3071,4 +3085,577 @@ fn targeted_changes_preserve_unreadable_unrelated_managed_skills() -> io::Result
         }
     }
     Ok(())
+}
+
+#[path = "common/property.rs"]
+pub mod property;
+
+// Exercise every transition while varying the number, spelling and location of its members.
+fn skill_cases(
+    name: &str,
+    salt: u64,
+    variants: usize,
+    replay: impl Fn(usize, usize, usize) -> io::Result<()>,
+) {
+    let mut i = 0;
+    let generate = |rng: &mut property::Rng| {
+        let variant = i % variants;
+        i += 1;
+        (variant, (rng.range(6), rng.range(1000)))
+    };
+    property::check_prop(name, salt, 12, generate, |&(variant, (n, key))| {
+        replay(variant, n, key).map_err(|e| e.to_string())
+    });
+}
+
+fn check_run(out: &Output, code: i32, evidence: bool) -> io::Result<()> {
+    if out.status.code() != Some(code) || !evidence {
+        return Err(io::Error::other(format!(
+            "expected {code}, got {:?}: {}",
+            out.status.code(),
+            text(out)
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn prop_shared_install_checks_the_exact_requested_destinations() {
+    skill_cases("shared_install", 0x507, 6, |change, n, key| {
+        let f = Fixture::new()?;
+        let names: Vec<_> = (0..n + 2).map(|i| format!("tool-{key}-{i}")).collect();
+        let mut lock = serde_json::json!({"version":3,"skills":{}});
+        for name in &names {
+            f.skill(name)?;
+            lock["skills"][name] = serde_json::json!({"source":"owner/pack"});
+        }
+        let chosen = &names[key % names.len()];
+        let alias = chosen.to_ascii_uppercase();
+        let log = f.home().join("npx.log");
+        let bad = format!("other-{key}");
+        let outside = f.home().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("SKILL.md"), "neighbor")?;
+        symlink(&outside, f.home().join(".agents/skills").join(&bad))?;
+        lock["skills"][&bad] = serde_json::json!({"source":"owner/pack"});
+        f.lock(&lock.to_string())?;
+        let base = ["pack", "install", "owner/pack", "--scope", "user"];
+        let mut args = base.to_vec();
+        for name in &names {
+            args.extend(["--member", name]);
+        }
+        let duplicate = [&args[..], &["--member", &alias]].concat();
+        let all = [&base[..], &["--all-members"]].concat();
+        for invalid in [&duplicate, &all] {
+            let out = f.mo(invalid)?;
+            check_run(&out, 4, !log.exists())?;
+        }
+        let one = f.mo(&[
+            "skill",
+            "upgrade",
+            chosen,
+            "--scope",
+            "user",
+            "--manager",
+            "skills",
+            "--preview",
+        ])?;
+        check_run(&one, 0, !log.exists())?;
+        match change {
+            0 => {}
+            1 => {
+                lock["skills"].as_object_mut().unwrap().remove(chosen);
+            }
+            2 => lock["skills"][chosen]["source"] = "other/repo".into(),
+            3 => lock["skills"][&alias] = serde_json::json!({"source":"other/repo"}),
+            4 => lock["skills"] = serde_json::json!({}),
+            _ => fs::remove_file(
+                f.home()
+                    .join(".agents/skills")
+                    .join(chosen)
+                    .join("SKILL.md"),
+            )?,
+        }
+        f.script("npx",&format!("#!/bin/sh\necho \"$*\" >> \"$HOME/npx.log\"\nprintf '%s' '{lock}' > \"$HOME/.agents/.skill-lock.json\"\n"))?;
+        let out = f.mo(&args)?;
+        let calls = fs::read_to_string(log)?;
+        let exact = calls.lines().count() == 1
+            && calls
+                .trim_end()
+                .ends_with(&format!("--skill {}", names.join(" ")));
+        let kept = fs::read_to_string(outside.join("SKILL.md"))? == "neighbor";
+        check_run(
+            &out,
+            if change == 0 { 0 } else { 5 },
+            exact && kept && text(&out).contains("readback unverified") == (change != 0),
+        )
+    });
+}
+
+#[test]
+fn prop_competing_project_members_never_redirect_to_user() {
+    skill_cases("skill_scope", 0x409, 5, |change, depth, key| {
+        let f = Fixture::new()?;
+        let name = format!("tool-{key}");
+        let source = format!("owner/repo-{key}");
+        let ssh = format!("git@github.com:{source}.git");
+        let lock = serde_json::json!({"skills":{&name:{"source":ssh}}});
+        f.skill(&name)?;
+        f.lock(&lock.to_string())?;
+        let root = f.home().join("repo");
+        for part in [".git/refs", ".git/objects"] {
+            fs::create_dir_all(root.join(part))?;
+        }
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(root.join(".git/config"), format!("[diff \"中文{key}\"]\n"))?;
+        let sub = root.join("sub/".repeat(depth));
+        fs::create_dir_all(&sub)?;
+        let dir = root.join(".agents/skills").join(&name);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n"))?;
+        let path = root.join("skills-lock.json");
+        match change {
+            0 => fs::write(&path, lock.to_string())?,
+            1 => fs::write(&path, "{")?,
+            2 => fs::write(&path, serde_json::json!({"skills":{&name:{}}}).to_string())?,
+            3 => fs::write(&path, r#"{"skills":{}}"#)?,
+            _ => {}
+        }
+        let run = |args: &[&str]| f.command(args)?.current_dir(&sub).output();
+        let show = run(&["skill", "show", &name, "--json"])?;
+        check_run(&show, 3, show.stdout.is_empty())?;
+        let expected = if change == 0 { 3 } else { 4 };
+        let no_writes = || !f.home().join("npx.log").exists();
+        for (kind, id) in [("skill", &name), ("pack", &source)] {
+            let remove = run(&[kind, "uninstall", id, "--manager", "skills"])?;
+            check_run(&remove, expected, no_writes())?;
+        }
+        let listed = run(&["skill", "ls", "--scope", "user", "--json"])?;
+        let rows: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
+        let scope = rows[0]["Scope"].as_str().unwrap_or("");
+        let mgr = rows[0]["Channel"].as_str().unwrap_or("");
+        check_run(
+            &listed,
+            0,
+            rows.as_array().is_some_and(|v| v.len() == 1)
+                && mgr == "skills"
+                && Path::new(scope) == f.home().join(".agents/skills"),
+        )?;
+        let pack = run(&[
+            "pack",
+            "show",
+            &source,
+            "--scope",
+            scope,
+            "--manager",
+            mgr,
+            "--json",
+        ])?;
+        let packs: serde_json::Value = serde_json::from_slice(&pack.stdout)?;
+        check_run(
+            &pack,
+            0,
+            packs[0]["source"] == source && packs[0]["members"][0]["name"] == name && no_writes(),
+        )
+    });
+}
+
+#[test]
+fn prop_gh_install_requires_unique_member_name_source_and_directory() {
+    skill_cases("gh_install", 0x513, 6, |change, n, key| {
+        let f = Fixture::new()?;
+        let h = f.home();
+        let root = h.join(".agents/skills");
+        let names: Vec<_> = (0..n + 2).map(|i| format!("tool-{key}-{i}")).collect();
+        let mut rows = vec![];
+        let mut catalog = String::new();
+        for name in &names {
+            f.skill(name)?;
+            catalog.push_str(name);
+            catalog.push_str("\tdesc\n");
+            rows.push(serde_json::json!({"skillName":name,"sourceURL":format!("https://github.com/owner/pack/tree/main/skills/{name}"),"path":root.join(name)}));
+        }
+        let i = key % names.len();
+        let peer = &names[(i + 1) % names.len()];
+        f.skill("manual")?;
+        let mut manual =
+            serde_json::json!({"skillName":"manual","sourceURL":"","path":root.join("manual")});
+        match change {
+            0 => {}
+            1 => rows[i]["sourceURL"] = "".into(),
+            2 => {
+                rows[i]["sourceURL"] =
+                    format!("https://github.com/owner/pack/tree/main/skills/{peer}").into();
+            }
+            3 => rows[i]["path"] = root.join(peer).to_string_lossy().into_owned().into(),
+            4 => manual["skillName"] = names[i].clone().into(),
+            _ => manual["path"] = rows[i]["path"].clone(),
+        }
+        rows.insert(key % (rows.len() + 1), manual);
+        fs::write(h.join("catalog"), catalog)?;
+        fs::write(h.join("installed"), serde_json::to_vec(&rows)?)?;
+        f.script("gh",r#"#!/bin/sh
+set -eu
+case "$2" in
+  install) if [ "$4" = --dir ]; then cat "$HOME/catalog"; else echo "$*" >> "$HOME/writes"; fi ;;
+  list) if [ -e "$HOME/writes" ]; then echo list >> "$HOME/reads"; cat "$HOME/installed"; else echo list >> "$HOME/before"; echo '[]'; fi ;;
+  *) exit 91 ;;
+esac
+"#)?;
+        let args = [
+            "pack",
+            "install",
+            "owner/pack",
+            "--scope",
+            "user",
+            "--manager",
+            "gh-skill",
+            "--all-members",
+        ];
+        let preview = if key % 2 == 0 { "--json" } else { "--preview" };
+        let preview = f.mo(&[&args[..], &[preview]].concat())?;
+        check_run(
+            &preview,
+            0,
+            !h.join("before").exists()
+                && !h.join("writes").exists()
+                && text(&preview).contains("--all"),
+        )?;
+        let out = f.mo(&args)?;
+        let writes = fs::read_to_string(h.join("writes"))?;
+        let reads = fs::read_to_string(h.join("reads"))?;
+        let exact = writes == format!("skill install owner/pack --all --dir {}\n", root.display());
+        let complete = text(&out).contains(&format!("Confirmed {0}/{0}", names.len()));
+        check_run(
+            &out,
+            if change == 0 { 0 } else { 5 },
+            exact
+                && complete == (change == 0)
+                && fs::read_to_string(h.join("before"))? == "list\n"
+                && reads.lines().count() == if change == 0 { 1 } else { 2 },
+        )
+    });
+}
+
+#[test]
+fn prop_project_upgrade_preserves_the_selected_worktree_and_write_set() {
+    skill_cases("project_handoff", 0x509, 7, |change, depth, key| {
+        let f = Fixture::new()?;
+        let case = [
+            "edit",
+            "single",
+            "lost",
+            "nested",
+            "replace",
+            "collision",
+            "link",
+        ][change];
+        let subdir = format!("{}sub-{key}", "nested/".repeat(depth));
+        let out = project_upgrade(&f, case, &subdir)?;
+        let log = f.home().join("npx.log");
+        if change >= 2 {
+            return check_run(&out, 4, !log.exists());
+        }
+        let calls = fs::read_to_string(log)?;
+        let member = if change == 1 { "demo " } else { "" };
+        let exact = format!(
+            "-C {}/proj skills update {member}--project --source owner/pack\n",
+            f.home().display()
+        );
+        check_run(
+            &out,
+            0,
+            calls.ends_with(&exact) && calls.lines().count() == 1,
+        )
+    });
+}
+
+#[test]
+fn prop_gh_upgrade_rechecks_paths_after_the_last_query_and_never_replays() {
+    skill_cases("gh_upgrade", 0x512, 6, |change, n, key| {
+        let f = Fixture::new()?;
+        let h = f.home();
+        let root = h.join(".agents/skills");
+        let names: Vec<_> = (0..n + 2).map(|i| format!("member-{key}-{i}")).collect();
+        let target = &names[key % names.len()];
+        let mut rows = vec![];
+        for name in &names {
+            f.skill(name)?;
+            rows.push(serde_json::json!({"skillName":name,"sourceURL":"owner/pack","version":"v1","path":root.join(name)}));
+        }
+        fs::write(h.join("rows"), serde_json::to_vec(&rows)?)?;
+        let at = [0, 3, 3, 4, 4, 0][change];
+        let moved = if matches!(change, 2 | 4) {
+            root.clone()
+        } else {
+            root.join(target)
+        };
+        let write = if change == 5 {
+            format!("echo changed >> \"$HOME/.agents/skills/{target}/SKILL.md\"")
+        } else {
+            String::new()
+        };
+        f.script(
+            "gh",
+            &format!(
+                r#"#!/bin/sh
+set -eu
+case "$2" in
+  list)
+    echo list >> "$HOME/lists"
+    cat "$HOME/rows"
+    if [ "$(wc -l < "$HOME/lists")" -eq {at} ]; then
+      dir="{}"
+      mv "$dir" "$HOME/away"
+      ln -s "$HOME/away" "$dir"
+    fi ;;
+  update) echo "$*" >> "$HOME/writes"
+    {write} ;;
+  *) exit 91 ;;
+esac
+"#,
+                moved.display()
+            ),
+        )?;
+        let out = f.mo(&[
+            "pack",
+            "upgrade",
+            "owner/pack",
+            "--manager",
+            "gh-skill",
+            "--scope",
+            "user",
+        ])?;
+        let log = h.join("writes");
+        if at == 3 {
+            return check_run(&out, 4, !log.exists() && moved.is_symlink());
+        }
+        let calls = fs::read_to_string(log)?;
+        let same = calls
+            == format!(
+                "skill update {} --dir {}\n",
+                names.join(" "),
+                root.display()
+            );
+        if at == 4 {
+            return check_run(
+                &out,
+                5,
+                same && moved.is_symlink()
+                    && fs::read_to_string(h.join("lists"))?.lines().count() == 5,
+            );
+        }
+        check_run(
+            &out,
+            0,
+            same && text(&out).contains("no change observed") == (change == 0)
+                && text(&out).contains("change observed"),
+        )
+    });
+}
+
+#[test]
+fn prop_doctor_requires_verified_scope_and_unmanaged_dangling_links() {
+    skill_cases("doctor_evidence", 0x519, 4, |change, n, key| {
+        let f = Fixture::new()?;
+        let home = f.home();
+        let root = home.join([".agents/skills", ".claude/skills"][key % 2]);
+        fs::create_dir_all(&root)?;
+        let kept = root.join(format!("Managed-{key}"));
+        let valid = root.join(format!("valid-{key}"));
+        symlink("missing", &kept)?;
+        symlink(&home, &valid)?;
+        let mut stale = Vec::new();
+        for i in 0..=n {
+            let p = root.join(format!("stale-{i}"));
+            symlink(format!("missing-{i}"), &p)?;
+            stale.push(p);
+        }
+        let project = home.join(format!("not-repo-{key}"));
+        if key % 2 == 0 {
+            fs::create_dir(&project)?;
+        }
+        let bad = f.mo(&[
+            "--project-dir",
+            project.to_str().unwrap(),
+            "skill",
+            "doctor",
+            "--fix",
+        ])?;
+        check_run(
+            &bad,
+            5,
+            !text(&bad).contains("No dangling")
+                && kept.is_symlink()
+                && stale.iter().all(|p| p.is_symlink()),
+        )?;
+        let src = home.join("cz-src");
+        fs::create_dir(&src)?;
+        let alias = root.join(format!("managed-{key}"));
+        let listed = if change == 0 && alias.is_symlink() {
+            &alias
+        } else {
+            &kept
+        };
+        match change {
+            0 | 1 => f.script(
+                "chezmoi",
+                &format!(
+                    r#"#!/bin/sh
+case "$*" in
+  *source-path*) printf '%s\n' '{}' ;;
+  *target-path*) printf '%s\n' '{}' ;;
+  *managed*) printf '%s\0' '{}' ;;
+esac
+"#,
+                    src.display(),
+                    home.display(),
+                    listed.display()
+                ),
+            )?,
+            2 => f.script("chezmoi", "#!/bin/sh\nexit 22\n")?,
+            _ => fs::create_dir_all(home.join(".config/chezmoi"))?,
+        }
+        let out = f.mo(&["skill", "doctor", "--fix"])?;
+        let clean = change < 2;
+        check_run(
+            &out,
+            if clean { 0 } else { 4 },
+            kept.is_symlink()
+                && valid.is_symlink()
+                && stale.iter().all(|p| p.is_symlink() != clean),
+        )
+    });
+}
+
+#[test]
+fn prop_host_fields_and_claude_absence_remain_distinct_from_enabled() {
+    skill_cases("skill_configuration", 0x419, 4, |bad, n, key| {
+        let f = Fixture::new()?;
+        let home = f.home();
+        let name = format!("demo-{key}");
+        f.skill(&name)?;
+        for dir in [".codex", ".grok", ".zcode/cli", ".claude"] {
+            fs::create_dir_all(home.join(dir))?;
+        }
+        let boolean = if bad == 0 {
+            format!("'{key}'")
+        } else {
+            "false".into()
+        };
+        fs::write(
+            home.join(".codex/config.toml"),
+            format!("[[skills.config]]\nname='{name}'\nenabled={boolean}"),
+        )?;
+        let mut disabled = vec![format!("'{name}'"); n + 1];
+        if bad == 1 {
+            disabled.insert(key % (n + 1), key.to_string());
+        }
+        fs::write(
+            home.join(".grok/config.toml"),
+            format!("[skills]\ndisabled=[{}]", disabled.join(",")),
+        )?;
+        let mf = home.join(".agents/skills").join(&name).join("SKILL.md");
+        let setting = if bad == 2 {
+            serde_json::json!([key])
+        } else {
+            false.into()
+        };
+        fs::write(
+            home.join(".zcode/cli/config.json"),
+            serde_json::json!({"skills":{mf.to_string_lossy():{"enable":setting}}}).to_string(),
+        )?;
+        let list = f.mo(&["skill", "ls", "--scope", "user", "--json"])?;
+        let rows: serde_json::Value = serde_json::from_slice(&list.stdout)?;
+        check_run(&list, 0, rows[0]["Channel"] == "disk")?;
+        let out = f.mo(&[
+            "skill",
+            "show",
+            &name,
+            "--manager",
+            "disk",
+            "--scope",
+            "user",
+            "--json",
+        ])?;
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let states = doc["hosts"].to_string();
+        let ok = [
+            "Codex · TOML unverified",
+            "Grok · TOML unverified",
+            "ZCode · JSON unverified",
+        ]
+        .iter()
+        .enumerate()
+        .all(|(i, msg)| states.contains(msg) == (bad == i));
+        let cl = doc["claude"].to_string();
+        check_run(
+            &out,
+            0,
+            ok && states.contains("Kimi · auto + manual")
+                && cl.contains("no local location recorded")
+                && cl.contains("not configured")
+                && !cl.contains("effective mode"),
+        )
+    });
+}
+
+#[test]
+fn prop_removal_proves_both_the_directory_and_the_lock_are_gone() {
+    use std::fmt::Write as _;
+    skill_cases("skill_removal", 0x207, 4, |change, n, key| {
+        let f = Fixture::new()?;
+        let names: Vec<_> = (0..=n).map(|i| format!("member-{key}-{i}")).collect();
+        let target = &names[key % names.len()];
+        let mut lock = serde_json::json!({"skills":{}});
+        for name in &names {
+            f.skill(name)?;
+            lock["skills"][name] = serde_json::json!({"source":"owner/pack"});
+        }
+        f.lock(&lock.to_string())?;
+        let mut after = serde_json::json!({"skills":{}});
+        if change == 1 {
+            after["skills"][target.to_ascii_uppercase()] =
+                serde_json::json!({"source":"owner/pack"});
+        }
+        let mut script = String::from("#!/bin/sh\nset -eu\necho \"$*\" >> \"$HOME/writes\"\n");
+        for name in &names {
+            if name != target || change < 2 {
+                writeln!(script, "rm -r \"$HOME/.agents/skills/{name}\"").unwrap();
+            }
+        }
+        writeln!(
+            script,
+            "printf '%s' '{after}' > \"$HOME/.agents/.skill-lock.json\""
+        )
+        .unwrap();
+        if change == 3 {
+            script.push_str("chmod 000 \"$HOME/.agents/skills\"\n");
+        }
+        f.script("npx", &script)?;
+        let result = f.mo(&[
+            "pack",
+            "uninstall",
+            "owner/pack",
+            "--scope",
+            "user",
+            "--manager",
+            "skills",
+        ]);
+        let root = f.home().join(".agents/skills");
+        if change == 3 {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        }
+        let out = result?;
+        let calls = fs::read_to_string(f.home().join("writes"))?;
+        let expected = format!("skills remove {} --agent codex --global\n", names.join(" "));
+        check_run(
+            &out,
+            [0, 5, 1, 5][change],
+            calls.ends_with(&expected)
+                && calls.lines().count() == 1
+                && root.join(target).exists() == (change >= 2)
+                && text(&out).contains("All removed") == (change == 0),
+        )
+    });
 }

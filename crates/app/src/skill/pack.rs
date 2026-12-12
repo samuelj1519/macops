@@ -3,7 +3,7 @@ use super::pack_browse::{read_packs, scan_disk_blocking, vercel_update};
 use super::vercel::{
     Npx, ask_source, display_source, exact_pack_source, source_id, vercel_lock_at, vercel_name,
 };
-use super::{Ctx, GH, Io, Res, Scope, Skill, VERCEL, disk, gh_inventory, hosted, install_gh};
+use super::{Ctx, GH, Io, Res, Scope, Skill, VERCEL, disk, gh_rows, hosted, install_gh};
 use super::{launch, mutation_paths, package};
 use crate::cli::{ObjectArgs, PackCommand};
 use crate::dispatch::{self, Operation};
@@ -12,7 +12,7 @@ use crate::terminal::{picker, presentation::tty};
 use crate::util::{self, disp, jstr, need, ok_or, ok_t};
 use crate::{app, object::ObjectKey};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 type Packs<'a> = BTreeMap<(String, &'a str, PathBuf), Vec<Skill>>;
@@ -48,7 +48,7 @@ pub(crate) fn run(cmd: Option<&PackCommand>, caller: Opt<'_>, proj: Opt<'_>) -> 
         if tty() && picker::choose_one(&hdr, &opts, t("cap_skills.title_packs"), 0)? == Some(1) {
             return hosted::browse();
         }
-        return read_packs(None, false, ctx).unwrap_or_else(|e| app::stop(&e));
+        return read_packs(&ObjectArgs::default(), false, ctx).unwrap_or_else(|e| app::stop(&e));
     };
     let tgt = match inner {
         PackCommand::Native { preview, command } => {
@@ -76,8 +76,8 @@ pub(crate) fn run(cmd: Option<&PackCommand>, caller: Opt<'_>, proj: Opt<'_>) -> 
     }
     let sel = tgt.args.resolve();
     let res = match inner {
-        PackCommand::List(_) => read_packs(Some(&sel), false, ctx),
-        PackCommand::Show(_) => read_packs(Some(&sel), true, ctx),
+        PackCommand::List(_) => read_packs(&sel, false, ctx),
+        PackCommand::Show(_) => read_packs(&sel, true, ctx),
         PackCommand::Install {
             pack,
             member,
@@ -103,21 +103,22 @@ type Records = (Vec<Skill>, Vec<String>, Vec<String>);
 fn records(scopes: &[Scope], value: Opt<'_>, member: Opt<'_>) -> Res<Records> {
     let (mut rows, mut notices, mut blocking) = (Vec::new(), Vec::new(), Vec::new());
     let mgr = check_mgr(value)?;
-    let has_gh = mgr == Some(GH) || dispatch::executable("gh", &["shims"]).is_ok();
+    let gh = (mgr != Some(VERCEL)).then(|| dispatch::executable("gh", &["shims"]));
     for sc in scopes {
         for bin in [GH, VERCEL] {
             if mgr.is_some_and(|req| req != bin) {
                 continue;
             }
             let read = match bin {
-                GH => launch(GH, sc, None).and_then(|l| gh_inventory(&l, sc)),
+                GH => launch(GH, sc, gh.as_ref().and_then(|r| r.as_ref().ok()))
+                    .and_then(|l| gh_rows(&l, sc, false)),
                 _ => vercel_rows(sc, Selection::Read(member)),
             };
             match read {
                 Ok(v) => rows.extend(v),
                 Err(e) => {
                     let msg = format!("{bin} · {} · {e}", sc.1.display());
-                    if bin == VERCEL || has_gh {
+                    if bin == VERCEL || mgr == Some(GH) || matches!(gh, Some(Ok(_))) {
                         blocking.push(msg.clone());
                     }
                     notices.push(msg);
@@ -155,7 +156,9 @@ pub(super) fn vercel_rows(sc: &Scope, filter: Selection<'_>) -> Res<Vec<Skill>> 
     let clash = |n: &str| tf1("cap_skills.err_vercel_name_collision", "name", n);
     if let Selection::Write(names, src) = filter {
         for n in names {
-            ok_or(targets.insert(vercel_name(n)), &clash(n))?;
+            if !targets.insert(vercel_name(n)) {
+                return Err(clash(n));
+            }
         }
         if let Some(s) = src {
             let related = |(k, v): (&String, &serde_json::Value)| {
@@ -163,7 +166,7 @@ pub(super) fn vercel_rows(sc: &Scope, filter: Selection<'_>) -> Res<Vec<Skill>> 
             };
             targets.extend(recs.iter().filter_map(related));
         }
-        mutation_paths(sc, &targets.iter().cloned().collect::<Vec<_>>(), VERCEL)?;
+        mutation_paths(sc, &targets, VERCEL)?;
     }
     let mut out = Vec::new();
     for (k, v) in recs {
@@ -172,8 +175,8 @@ pub(super) fn vercel_rows(sc: &Scope, filter: Selection<'_>) -> Res<Vec<Skill>> 
             // Keep other managed paths recognizable during the disk scan.
             Selection::Read(Some(id)) if name != id && jstr(&v, "source").is_none() => continue,
             Selection::Write(..) if !targets.contains(&name) => continue,
-            Selection::Write(..) => ok_or(seen.insert(name.clone()), &clash(&name))?,
-            Selection::Read(_) => {}
+            Selection::Write(..) if !seen.insert(name.clone()) => return Err(clash(&name)),
+            _ => {}
         }
         let src = need(jstr(&v, "source"), "cap.err_vercel_lock_format")?.to_owned();
         let path = sc.1.join(&name);
@@ -291,7 +294,8 @@ fn install_vercel(scopes: &[Scope], src: &str, mems: &[String], fl: (bool, bool)
     let op = npx.op(hd, &args, primary.3.is_some());
     let read = || {
         let a = obs()?;
-        let complete = mems.iter().all(|m| a.iter().any(|r| r.0 == vercel_name(m)));
+        let names: HashSet<_> = a.iter().map(|r| &r.0).collect();
+        let complete = mems.iter().all(|m| names.contains(&vercel_name(m)));
         ok_t(complete, "cap_skills.err_readback_incomplete")?;
         let c = a.len().to_string();
         Ok((a != before, tf1("cap_skills.verified_count", "count", &c)))
@@ -319,8 +323,8 @@ pub(super) fn change(
     let valid = [dispatch::scalar(id), source_id(id)][usize::from(pack)];
     ok_t(valid, "cap_skills.err_invalid_target")?;
     let pv = crate::cli::preview_only(pv);
-    let (scopes, scope_notices) = res_scopes_checked(target.scope.as_deref(), ctx)?;
-    let mgr = target.manager.as_deref();
+    let (mgr, _, scope) = target.parts();
+    let (scopes, scope_notices) = res_scopes_checked(scope, ctx)?;
     let (rows, mut notices, mut blocking) = records(&scopes, mgr, (!pack).then_some(id))?;
     let matching = filter_rows(&rows, pack, id);
     let wanted: Vec<_> = if pack {
@@ -343,16 +347,14 @@ pub(super) fn change(
             }
         }
     }
-    let miss = if notices.is_empty() {
-        tf1("cap_skills.err_not_found", "id", id)
-    } else {
-        let ns = notices.join(" / ");
-        tf(
-            "cap_skills.err_not_found_with_notices",
-            &[("id", id), ("notices", &ns)],
-        )
-    };
-    ok_or(!groups.is_empty(), &miss)?;
+    if groups.is_empty() {
+        let key = "cap_skills.err_not_found_with_notices";
+        return Err(if notices.is_empty() {
+            tf1("cap_skills.err_not_found", "id", id)
+        } else {
+            crate::i18n::tf2(key, "id", id, "notices", &notices.join(" / "))
+        });
+    }
     if !blocking.is_empty() {
         let notices = blocking.join(" / ");
         let msg = tf1("cap_skills.err_unverified_scopes", "notices", &notices);
@@ -363,11 +365,10 @@ pub(super) fn change(
         let vs = [("manager", *m), ("dir", &d), ("count", &c)];
         tf("cap_skills.scope_choice_label", &vs)
     };
-    let labels: Vec<_> = groups.iter().map(fmt).collect();
     let (sc, mgr, first) = if groups.len() == 1 {
         &groups[0]
     } else if tty() {
-        let tbl: Vec<_> = labels.iter().map(|l| vec![l.clone()]).collect();
+        let tbl: Vec<_> = groups.iter().map(|g| vec![fmt(g)]).collect();
         let hdr = [t("cap_skills.col_install_scope")];
         let res = picker::choose_one(&hdr, &tbl, t("cap_skills.title_pick_scope"), 0);
         let Some(i) = res.map_err(|e| e.to_string())? else {
@@ -375,7 +376,7 @@ pub(super) fn change(
         };
         &groups[i]
     } else {
-        let choices = labels.join(" / ");
+        let choices = groups.iter().map(fmt).collect::<Vec<_>>().join(" / ");
         let msg = tf1("cap_skills.err_multiple_scopes", "choices", &choices);
         return Ok(app::stop_code(3, &msg));
     };
@@ -387,24 +388,23 @@ pub(super) fn change(
 }
 fn select_edit(sc: &Scope, rows: &[Skill], id: &str, (pack, rm): (bool, bool)) -> Res<Vec<Skill>> {
     let sel = filter_rows(rows, pack, id);
+    let key = |r: &Skill| r.0.to_ascii_lowercase();
     if !rm {
-        let phys = disk(&sc.1, "disk");
+        let phys = disk(&sc.1, "disk", &HashSet::new());
+        let by_name = super::unique_by(&phys, key);
         let clash = |r: &Skill| {
-            phys.iter()
-                .any(|c| c.4 != r.4 && c.0.eq_ignore_ascii_case(&r.0))
+            by_name
+                .get(&key(r))
+                .is_some_and(|v| v.is_none_or(|c| c.4 != r.4))
         };
         ok_t(!sel.iter().any(clash), "cap_skills.err_shared_name_clash")?;
     }
-    for r in &sel {
-        let count = rows
-            .iter()
-            .filter(|c| c.0.eq_ignore_ascii_case(&r.0))
-            .count();
-        ok_t(
-            dispatch::scalar(&r.0) && count == 1,
-            "cap_skills.err_skill_ambiguous_or_unsafe",
-        )?;
-    }
+    let by_name = super::unique_by(rows, key);
+    let valid = |r: &Skill| dispatch::scalar(&r.0) && matches!(by_name.get(&key(r)), Some(Some(_)));
+    ok_t(
+        sel.iter().all(valid),
+        "cap_skills.err_skill_ambiguous_or_unsafe",
+    )?;
     Ok(sel)
 }
 fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: ChangeFlags) -> Res<Io> {
@@ -414,7 +414,7 @@ fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Change
     let names: Vec<_> = exp.iter().map(|r| r.0.clone()).collect();
     let cur_sel = || {
         let rows = match &gh {
-            Some(l) => gh_inventory(l, sc)?,
+            Some(l) => gh_rows(l, sc, false)?,
             None => vercel_rows(sc, Selection::Write(&names, pack.then_some(id)))?,
         };
         select_edit(sc, &rows, id, (pack, rm))
@@ -452,12 +452,10 @@ fn edit_group(sc: &Scope, mgr: &'static str, exp: &[Skill], id: &str, fl: Change
         }
         _ => return Err(t("cap_skills.err_executor_uninit").into()),
     };
-    let md = |rs: &[Skill]| -> Res<Vec<Vec<u8>>> {
-        let one = |r: &Skill| {
-            let p = r.4.join("SKILL.md");
-            std::fs::read(&p).map_err(|e| format!("{} · {e}", disp(&p)))
-        };
-        rs.iter().map(one).collect()
+    let md = |rs: &[Skill]| {
+        rs.iter()
+            .map(|r| super::manifest(&r.4))
+            .collect::<Res<Vec<_>>>()
     };
     let before_md = if rm || pv { Vec::new() } else { md(&first)? };
     let still = Cell::new(false);

@@ -5,7 +5,7 @@ use crate::i18n::{t, tf1};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::terminal::presentation::tty;
 use crate::{object::ObjectKey, util, util::ok_or};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -30,19 +30,24 @@ pub(crate) fn native_value(val: &str) -> bool {
 }
 pub(crate) fn source_id(v: &str) -> bool {
     let abs = Path::new(v).is_absolute() && v.len() > 1;
-    let gh = v
-        .split_once('/')
-        .is_some_and(|(a, b)| dispatch::scalar(a) && dispatch::scalar(b));
-    !v.chars().any(char::is_control) && (abs || gh)
+    (abs && !v.chars().any(char::is_control)) || pair(v)
+}
+fn pair(v: &str) -> bool {
+    v.split_once('/')
+        .is_some_and(|(a, b)| dispatch::scalar(a) && dispatch::scalar(b))
+}
+fn strip_repo(s: &str) -> &str {
+    s.strip_prefix("https://github.com/")
+        .or_else(|| s.strip_prefix("git@github.com:"))
+        .unwrap_or(s)
+        .trim_end_matches('/')
 }
 pub(crate) fn display_source(src: &str) -> String {
     let plain = src.strip_prefix("file://").unwrap_or(src);
     if Path::new(plain).is_absolute() {
         return plain.trim_end_matches('/').into();
     }
-    let gh = src.strip_prefix("https://github.com/");
-    let gh = gh.or_else(|| src.strip_prefix("git@github.com:"));
-    let bare = gh.unwrap_or(src).trim_end_matches('/');
+    let bare = strip_repo(src);
     let h = bare.split_once("/tree/").map_or(bare, |(h, _)| h);
     let repo = h.trim_end_matches(".git");
     if source_id(repo) {
@@ -59,12 +64,6 @@ pub(crate) fn exact_pack_source(actual: &str, req: &str) -> bool {
     }
 }
 pub(crate) fn same_source(actual: &str, req: &str) -> bool {
-    fn strip(s: &str) -> &str {
-        s.strip_prefix("https://github.com/")
-            .or_else(|| s.strip_prefix("git@github.com:"))
-            .unwrap_or(s)
-            .trim_end_matches('/')
-    }
     if Path::new(req).is_absolute() {
         let a = Path::new(actual.strip_prefix("file://").unwrap_or(actual));
         let dd = |p: &Path| p.components().any(|c| matches!(c, Component::ParentDir));
@@ -72,7 +71,7 @@ pub(crate) fn same_source(actual: &str, req: &str) -> bool {
             && !dd(Path::new(req))
             && (a == Path::new(req) || (a.is_absolute() && a.starts_with(req)));
     }
-    let (clean, r) = (strip(actual), strip(req));
+    let (clean, r) = (strip_repo(actual), strip_repo(req));
     let cr = clean.strip_suffix(".git").unwrap_or(clean);
     let rr = r.strip_suffix(".git").unwrap_or(r);
     let head = clean
@@ -167,10 +166,6 @@ pub(crate) fn names(text: &str, mgr: &str) -> Res<Vec<Member>> {
         rows.filter_map(|l| l.strip_prefix("│    ").filter(|s| !s.starts_with(' ')))
             .collect()
     };
-    let pair = |v: &str| {
-        v.split_once('/')
-            .is_some_and(|(a, b)| dispatch::scalar(a) && dispatch::scalar(b))
-    };
     ok_or(
         !items.is_empty() && items.iter().all(|v| dispatch::scalar(v) || pair(v)),
         t("cap.err_unverified_members"),
@@ -181,7 +176,7 @@ pub(crate) fn names(text: &str, mgr: &str) -> Res<Vec<Member>> {
         .collect())
 }
 pub(crate) fn vercel_name(value: &str) -> String {
-    let (mut out, mut sep) = (String::new(), false);
+    let (mut out, mut sep) = (String::with_capacity(value.len().min(255)), false);
     for ch in value.to_lowercase().chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_') {
             out.push(ch);
@@ -193,7 +188,11 @@ pub(crate) fn vercel_name(value: &str) -> String {
     }
     let trim = out.trim_matches(['.', '-']);
     let fin = trim[..trim.len().min(255)].trim_matches(['.', '-']);
-    [fin, "unnamed-skill"][usize::from(fin.is_empty())].into()
+    match fin {
+        "" => "unnamed-skill".into(),
+        _ if fin.len() == out.len() => out,
+        _ => fin.into(),
+    }
 }
 pub(crate) fn read_json(base: &Path, path: &Path, depth: usize) -> Res<Option<Value>> {
     if !util::present(path)? {
@@ -204,16 +203,17 @@ pub(crate) fn read_json(base: &Path, path: &Path, depth: usize) -> Res<Option<Va
     let lim = [depth, util::DEFAULT_MAX_DEPTH][usize::from(depth == 0)];
     util::parse_json_depth(&raw, lim).map(Some)
 }
-pub(crate) fn vercel_lock_at(anchor: &Path, path: &Path) -> Res<BTreeMap<String, Value>> {
+pub(crate) type Lock = Map<String, Value>;
+pub(crate) fn vercel_lock_at(anchor: &Path, path: &Path) -> Res<Lock> {
     let err = |e: String| tf1("cap.err_read_vercel_lock", "err", &e);
-    let Some(v) = read_json(anchor, path, 128).map_err(err)? else {
-        return Ok(BTreeMap::new());
+    let Some(mut v) = read_json(anchor, path, 128).map_err(err)? else {
+        return Ok(Lock::new());
     };
-    let o = util::need(
-        v.get("skills").and_then(Value::as_object),
+    let records = v.get_mut("skills").and_then(Value::as_object_mut);
+    Ok(std::mem::take(util::need(
+        records,
         "cap.err_vercel_lock_format",
-    )?;
-    Ok(o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    )?))
 }
 pub(crate) struct Npx(pub(crate) Launch, Identity, pub(crate) Workspace, Identity);
 fn npx_on_path() -> Res<(PathBuf, OsString)> {

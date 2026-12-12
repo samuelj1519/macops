@@ -784,3 +784,94 @@ json.dump(doc,open(p,'w'))
     }
     Ok(())
 }
+
+#[path = "common/property.rs"]
+pub mod property;
+
+#[test]
+fn prop_host_refresh_requires_each_original_member_and_a_unique_fresh_record() {
+    use property::{Rng, check_prop};
+    let mut step = 0;
+    let make = |rng: &mut Rng| {
+        let change = step % 5;
+        step += 1;
+        ((rng.range(4), rng.range(8)), (rng.range(1000), change))
+    };
+    let run =
+        |&((host, n), (suffix, change)): &((usize, usize), (usize, usize))| -> io::Result<()> {
+            let (arg, dir) = [
+                ("claude", CLAUDE),
+                ("continue", ".continue"),
+                ("agy", ".gemini/config"),
+                ("windsurf", ".codeium/windsurf"),
+            ][host];
+            let f = Fixture::new()?;
+            let op = ["upgrade", PACK, "--host", arg];
+            let mut initial = serde_json::json!({"version":3, "skills":{}});
+            let fresh = format!("2096-02-29T23:59:59.{suffix:03}Z");
+            let item = serde_json::json!({"updatedAt":fresh, "source":PACK});
+            let lock = format!("{dir}/{LOCK}");
+            let names: Vec<_> = (0..n + 2).map(|i| format!("skill-{suffix}-{i}")).collect();
+            for name in &names {
+                initial["skills"][name] = item.clone();
+                f.put(&format!("{dir}/skills/{name}/SKILL.md"), name)?;
+            }
+            let target = &names[suffix % names.len()];
+            let mut collision = initial.clone();
+            collision["skills"][target.to_ascii_uppercase()] =
+                serde_json::json!({"updatedAt":fresh, "source":"other/repo"});
+            fs::write(
+                f.0.join("bin/npx"),
+                format!(
+                    "#!/bin/sh\necho call >> \"$HOME/native.log\"\ncp \"$HOME/after\" \"$HOME/{lock}\"\n"
+                ),
+            )?;
+            let reason = format!("Cannot uniquely identify skill · {target}");
+            let collision = collision.to_string();
+            f.put("after", &collision)?;
+            f.put(&lock, &collision)?;
+            let pre = f.run(&op)?;
+            if pre.status.code() != Some(1)
+                || !outcome(&pre).contains(&reason)
+                || !f.calls()?.is_empty()
+            {
+                return Err(io::Error::other(outcome(&pre)));
+            }
+            f.put(&lock, &initial.to_string())?;
+            let post = f.run(&op)?;
+            if post.status.code() != Some(5)
+                || outcome(&post).matches(&reason).count() != 2
+                || f.calls()? != "call\n"
+                || fs::read_to_string(f.home().join(&lock))? != collision
+            {
+                return Err(io::Error::other(outcome(&post)));
+            }
+            f.put(&lock, &initial.to_string())?;
+            let mut after = initial;
+            after["skills"]["extra"] = item;
+            f.put(&format!("{dir}/skills/extra/SKILL.md"), "extra")?;
+            match change {
+                0 => {}
+                1 => {
+                    after["skills"].as_object_mut().unwrap().remove(target);
+                }
+                2 => after["skills"][target]["source"] = "other/repo".into(),
+                3 => after["skills"][target]["updatedAt"] = "2000-01-01T00:00:00.000Z".into(),
+                _ => after["skills"][target]["updatedAt"] = "2100-02-29T00:00:00.000Z".into(),
+            }
+            f.put("after", &after.to_string())?;
+            let res = f.run(&op)?;
+            let expected = if change == 0 { 0 } else { 5 };
+            if res.status.code() != Some(expected)
+                || f.calls()? != "call\ncall\n"
+                || fs::read_to_string(f.home().join(format!("{dir}/skills/{target}/SKILL.md")))?
+                    != *target
+            {
+                return Err(io::Error::other(outcome(&res)));
+            }
+            Ok(())
+        };
+    check_prop("hosted_ownership", 0x514, 12, make, |case| {
+        run(case).map_err(|e| e.to_string())
+    });
+}

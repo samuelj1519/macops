@@ -8,7 +8,7 @@ use crate::i18n::{t, tf1, tf2};
 use crate::native_app::execution::Launch;
 use crate::object::ObjectKey;
 use crate::plugin::codex as codex_plugin;
-use crate::util::{disp, need, ok_or, ok_t};
+use crate::util::{disp, need, ok_t};
 use std::collections::BTreeSet;
 use std::path::Path;
 fn resolve_gh(
@@ -18,8 +18,12 @@ fn resolve_gh(
     reqs: &[String],
     all: bool,
 ) -> Res<Vec<Member>> {
-    let ((src, loc), cat) = (s, catalog(ln, sc, GH, s.0)?);
-    let mut sel = if all { cat.clone() } else { Vec::new() };
+    let ((src, loc), mut cat) = (s, catalog(ln, sc, GH, s.0)?);
+    let mut sel = if all {
+        std::mem::take(&mut cat)
+    } else {
+        Vec::new()
+    };
     for req in reqs.iter().filter(|_| !all) {
         let name = if is_path(req) {
             ok_t(
@@ -57,8 +61,7 @@ fn resolve_gh(
     ok_t(all || sel.len() == 1, "skill.err_gh_single_or_all")?;
     let loc_ok = loc.is_none() || all || cat.iter().filter(|(_, n)| *n == sel[0].1).count() == 1;
     ok_t(loc_ok, "skill.err_local_source_ambiguous")?;
-    let ns: Vec<_> = sel.iter().map(|(_, n)| n.clone()).collect();
-    mutation_paths(sc, &ns, GH)?;
+    mutation_paths(sc, sel.iter().map(|(_, n)| n), GH)?;
     Ok(sel)
 }
 fn is_path(req: &str) -> bool {
@@ -88,18 +91,20 @@ fn member_origin(src: &str, actual: &str, (sel, name): &Member) -> bool {
         && local_member(Path::new(src), dir).as_ref() == Ok(name)
 }
 fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Option<Skill>>> {
-    let rows = gh_rows(ln, sc)?;
+    let rows = gh_rows(ln, sc, true)?;
+    let by_name = super::unique_by(&rows, |r| &r.0);
+    let by_path = super::unique_by(&rows, |r| &r.4);
     let read = |member: &Member| {
         let n = &member.1;
         let path = sc.1.join(n);
         dispatch::path_chain(&sc.0.path, &path.join("SKILL.md"))?;
-        let mut it = rows.iter().filter(|r| r.0 == *n || r.4 == path);
-        let found = it.next();
-        let msg = tf1("skill.err_source_readback_ambiguous", "name", n);
-        ok_or(it.next().is_none(), &msg)?;
-        Ok(found
-            .filter(|r| r.0 == *n && r.4 == path && member_origin(src, &r.2, member))
-            .cloned())
+        match (by_name.get(n), by_path.get(&path)) {
+            (Some(Some(a)), Some(Some(b))) if a == b => {
+                Ok(member_origin(src, &a.2, member).then(|| (*a).clone()))
+            }
+            (None, None | Some(Some(_))) | (Some(Some(_)), None) => Ok(None),
+            _ => Err(tf1("skill.err_source_readback_ambiguous", "name", n)),
+        }
     };
     ms.iter().map(read).collect()
 }
@@ -122,7 +127,11 @@ pub(super) fn install_gh(
     let mut args = ["skill", "install", src, pick].map(str::to_owned).to_vec();
     args.extend(local.is_some().then(|| "--from-local".into()));
     args.extend(["--dir".into(), disp(&sc.1)]);
-    let before = observed_gh(&ln, sc, src, &ms).ok();
+    let before = if crate::cli::preview_only(pv) {
+        None
+    } else {
+        observed_gh(&ln, sc, src, &ms).ok()
+    };
     let key = ObjectKey::new(GH, src, &sc.1.to_string_lossy());
     let sels: Vec<_> = ms.iter().map(|(s, _)| s.as_str()).collect();
     let tag = crate::i18n::pick(all, "skill.tag_member", "skill.tag_pack");

@@ -9,6 +9,7 @@ use crate::terminal::picker::{self, ActionItem, Flow};
 use crate::terminal::{operation, presentation, presentation::tty};
 use crate::util::{self, disp, ok_or, ok_t};
 use crate::{app, dispatch, help, object::ObjectKey};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 pub(super) fn vercel_update(
@@ -26,7 +27,8 @@ pub(super) fn vercel_update(
     let names: Vec<_> = rows.iter().map(|r| r.0.clone()).collect();
     let check = || {
         let cur = vercel_rows(sc, Selection::Write(&names, pack.then_some(src)))?;
-        let ok = rows.iter().all(|r| cur.contains(r));
+        let current: HashSet<_> = cur.iter().collect();
+        let ok = rows.iter().all(|r| current.contains(r));
         ok_t(ok, "cap_skills.err_install_record_changed")
     };
     if let Err(e) = check() {
@@ -89,6 +91,9 @@ pub(super) fn scan_disk_blocking(
         Ok(None) => return,
         Err(e) => return out.push(format!("{} · {e}", disp(&sc.1))),
     };
+    let known: HashSet<_> = rows.iter().map(|r| &r.4).collect();
+    let exact: HashSet<_> = wanted.iter().collect();
+    let folded: HashSet<_> = wanted.iter().map(|n| n.to_ascii_lowercase()).collect();
     for e in entries {
         let (p, fname) = (e.path(), e.file_name().to_string_lossy().into_owned());
         if let Err(err) = p.symlink_metadata() {
@@ -97,15 +102,12 @@ pub(super) fn scan_disk_blocking(
         }
         let mf = p.join("SKILL.md");
         let hit = |txt: &str| {
-            let sn = skill_name(txt);
-            wanted
-                .iter()
-                .any(|w| fname.eq_ignore_ascii_case(w) || sn.as_deref() == Some(w))
+            folded.contains(&fname.to_ascii_lowercase())
+                || skill_name(txt).is_some_and(|n| exact.contains(&n))
         };
-        match mf.metadata() {
-            Err(err) if super::doctor::is_dangling_err(&err) => {}
-            Err(err) => out.push(format!("{} · {err}", disp(&mf))),
-            Ok(m) if m.is_file() && !rows.iter().any(|r| r.4 == p) => match read_head(&mf) {
+        match super::skill_md_ok(&p) {
+            Err(err) => out.push(err),
+            Ok(true) if !known.contains(&p) => match read_head(&mf) {
                 Err(err) => out.push(format!("{} · {err}", disp(&mf))),
                 Ok(txt) if hit(&txt) => {
                     out.push(format!("{} · {}", disp(&p), t("skill.unverified")));
@@ -119,11 +121,12 @@ pub(super) fn scan_disk_blocking(
 pub(super) fn read_removed_group(sc: &Scope, first: &[Skill]) -> Res<(bool, bool, String)> {
     let (base, lock) = vercel_lock_path(sc)?;
     let (tr, mut rem) = (vercel_lock_at(&base, &lock)?, Vec::new());
+    let recorded: HashSet<_> = tr.keys().map(|n| vercel_name(n)).collect();
     for r in first {
         if util::present(&r.4)? {
             rem.push(r.0.as_str());
         } else {
-            let gone = !tr.keys().any(|n| vercel_name(n) == r.0);
+            let gone = !recorded.contains(&r.0);
             ok_or(gone, t("cap_skills.err_native_record_remains"))?;
         }
     }
@@ -167,9 +170,7 @@ const PACK_COLS: [&str; 4] = [
     "cap_skills.col_scope",
     "cap_skills.col_skill_count",
 ];
-pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) -> Res<Io> {
-    let empty = ObjectArgs::default();
-    let tgt = target.unwrap_or(&empty);
+pub(super) fn read_packs(tgt: &ObjectArgs, show: bool, ctx: Ctx<'_>) -> Res<Io> {
     let ok = (!show || tgt.id.is_some()) && tgt.id.as_deref().is_none_or(source_id);
     ok_or(ok, t("cap_skills.err_pack_source_format"))?;
     let (scopes, scope_notices) = super::pack::res_scopes_checked(tgt.scope.as_deref(), ctx)?;
@@ -182,22 +183,17 @@ pub(super) fn read_packs(target: Option<&ObjectArgs>, show: bool, ctx: Ctx<'_>) 
         for n in &notices {
             operation::warning(n)?;
         }
-        if !show && !tty() {
+        if !show && cli::output_format() != operation::OutputFormat::Text {
             let one = |((s, m, d), v): (&(String, &str, PathBuf), &Vec<Skill>)| {
                 vec![s.clone(), (*m).into(), disp(d), v.len().to_string()]
             };
             let tbl: Vec<_> = groups.iter().map(one).collect();
-            if cli::output_format().emit_keys(&PACK_COLS, &tbl)? {
-                return Ok(ExitCode::SUCCESS);
-            }
+            cli::output_format().emit_keys(&PACK_COLS, &tbl)?;
+            return Ok(ExitCode::SUCCESS);
         }
         if groups.is_empty() {
             if cli::output_format() == operation::OutputFormat::Json {
-                return if show {
-                    app::stop_code(4, t("cap_skills.empty_packs"))
-                } else {
-                    Ok(ExitCode::SUCCESS)
-                };
+                return app::stop_code(4, t("cap_skills.empty_packs"));
             }
             notices.iter().try_for_each(|n| dispatch::print(n))?;
             dispatch::print(t("cap_skills.empty_packs"))?;
@@ -243,14 +239,8 @@ fn browse_packs(tgt: &ObjectArgs, scopes: &[Scope], ctx: Ctx<'_>) -> Io {
     };
     let open = |((src, mgr, dir), ms): &((String, &str, PathBuf), Vec<Skill>)| {
         let pair = |r: &Skill| {
-            (
-                r.0.clone(),
-                if r.3 == "—" {
-                    String::new()
-                } else {
-                    r.3.clone()
-                },
-            )
+            let version = if r.3 == "—" { "" } else { &r.3 };
+            (r.0.clone(), version.to_string())
         };
         let pairs: Vec<_> = ms.iter().map(pair).collect();
         let (cnt, w) = (ms.len().to_string(), presentation::table_width());

@@ -8,14 +8,15 @@ mod pack_browse;
 pub(crate) mod vercel;
 use crate::cli::{self, ObjectArgs, SkillCommand, SkillMode};
 use crate::dispatch::{self, Identity, Worktree};
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf, tf1, tf2};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::terminal::operation;
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::tty;
-use crate::util::{self, disp, jstr, ok_or};
+use crate::util::{self, disp, jstr, need, ok_or};
 use crate::{app, catalog, output};
 use gh::install_gh;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::{env, fs, process::ExitCode};
@@ -53,7 +54,7 @@ impl Scope {
     }
 }
 // 0: name, 1: manager, 2: source, 3: version, 4: path, 5: root
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Skill(
     pub(super) String,
     pub(super) &'static str,
@@ -62,6 +63,20 @@ pub(crate) struct Skill(
     pub(super) PathBuf,
     pub(super) PathBuf,
 );
+// Keep duplicate keys distinct from absent ones, even if both records are identical.
+fn unique_by<'a, T, K: Eq + std::hash::Hash>(
+    items: impl IntoIterator<Item = &'a T>,
+    key: impl Fn(&'a T) -> K,
+) -> HashMap<K, Option<&'a T>> {
+    let mut index = HashMap::new();
+    for item in items {
+        index
+            .entry(key(item))
+            .and_modify(|v| *v = None)
+            .or_insert(Some(item));
+    }
+    index
+}
 impl Skill {
     pub(crate) fn new(
         name: String,
@@ -71,45 +86,35 @@ impl Skill {
     ) -> Self {
         Self(name, mgr, src, String::new(), p, r)
     }
-    fn matches(&self, sel: &ObjectArgs, scopes: &[Scope]) -> bool {
-        let sc = |v: &str| {
-            v == self.5.to_string_lossy()
-                || scopes.iter().any(|s| {
-                    let ok = [matches!(v, "user" | "global"), v == "project"]
-                        [usize::from(s.3.is_some())];
-                    self.5 == s.1 && ok
-                })
+    fn matches(&self, sel: &ObjectArgs, scopes: &[Scope], mode: Option<SkillMode>) -> bool {
+        let (manager, id, scope) = sel.parts();
+        let in_scope = |v: &str| match v {
+            "user" | "global" | "project" => scopes
+                .iter()
+                .any(|sc| sc.1 == self.5 && sc.3.is_some() == (v == "project")),
+            _ => v == self.5.to_string_lossy(),
         };
-        sel.id.as_deref().is_none_or(|id| self.0 == id)
-            && sel.manager.as_deref().is_none_or(|m| self.1 == m)
-            && sel.scope.as_deref().is_none_or(sc)
+        id.is_none_or(|n| self.0 == n)
+            && manager.is_none_or(|m| self.1 == m)
+            && scope.is_none_or(in_scope)
+            && mode.is_none_or(|m| match m {
+                SkillMode::Auto => self.mode() == "auto",
+                SkillMode::Manual => self.mode() == "manual",
+            })
     }
-    pub(crate) fn mode(&self) -> &'static str {
+    fn mode(&self) -> &'static str {
         invocation::frontmatter_mode(&self.4)
     }
-    fn matches_mode(&self, mode: Option<SkillMode>) -> bool {
-        match mode {
-            None => true,
-            Some(SkillMode::Auto) => self.mode() == "auto",
-            Some(SkillMode::Manual) => self.mode() == "manual",
-        }
-    }
     fn cells(&self, home: &Path, raw_scope: bool) -> Vec<String> {
-        let ch = if !raw_scope && self.1 == "disk" {
-            ".agents"
-        } else {
-            self.1
+        let ch = match (raw_scope, self.1) {
+            (false, "disk") => ".agents",
+            _ => self.1,
         };
         let ver = [&self.3, "—"][usize::from(self.3.is_empty())];
         let src = [&self.2, "—"][usize::from(self.2 == t("skill.unverified"))];
-        let root = if raw_scope {
-            disp(&self.5)
-        } else {
-            let fmt = |x: &Path| format!("~/{}", x.display());
-            self.5
-                .strip_prefix(home)
-                .ok()
-                .map_or_else(|| disp(&self.5), fmt)
+        let root = match self.5.strip_prefix(home) {
+            Ok(x) if !raw_scope => format!("~/{}", x.display()),
+            _ => disp(&self.5),
         };
         vec![
             self.0.clone(),
@@ -142,15 +147,15 @@ impl Skill {
 pub(crate) fn run(c: Option<&SkillCommand>, caller: Option<&str>, proj: Option<&str>) -> Io {
     let ctx = (caller, proj);
     let Some(inner) = c else {
-        return match read_skills(None, false, None, ctx) {
+        return match read_skills(&ObjectArgs::default(), false, None, ctx) {
             Ok(code) => code,
             Err(e) => dispatch::print(&tf1("cap_skills.source_unverified", "err", &e))
                 .map(|()| ExitCode::SUCCESS),
         };
     };
     let res = match inner {
-        SkillCommand::List { args, mode } => read_skills(Some(&args.resolve()), false, *mode, ctx),
-        SkillCommand::Show(args) => read_skills(Some(&args.resolve()), true, None, ctx),
+        SkillCommand::List { args, mode } => read_skills(&args.resolve(), false, *mode, ctx),
+        SkillCommand::Show(args) => read_skills(&args.resolve(), true, None, ctx),
         SkillCommand::Install { write: w, source } => pack::install_cap(
             &w.args.resolve(),
             source.as_deref(),
@@ -173,28 +178,19 @@ pub(crate) fn run(c: Option<&SkillCommand>, caller: Option<&str>, proj: Option<&
     };
     res.unwrap_or_else(|e| app::stop(&e))
 }
-fn read_skills(
-    target: Option<&ObjectArgs>,
-    show: bool,
-    mode: Option<SkillMode>,
-    ctx: Ctx<'_>,
-) -> Res<Io> {
-    let empty = ObjectArgs::default();
-    let tgt = target.unwrap_or(&empty);
-    let sc = tgt.scope.as_deref();
-    let bad = tgt
-        .id
-        .as_deref()
-        .is_some_and(|n| n.is_empty() || n.contains('/'));
+fn read_skills(tgt: &ObjectArgs, show: bool, mode: Option<SkillMode>, ctx: Ctx<'_>) -> Res<Io> {
+    let (_, id, sc) = tgt.parts();
+    let bad = id.is_some_and(|n| n.is_empty() || n.contains('/'));
     ok_or(!bad, t("cap_skills.err_find_by_skill_name"))?;
     let home = dispatch::home()?;
     let cdir = invocation::codex_skills_dir(&home.path);
-    let ccan = cdir.canonicalize().ok();
     let is_cx = |s: &str| {
         let d = Path::new(s);
         d == cdir
             || d == home.path.join(".codex/skills")
-            || (ccan.is_some() && d.canonicalize().ok() == ccan)
+            || cdir
+                .canonicalize()
+                .is_ok_and(|p| d.canonicalize().is_ok_and(|r| r == p))
     };
     let (scopes, scope_notices) = if sc.is_some_and(is_cx) {
         (Vec::new(), Vec::new())
@@ -235,8 +231,10 @@ pub(super) fn launch(mgr: &str, sc: &Scope, prog: Option<&Identity>) -> Res<Laun
     Ok(Launch::with_env(program, env))
 }
 pub(super) fn query(ln: &Launch, sc: &Scope, args: &[String], gh: bool) -> Res<String> {
-    let (mut cmd, ws) = (ln.clone(), Workspace::open()?);
+    let mut cmd = ln.clone();
+    let ws;
     if gh {
+        ws = Workspace::open()?;
         cmd.env.insert(
             "XDG_STATE_HOME".into(),
             ws.scratch_dir("gh-state")?.into_os_string(),
@@ -259,45 +257,38 @@ pub(super) fn skill_md_ok(p: &Path) -> Res<bool> {
         Err(e) => Err(format!("{} · {e}", disp(&mf))),
     }
 }
-pub(super) fn gh_inventory(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
-    let mut rows = gh_rows(ln, sc)?;
-    rows.retain(|r| !r.2.is_empty());
-    Ok(rows)
-}
-fn gh_rows(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
+fn gh_rows(ln: &Launch, sc: &Scope, manual: bool) -> Res<Vec<Skill>> {
     if !util::present(&sc.1)? {
         return Ok(Vec::new());
     }
     let dir = sc.1.to_string_lossy();
     let flds = "skillName,sourceURL,scope,version,pinned,path";
     let args = ["skill", "list", "--dir", &dir, "--json", flds].map(str::to_owned);
-    let val = util::parse_json_strict(&query(ln, sc, &args, true)?)
-        .map_err(|_| t("skill.err_catalog_unverified"))?;
+    let err = "skill.err_catalog_unverified";
+    let val = util::parse_json_strict(&query(ln, sc, &args, true)?).map_err(|_| t(err))?;
     let mut out = Vec::new();
-    for r in val
-        .as_array()
-        .ok_or_else(|| t("skill.err_catalog_not_array"))?
-    {
-        let n = util::need(jstr(r, "skillName"), "skill.err_catalog_unverified")?;
-        let s = util::need(
-            r.get("sourceURL").and_then(serde_json::Value::as_str),
-            "skill.err_catalog_unverified",
-        )?;
-        let mut p = PathBuf::from(util::need(jstr(r, "path"), "skill.err_catalog_unverified")?);
+    for r in need(val.as_array(), "skill.err_catalog_not_array")? {
+        let n = need(jstr(r, "skillName"), err)?;
+        let s = need(r["sourceURL"].as_str(), err)?;
+        let mut p = PathBuf::from(need(jstr(r, "path"), err)?);
         if p.file_name().is_some_and(|f| f == "SKILL.md") {
             p.pop();
         }
-        if p.parent() == Some(&sc.1) && skill_md_ok(&p)? {
+        if p.parent() == Some(&sc.1) && skill_md_ok(&p)? && (manual || !s.is_empty()) {
             let ver = jstr(r, "version").unwrap_or_default().into();
             out.push(Skill(n.into(), GH, s.into(), ver, p, sc.1.clone()));
         }
     }
     Ok(out)
 }
-pub(super) fn disk(root: &Path, mgr: &'static str) -> Vec<Skill> {
+fn disk(root: &Path, mgr: &'static str, known: &HashSet<&Path>) -> Vec<Skill> {
     let mut rows = Vec::new();
     for e in fs::read_dir(root).into_iter().flatten().flatten() {
-        let (p, mf) = (e.path(), e.path().join("SKILL.md"));
+        let p = e.path();
+        if known.contains(p.as_path()) {
+            continue;
+        }
+        let mf = p.join("SKILL.md");
         if mf.is_file() {
             let hd = read_head(&mf).ok().and_then(|s| skill_name(&s));
             let n = hd.unwrap_or_else(|| e.file_name().to_string_lossy().into_owned());
@@ -309,64 +300,63 @@ pub(super) fn disk(root: &Path, mgr: &'static str) -> Vec<Skill> {
             ));
         }
     }
-    rows.sort_by(|a, b| a.4.cmp(&b.4));
     rows
 }
-fn inventory(scs: &[Scope], home: &Path, sel: Option<&str>) -> (Vec<Skill>, Vec<(String, String)>) {
-    let (mut rows, native, missing, mut notices) = std::thread::scope(|s| {
-        let gh = s.spawn(|| match dispatch::executable("gh", &["shims"]) {
-            Err(e) => (Vec::new(), Some((GH, e)), Vec::new()),
-            Ok(p) => {
-                let (mut ok, mut err) = (Vec::new(), Vec::new());
+fn inventory(
+    scs: &[Scope],
+    home: &Path,
+    sel: Option<&str>,
+) -> (Vec<Skill>, Vec<(&'static str, String)>) {
+    let prog = dispatch::executable("gh", &["shims"]);
+    let (mut native, mut notices, mut rows) = std::thread::scope(|s| {
+        let gh = s.spawn(|| {
+            let (mut rows, mut errors) = (Vec::new(), Vec::new());
+            if let Ok(p) = &prog {
                 for sc in scs {
-                    match launch(GH, sc, Some(&p)).and_then(|l| gh_inventory(&l, sc)) {
-                        Ok(v) => ok.extend(v),
-                        Err(e) => err.push((GH, e)),
+                    match launch(GH, sc, Some(p)).and_then(|l| gh_rows(&l, sc, false)) {
+                        Ok(v) => rows.extend(v),
+                        Err(e) => errors.push((GH, e)),
                     }
                 }
-                (ok, None, err)
             }
+            (rows, errors)
         });
-        let (mut native, mut missing, mut notices) = (Vec::new(), Vec::new(), Vec::new());
+        let codex = invocation::codex_skills_dir(home);
+        let rows = disk(&codex, "codex", &HashSet::new());
+        let (mut native, mut notices) = (Vec::new(), Vec::new());
         for sc in scs {
             match pack::vercel_rows(sc, pack::Selection::Read(None)) {
                 Ok(v) => native.extend(v),
                 Err(e) => notices.push((VERCEL, e)),
             }
         }
-        let fs_rows: Vec<_> = scs.iter().flat_map(|sc| disk(&sc.1, "disk")).collect();
-        let mut rows = disk(&invocation::codex_skills_dir(home), "codex");
-        if let Ok((ok, m, e)) = gh.join() {
+        if let Ok((ok, errors)) = gh.join() {
             native.extend(ok);
-            missing.extend(m);
-            notices.extend(e);
+            notices.extend(errors);
         }
-        rows.extend(
-            fs_rows
-                .into_iter()
-                .filter(|f| !native.iter().any(|k| k.4 == f.4)),
-        );
-        (rows, native, missing, notices)
+        (native, notices, rows)
     });
-    rows.extend(native);
-    for (m, r) in missing {
-        if sel == Some(m) || (sel.is_none() && rows.is_empty()) {
-            notices.push((m, r));
-        }
+    let known = native.iter().map(|r| r.4.as_path()).collect();
+    rows.extend(scs.iter().flat_map(|sc| disk(&sc.1, "disk", &known)));
+    rows.append(&mut native);
+    if let Err(e) = prog
+        && (sel == Some(GH) || (sel.is_none() && rows.is_empty()))
+    {
+        notices.push((GH, e));
     }
     notices.sort();
     notices.dedup();
     rows.sort_by(|a, b| (&a.2, &a.0, &a.4).cmp(&(&b.2, &b.0, &b.4)));
-    (
-        rows,
-        notices.into_iter().map(|(m, r)| (m.into(), r)).collect(),
-    )
+    (rows, notices)
 }
 pub(super) fn open_skill(row: &Skill, home: &Path, ctx: Ctx<'_>) -> io::Result<picker::Flow> {
     let notes = [
-        tf(
+        tf2(
             "skill.note_channel_source",
-            &[("channel", row.1), ("source", &row.2)],
+            "channel",
+            row.1,
+            "source",
+            &row.2,
         ),
         tf1("skill.note_location", "path", &disp(&row.4)),
     ];
@@ -422,15 +412,13 @@ fn view_inventory(
         "skill.col_source",
         "skill.col_scope",
     ];
-    let cols = col_keys.map(t);
-    let keep = |r: &Skill| r.matches(sel, scs) && r.matches_mode(mode);
+    let keep = |r: &Skill| r.matches(sel, scs, mode);
     if tty() && !show {
+        let cols = col_keys.map(t);
         let load = || {
-            Ok(inventory(scs, home, sel.manager.as_deref())
-                .0
-                .into_iter()
-                .filter(keep)
-                .collect())
+            let (mut rows, _) = inventory(scs, home, sel.manager.as_deref());
+            rows.retain(keep);
+            Ok(rows)
         };
         let cell = |r: &Skill| r.cells(home, false);
         let open = |r: &Skill| open_skill(r, home, ctx);
@@ -438,17 +426,13 @@ fn view_inventory(
         return Ok(ExitCode::SUCCESS);
     }
     let (all, mut notices) = inventory(scs, home, sel.manager.as_deref());
-    notices.extend(scope_notices.iter().map(|n| ("project".into(), n.clone())));
+    notices.extend(scope_notices.iter().map(|n| ("project", n.clone())));
     let rows: Vec<_> = all.iter().filter(|r| keep(r)).collect();
     for (m, r) in &notices {
-        writeln!(
-            io::stderr(),
-            "{}",
-            output::sanitize(&format!("{m} · {r}"), false)
-        )?;
+        let msg = output::sanitize(&format!("{m} · {r}"), false);
+        writeln!(io::stderr(), "{msg}")?;
     }
     if show && let [row] = rows.as_slice() {
-        let cat = catalog::builtin().map_err(io::Error::other)?;
         let same: Vec<_> = all.iter().filter(|e| e.0 == row.0 && *e != *row).collect();
         let inv = invocation::lines(row, home);
         let cl = invocation::claude_skill_lines(&row.0, ctx.0, ctx.1);
@@ -457,20 +441,19 @@ fn view_inventory(
             let doc = serde_json::json!({"name":row.0,"manager":row.1,"mode":row.mode(),"source":row.2,"version":row.3,"path":disp(&row.4),"scope":disp(&row.5),"same_name":sm,"hosts":inv,"claude":cl});
             return operation::emit_json(&doc).map(|()| ExitCode::SUCCESS);
         }
-        let mut out = vec![row.line(), cat.skill_discovery.clone()];
-        out.extend(
-            same.iter()
-                .map(|o| tf1("skill.same_name_line", "line", &o.line())),
-        );
-        out.extend(inv.into_iter().chain(cl));
-        out.iter().try_for_each(|l| dispatch::print(l))?;
+        let cat = catalog::builtin().map_err(io::Error::other)?;
+        dispatch::print(&row.line())?;
+        dispatch::print(&cat.skill_discovery)?;
+        for o in same {
+            dispatch::print(&tf1("skill.same_name_line", "line", &o.line()))?;
+        }
+        inv.iter().chain(&cl).try_for_each(|l| dispatch::print(l))?;
         return Ok(ExitCode::SUCCESS);
     }
-    if !show {
+    if !show && cli::output_format() != operation::OutputFormat::Text {
         let cells: Vec<_> = rows.iter().map(|r| r.cells(home, true)).collect();
-        if cli::output_format().emit_keys(&col_keys, &cells)? {
-            return Ok(ExitCode::SUCCESS);
-        }
+        cli::output_format().emit_keys(&col_keys, &cells)?;
+        return Ok(ExitCode::SUCCESS);
     }
     if !(show && cli::output_format() == operation::OutputFormat::Json) {
         rows.iter().try_for_each(|r| dispatch::print(&r.line()))?;
@@ -533,7 +516,11 @@ pub(crate) fn dest(name: &str, mgr: &str) -> String {
         _ => name.to_ascii_lowercase(),
     }
 }
-pub(super) fn mutation_paths(sc: &Scope, names: &[String], mgr: &str) -> Res {
+fn manifest(dir: &Path) -> Res<Vec<u8>> {
+    let p = dir.join("SKILL.md");
+    fs::read(&p).map_err(|e| format!("{} · {e}", disp(&p)))
+}
+fn mutation_paths<'a>(sc: &Scope, names: impl IntoIterator<Item = &'a String>, mgr: &str) -> Res {
     if let Some(wt) = &sc.3 {
         let cur = dispatch::worktree(&sc.2.path, &dispatch::home()?.path)?;
         ok_or(&cur == wt, t("cap_skills.err_changed_after_preview"))?;
