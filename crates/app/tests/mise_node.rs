@@ -715,3 +715,156 @@ esac
         .unwrap();
     assert_eq!(miss.status.code(), Some(6), "{}", text(&miss));
 }
+
+#[test]
+fn neutral_config_identity_wins_over_project_spelling() {
+    let env = TestEnv::new("mise-scope");
+    let cfg = env.write("work/mise.toml", "[tools]\nnode='22.14.0'\n");
+    let global = env.root.join("xdg/config/mise/config.toml");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    symlink(&cfg, &global).unwrap();
+    env.write_exec(
+        "bin/mise",
+        r#"#!/bin/sh
+case "$*" in
+ *"config ls --json"*)
+    case "$*" in
+      *"--cd $PWD "*) file="$PWD/mise.toml";;
+      *) file="$XDG_CONFIG_HOME/mise/config.toml";;
+    esac
+    printf '[{"path":"%s","tools":["node"],"override":false}]\n' "$file";;
+ *"ls --current"*) echo '[]';;
+ *) echo "$*" >> "$HOME/write";;
+esac
+"#,
+    );
+    let ls = env.run(&[
+        "app",
+        "ls",
+        "--manager",
+        "mise",
+        "--scope",
+        "global",
+        "--project-dir",
+        ".",
+        "--json",
+    ]);
+    assert!(ls.status.success(), "{}", text(&ls));
+    let rows: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(rows[0]["ID"], "node@22.14.0");
+    assert_eq!(rows[0]["Scope"], global.to_str().unwrap());
+    for scope in ["project", "global"] {
+        let out = env.run(&[
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--scope",
+            scope,
+            "--id",
+            "node@22.14.0",
+            "--project-dir",
+            ".",
+        ]);
+        assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+        assert!(!env.home.join("write").exists());
+        assert_eq!(
+            fs::read_to_string(&cfg).unwrap(),
+            "[tools]\nnode='22.14.0'\n"
+        );
+    }
+}
+
+#[test]
+fn unuse_rechecks_aliases_and_neighbors_after_last_current_query() {
+    for (first, change, when, code) in [
+        ("nodejs", "node='22.14.1'", 2, 4),
+        ("nodejs", "node='22.14.1'", 1, 4),
+        ("node", "nodejs='22.14.1'", 2, 4),
+        ("node", "'core:node'='22.14.1'", 2, 4),
+        ("node", "python='3.12'", 2, 0),
+        ("node", "sibling", 2, 5),
+    ] {
+        let env = TestEnv::new("mise-current");
+        let cfg = env.write("work/mise.toml", &format!("[tools]\n{first}='22.14.0'\n"));
+        env.write("home/change", change);
+        env.write_exec(
+            "bin/mise",
+            r#"#!/bin/sh
+set -eu
+f="$PWD/mise.toml"
+case "$*" in
+ *"config ls --json"*)
+   case "$*" in
+    *"--cd $PWD "*) printf '[{"path":"%s","tools":["node"],"override":false}]\n' "$f";;
+    *) echo '[]';;
+   esac;;
+ *"ls --current"*)
+    echo x >> "$HOME/calls"
+    if [ "$(wc -l < "$HOME/calls")" -eq "$WHEN" ]; then
+      if [ "$(cat "$HOME/change")" = sibling ]; then
+        printf '[tools]\nnode=["22.14.0","22.14.1"]\n' > "$f"
+      else
+        cat "$HOME/change" >> "$f"
+      fi
+    fi
+    echo '[]';;
+ *unuse*) echo "$*" >> "$HOME/write"; sed -i '' '/^node/d' "$f";;
+ *) exit 99;;
+esac
+"#,
+        );
+        let out = env
+            .mo()
+            .env("WHEN", when.to_string())
+            .args([
+                "app",
+                "unuse",
+                "--manager",
+                "mise",
+                "--scope",
+                "project",
+                "--id",
+                "node@22.14.0",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{first} {change} {when} {}",
+            text(&out)
+        );
+        let log = fs::read_to_string(env.home.join("write")).unwrap_or_default();
+        assert_eq!(log.lines().count(), usize::from(code != 4));
+        let left = fs::read_to_string(cfg).unwrap();
+        assert_eq!(left.contains("22.14.0"), code == 4);
+        if code != 5 {
+            assert!(left.contains(change));
+        }
+    }
+}
+
+#[test]
+fn mise_node_external_link_does_not_multiply_installs_via_version_aliases() {
+    let env = TestEnv::new("node-links");
+    let dir = env.root.join("xdg/data/mise/installs/node");
+    fs::create_dir_all(&dir).unwrap();
+    symlink(&env.work, dir.join("22.14.0")).unwrap();
+    for a in ["22", "22.14"] {
+        symlink("./22.14.0", dir.join(a)).unwrap();
+    }
+    env.write_exec(
+        "bin/mise",
+        r#"#!/bin/sh
+case "$*" in *uninstall*) echo "$*" >> "$HOME/write";; *) echo '[]';; esac
+"#,
+    );
+    let ls = env.run(&["app", "ls", "--manager", "mise", "--json"]);
+    let rows: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{}", text(&ls));
+    assert_eq!(rows[0]["ID"], "node@22.14.0");
+    let out = env.run(&["app", "uninstall", "--manager", "mise", "--id", "node@22"]);
+    assert!(!out.status.success());
+    assert!(!env.home.join("write").exists());
+}

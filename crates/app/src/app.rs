@@ -362,7 +362,7 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
     let world = &v.0.1;
     let plan = match match (verb, item) {
         (Verb::Unuse, Item::Req(r)) => match world.cd_for(r.2) {
-            Some(cd) => mise::unuse_plan(&cd, r, &world.2),
+            Some(cd) => mise::unuse_plan(&cd, r),
             None => return stop(t("app.err.no_project_dir")),
         },
         (Verb::Uninstall, Item::Inst(i, true)) => {

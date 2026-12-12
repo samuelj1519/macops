@@ -3,6 +3,7 @@ use crate::i18n::{t, tf1};
 use crate::object::ObjectKey;
 use crate::util::{self, canon_or, disp as d, env_path as ep};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -114,8 +115,8 @@ pub(crate) struct NodePlan(
     pub(crate) Vec<String>,
     PathBuf,
     String,
-    Option<FileId>,
-    Vec<String>,
+    Option<Request>,
+    RefCell<Vec<String>>,
 );
 #[derive(Deserialize)]
 struct Listed {
@@ -124,6 +125,29 @@ struct Listed {
     tools: Vec<String>,
     #[serde(rename = "override")]
     override_flag: bool,
+}
+impl Listed {
+    fn requests(&self, canon: &Path) -> Res<(Vec<String>, bool)> {
+        let text = read_config(canon)?;
+        let path = d(&self.entry);
+        if let Some(r) = dynamic_reason(&text) {
+            return Err(err(crate::i18n::tf2(
+                "mise.err.dynamic_config",
+                "reason",
+                r,
+                "path",
+                &path,
+            )));
+        }
+        let result = node_requests_meta(canon, &self.entry, &text)?;
+        for v in &result.0 {
+            if v.contains("://") || matches!(v.as_str(), "latest" | "lts") || v.starts_with("lts-")
+            {
+                return Err(err(tf1("mise.err.network_node_version", "path", &path)));
+            }
+        }
+        Ok(result)
+    }
 }
 // 0: ceiling, 1: neutral, 2: mise, 3: project, 4: data_dir
 pub(crate) struct Session(PathBuf, PathBuf, PathBuf, Option<PathBuf>, PathBuf);
@@ -182,32 +206,17 @@ pub(crate) fn open(proj: Option<&Path>) -> Res<Session> {
 }
 impl Session {
     pub(crate) fn discover(&self) -> Res<World> {
-        let (cs, mut parsed) = (ceilings()?, Vec::new());
-        let mut gbase = HashSet::new();
-        if self.3.is_some() {
-            for g in self.config_ls_at(&self.1, true)? {
-                gbase.insert(g.entry.clone());
-                if let Ok(c) = fs::canonicalize(&g.entry) {
-                    gbase.insert(c);
-                }
-            }
-        }
-        for l in self.config_ls()? {
-            let es = d(&l.entry);
-            let canon = fs::canonicalize(&l.entry).map_err(|x| unverified(format!("{es}: {x}")))?;
-            let id = file_id(&canon).ok_or_else(|| unverified(d(&canon)))?;
-            let text = read_config(&canon)?;
-            if let Some(r) = dynamic_reason(&text) {
-                let m = crate::i18n::tf2("mise.err.dynamic_config", "reason", r, "path", &es);
-                return Err(err(m));
-            }
-            let (reqs, multi_alias) = node_requests_meta(&canon, &l.entry, &text)?;
-            let net = |t: &String| {
-                t.contains("://") || matches!(t.as_str(), "latest" | "lts") || t.starts_with("lts-")
-            };
-            let nmsg = tf1("mise.err.network_node_version", "path", &es);
-            ok_or(!reqs.iter().any(net), &nmsg)?;
-            parsed.push((l, canon, id, reqs, multi_alias));
+        let cs = ceilings()?;
+        let base = if self.3.is_some() {
+            self.config_ls_at(&self.1, true)?
+        } else {
+            vec![]
+        };
+        let listed = self.config_ls()?;
+        // Reject dynamic inputs before evaluating current versions. Read the
+        // selected declarations again after the last external query.
+        for l in &listed {
+            l.requests(&l.entry.canonicalize().map_err(unverified)?)?;
         }
         let val = self.json(&["ls", "--current", "--json", "node"])?;
         let bad_f = || err(t("mise.err.active_source_format"));
@@ -218,30 +227,40 @@ impl Session {
             cur.push((canon_or(p.into()), rv));
         }
         let mut requests = Vec::new();
-        for (l, canon, id, reqs, multi_alias) in &parsed {
-            let is_n = |t: &String| matches!(t.as_str(), "node" | "core:node" | "nodejs");
-            if !l.tools.iter().any(is_n) {
+        let cdir = xdg_dir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config");
+        let global = ep("MISE_GLOBAL_CONFIG_FILE");
+        let in_cfg = |p: &Path| {
+            cdir.as_ref().is_some_and(|c| p.starts_with(c)) || global.as_deref() == Some(p)
+        };
+        for row in &listed {
+            if !row
+                .tools
+                .iter()
+                .any(|s| matches!(s.as_str(), "node" | "core:node" | "nodejs"))
+            {
                 continue;
             }
-            let (class, blk) = self.classify(l, canon, &cs, &gbase);
+            let id = file_id(&row.entry).ok_or_else(|| unverified(d(&row.entry)))?;
+            // mise may deduplicate a global link using the project spelling.
+            let origin = base.iter().find(|g| {
+                (in_cfg(&g.entry) || g.override_flag || is_system(&g.entry))
+                    && file_id(&g.entry) == Some(id)
+            });
+            let l = origin.unwrap_or(row);
+            let canon = l.entry.canonicalize().map_err(unverified)?;
+            let (reqs, multi_alias) = l.requests(&canon)?;
+            let global = origin.is_some() || self.3.is_none() && in_cfg(&l.entry);
+            let (class, blk) = self.classify(l, &canon, &cs, global, in_cfg(&canon));
             let edit = matches!(class, Class::Project | Class::Global);
             let (scope, mut seen) = (d(&l.entry), HashSet::new());
             for lit in reqs.iter().filter(|x| seen.insert(*x)) {
                 let dup = edit && reqs.iter().filter(|o| *o == lit).count() != 1;
                 let key = ObjectKey::new("mise", &format!("node@{lit}"), &scope);
-                let eff = cur.iter().any(|(p, a)| p == canon && a == lit);
+                let eff = cur.iter().any(|(p, a)| p == &canon && a == lit);
                 let wb = blk
-                    .or_else(|| (edit && *multi_alias).then(|| t("mise.note.no_remove")))
+                    .or_else(|| (edit && multi_alias).then(|| t("mise.note.no_remove")))
                     .or_else(|| dup.then(|| t("mise.note.dup_request")));
-                requests.push(Request(
-                    key,
-                    lit.clone(),
-                    class,
-                    eff,
-                    canon.clone(),
-                    *id,
-                    wb,
-                ));
+                requests.push(Request(key, lit.clone(), class, eff, canon.clone(), id, wb));
             }
         }
         let (ins, ins_err) = match self.installed_node_checked() {
@@ -261,7 +280,8 @@ impl Session {
         l: &Listed,
         canon: &Path,
         cs: &[PathBuf],
-        gbase: &HashSet<PathBuf>,
+        global: bool,
+        target_global: bool,
     ) -> (Class, Option<&'static str>) {
         if l.override_flag {
             return (Class::Override, None);
@@ -269,14 +289,8 @@ impl Session {
         if is_system(&l.entry) || is_system(canon) {
             return (Class::System, Some(t("mise.note.no_remove")));
         }
-        let cdir = xdg_dir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config");
-        let gfile = ep("MISE_GLOBAL_CONFIG_FILE").map(canon_or);
-        let in_cfg = |p: &Path| {
-            cdir.as_deref().is_some_and(|c| p.starts_with(c)) || gfile.as_deref() == Some(p)
-        };
-        let in_base = self.3.is_none() || gbase.contains(&l.entry) || gbase.contains(canon);
-        if in_base && (in_cfg(&l.entry) || in_cfg(canon)) {
-            let bad = !is_toml(&l.entry) || !is_toml(canon) || (l.entry != canon && !in_cfg(canon));
+        if global {
+            let bad = !is_toml(&l.entry) || !is_toml(canon) || !target_global;
             return (Class::Global, bad.then(|| t("mise.note.no_remove")));
         }
         let fname = l.entry.file_name().and_then(OsStr::to_str);
@@ -293,10 +307,15 @@ impl Session {
         (Class::Unknown, None)
     }
     pub(crate) fn recheck(&self, p: &NodePlan) -> Res<()> {
-        if let Some(id) = p.4 {
-            let hit = |r: &Request| r.4 == p.2 && r.1 == p.3 && r.5 == id && r.note().is_empty();
-            let ok = self.discover()?.2.iter().any(hit) && file_id(&p.2) == Some(id);
-            return ok_or(ok, t("mise.err.source_changed"));
+        if let Some(req) = &p.4 {
+            let rows = self.discover()?.2;
+            let same = |r: &&Request| r.0 == req.0 && r.2 == req.2 && r.4 == req.4 && r.5 == req.5;
+            let mut hits = rows.iter().filter(same);
+            let ok = hits.next().is_some_and(|r| r.note().is_empty()) && hits.next().is_none();
+            ok_or(ok, t("mise.err.source_changed"))?;
+            let siblings = rows.into_iter().filter(|r| r.4 == p.2 && r.1 != p.3);
+            p.5.replace(siblings.map(|r| r.1).collect());
+            return Ok(());
         }
         let rows = self.installed_node_checked()?;
         let mut it = rows.iter().filter(|i| i.installed && i.version == p.3);
@@ -310,7 +329,7 @@ impl Session {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(e) => return Err(rb_err(&read_file_msg(&p.2, &e))),
             };
-            if !p.5.iter().all(|s| after.contains(s)) {
+            if !p.5.borrow().iter().all(|s| after.contains(s)) {
                 return Err(rb_err(t("mise.err.source_changed")));
             }
             return Ok(!after.iter().any(|r| r == &p.3));
@@ -348,6 +367,10 @@ impl Session {
             let (canonical, installed) = if meta.is_dir() {
                 (canon_or(p), true)
             } else if meta.is_symlink() {
+                let link = p.read_link().map_err(|x| rd_e(&p, &x))?;
+                if root_c.join(link).parent() == Some(&root_c) {
+                    continue;
+                }
                 match p.canonicalize() {
                     Ok(t) if t.is_dir() && !t.starts_with(&root_c) => (t, false),
                     Ok(_) => continue,
@@ -412,7 +435,7 @@ pub(super) fn is_system(path: &Path) -> bool {
     let hit = |p: &Path| p.starts_with(&sdir) || sfile.as_deref() == Some(p);
     hit(path) || hit(&canon_or(path.to_path_buf()))
 }
-pub(crate) fn unuse_plan(cd: &Path, req: &Request, all: &[Request]) -> Res<NodePlan> {
+pub(crate) fn unuse_plan(cd: &Path, req: &Request) -> Res<NodePlan> {
     if !req.note().is_empty() {
         let p = d(&req.4);
         let m = crate::i18n::tf2("mise.err.cannot_unuse", "note", req.note(), "path", &p);
@@ -420,15 +443,13 @@ pub(crate) fn unuse_plan(cd: &Path, req: &Request, all: &[Request]) -> Res<NodeP
     }
     let (cds, cs, n) = (d(cd), d(&req.4), format!("node@{}", req.1));
     let args = ["--cd", &cds, "unuse", "--no-prune", "--path", &cs, &n].map(String::from);
-    let sib = |r: &Request| (r.4 == req.4 && r.1 != req.1).then(|| r.1.clone());
-    let sibs = all.iter().filter_map(sib).collect();
     Ok(NodePlan(
         cd.into(),
         args.into(),
         req.4.clone(),
         req.1.clone(),
-        Some(req.5),
-        sibs,
+        Some(req.clone()),
+        RefCell::default(),
     ))
 }
 pub(crate) fn uninstall_plan(cd: &Path, i: &Install, all: &[Install]) -> Res<NodePlan> {
@@ -447,7 +468,7 @@ pub(crate) fn uninstall_plan(cd: &Path, i: &Install, all: &[Install]) -> Res<Nod
         i.canonical.clone(),
         i.version.clone(),
         None,
-        Vec::new(),
+        RefCell::default(),
     ))
 }
 pub(crate) fn dynamic_reason(text: &str) -> Option<&'static str> {
