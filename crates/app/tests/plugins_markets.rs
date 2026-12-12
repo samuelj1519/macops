@@ -1949,17 +1949,23 @@ if [ "$2" = marketplace ]; then
     if [ -f queried-market ]; then
         case "$mode" in
             new-market) printf '{"fixture":{"installLocation":"%s/replacement"}}' "$HOME" > .claude/plugins/known_marketplaces.json ;;
+            dual-repo) printf '{"fixture":{"source":{"source":"github","repo":"other/fixture"},"installLocation":"%s/.claude/plugins/marketplaces/fixture"}}' "$HOME" > .claude/plugins/known_marketplaces.json ;;
             new-records) printf '{"plugins":{"demo@fixture":[{"scope":"user"},{"scope":"user"}]}}' > .claude/plugins/installed_plugins.json ;;
             removed-records) rm .claude/plugins/installed_plugins.json ;;
         esac
     fi
     touch queried-market
-    printf '[{"name":"fixture","installLocation":"%s/.claude/plugins/marketplaces/fixture"}]' "$HOME"
+    printf '[{"name":"fixture","source":"github","repo":"owner/fixture","installLocation":"%s/.claude/plugins/marketplaces/fixture"}]' "$HOME"
     exit 0
 fi
 if [ "$2" = list ]; then
+    ts=before
+    repo=owner/fixture
+    if [ "$mode" = repo ]; then repo=other/fixture; fi
     if [ -f first ]; then
         case "$mode" in
+            repo|ref) printf '{"fixture":{"source":{"source":"github","repo":"%s","ref":"main"},"installLocation":"%s/.claude/plugins/marketplaces/fixture"}}' "$repo" "$HOME" > .claude/plugins/known_marketplaces.json ;;
+            timestamp) ts=after ;;
             parent) mv parent/sub/.git parent/sub/hidden ;;
             replace) mv parent/sub/.git parent/sub/hidden; mv new/.git parent/sub/.git ;;
             market) printf '{"fixture":{"installLocation":"%s/replacement"}}' "$HOME" > .claude/plugins/known_marketplaces.json ;;
@@ -1969,7 +1975,7 @@ if [ "$2" = list ]; then
     echo list >> queries
     active=true
     if [ "$mode" = off ] && [ -f writes ]; then active=false; fi
-    row='{"id":"demo@fixture","scope":"user","enabled":'$active'}'
+    row=$(printf '{"id":"demo@fixture","scope":"user","enabled":%s,"lastUpdated":"%s"}' "$active" "$ts")
     project=$(printf '{"id":"demo@fixture","scope":"project","projectPath":"%s/parent/sub","enabled":true}' "$HOME")
     if [ "${4:-}" = "--available" ]; then printf '{"installed":[%s,%s],"available":[]}' "$row" "$project"; else printf '[%s,%s]' "$row" "$project"; fi
     exit 0
@@ -2105,4 +2111,39 @@ fn claude_market_fallback_rechecks_native_files_changed_during_query() {
             assert!(!writes.exists());
         }
     }
+}
+
+#[test]
+fn claude_market_identity_includes_source_and_ignores_plugin_timestamp() -> std::io::Result<()> {
+    for mode in ["timestamp", "repo", "ref", "dual-repo"] {
+        let env = claude_cli_fixture(mode)?;
+        let market = env.home.join(".claude/plugins/known_marketplaces.json");
+        if mode == "dual-repo" {
+            fs::remove_file(&market)?;
+        } else if mode == "repo" {
+            let text = fs::read_to_string(&market)?;
+            fs::write(
+                &market,
+                text.replace(r#""owner/fixture""#, r#""owner/fixture","ref":"main""#),
+            )?;
+        }
+        let out = env.run(&["plugin", "upgrade", "demo@fixture"]);
+        let log = env.home.join("writes");
+        if mode == "timestamp" {
+            assert_eq!(out.status.code(), Some(12), "{}", text(&out));
+            assert_eq!(
+                fs::read_to_string(log)?,
+                "plugin update --scope user demo@fixture\n"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(4), "{mode}: {}", text(&out));
+            assert!(!log.exists());
+            assert!(fs::read_to_string(market)?.contains(if mode == "ref" {
+                "main"
+            } else {
+                "other/fixture"
+            }));
+        }
+    }
+    Ok(())
 }

@@ -451,13 +451,24 @@ pub(crate) fn marketplace(dir: &Path, act: MarketAction<'_>, pv: bool, ctx: Cont
     };
     run().unwrap_or_else(|e| stop_write(Some(&label(dir)), e))
 }
-fn check_market(target: &Target, mname: &str) -> CRes<PathBuf> {
+fn check_market(target: &Target, mname: &str) -> CRes<(PathBuf, [Value; 8])> {
     let m = target
         .market(mname)?
         .ok_or_else(|| t4("claude_plugin.err.market_not_registered"))?;
     let ok = jstr(&m.record, "source") != Some("claudeai");
     ok_t(ok, "claude_plugin.err.account_market_unverified").map_err(e4)?;
-    need(m.actual, "claude_plugin.err.market_location_unverified").map_err(e4)
+    let path = need(m.actual, "claude_plugin.err.market_location_unverified").map_err(e4)?;
+    let origin = [
+        "source",
+        "repo",
+        "url",
+        "path",
+        "package",
+        "ref",
+        "sha",
+        "sparsePaths",
+    ];
+    Ok((path, origin.map(|k| m.record[k].clone())))
 }
 fn check_enabled(base: &Path, sf: &Path, id: &str, row: Option<&Value>) -> Res<Option<bool>> {
     let current = row.and_then(|r| jbool(r, "enabled"));
@@ -528,7 +539,7 @@ pub(crate) fn write(
             Action::Update => "claude_plugin.impact_update",
             Action::Disable => "claude_plugin.impact",
         };
-        let (prof, ms, ss) = (label(dir), util::disp(&mkt), util::disp(&sf));
+        let (prof, ms, ss) = (label(dir), util::disp(&mkt.0), util::disp(&sf));
         let imp = tf(
             ik,
             &[("profile", &prof), ("market", &ms), ("settings", &ss)],
@@ -549,7 +560,8 @@ pub(crate) fn write(
             let current = select_plugin(&rows, p, lay, id).map_err(|(_, e)| e)?;
             let same = layer_cwd(lay, ctx)? == layer
                 && market == mkt
-                && current == before
+                && current.as_ref().map(|r| &r["installPath"])
+                    == before.as_ref().map(|r| &r["installPath"])
                 && on_of(current.as_ref())? == was_on;
             ok_t(same, changed)
         };
