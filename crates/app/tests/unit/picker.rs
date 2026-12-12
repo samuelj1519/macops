@@ -29,23 +29,6 @@ fn num_shortcut(n: usize) -> impl Fn(&str) -> Option<Ids> {
     }
 }
 
-fn active_seed() -> u64 {
-    match std::env::var("MO_PROP_SEED") {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            let parsed = trimmed
-                .strip_prefix("0x")
-                .or_else(|| trimmed.strip_prefix("0X"))
-                .map_or_else(
-                    || trimmed.parse::<u64>(),
-                    |hex| u64::from_str_radix(hex, 16),
-                );
-            parsed.unwrap_or_else(|e| panic!("invalid MO_PROP_SEED={raw:?}: {e}"))
-        }
-        Err(_) => 0x5EED_CAFE_2026,
-    }
-}
-
 #[test]
 fn multi_picker_distinguishes_focus_and_marked_rows_independently() {
     let labels = ["选中".into(), "聚焦".into(), "未选".into()];
@@ -280,7 +263,7 @@ fn prop_resize_relayout_keeps_every_line_within_the_new_width() {
 fn prop_picker_filter_preserves_marked_indices_across_key_sequences() {
     let items = ["alpha", "beta", "中文项", "AlphaTwo", "gamma"];
     let cfg = Spec("选择", &[], &[], true, false);
-    let seed = active_seed();
+    let seed = crate::prop_tests::property::seed_or(0x5EED_CAFE_2026);
     let mut state = seed;
     let keys = [
         Key::Down,
