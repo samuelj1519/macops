@@ -6,7 +6,7 @@
 
 ## 当前基线
 
-当前版本为 **v0.1.0**，已完成 Phase 0–4 全链路重构、独立审查闭环、运行时国际化（英文默认、简体中文可配）与本地全量门禁验证。
+包版本仍为 **v0.1.0**。当前验收按[测试映射](invariants-and-proofs.md#缺陷与属性测试映射)一起核对对象选择、原生范围、交付、读回与诊断。下表保留早期 Phase 0–4 的实测值。发布候选须单独核对当前结果。
 
 | 项目 | v0.1.0 实测基线 | 相对 v0.8.0（`32ea7ba`） |
 | --- | --- | --- |
@@ -15,7 +15,7 @@
 | 构建与体积 | `[profile.release]` 启用 `opt-level = "z"`、`lto`、`strip`、`panic = "abort"`；release 二进制约 **1.20 MB** | 体积缩减 66.4%（原 3.74 MB） |
 | 只读性能 | Homebrew / npm / pnpm / mise / 技能锁与前 4KB frontmatter 直读 + `std::thread::scope` 并发；纯 Rust `worktree()` 无 `git` 子进程 | Homebrew / npm 列表降至 0 子进程、毫秒级响应 |
 | 运行时国际化 | `crates/app/src/i18n.rs` + `crates/app/locales/{en,zh-CN}.toml`，默认英文，按 `--lang` > `MO_LANG` > `~/.config/macops/config.toml`（可通过 `mo lang <en|zh>` 配置）> 默认英文解析 | 新增零额外外部依赖的轻量双语运行时与双语文档镜像 |
-| 测试与形式化校验 | `just ci` 全量通过（单元/属性/状态机/离线契约、`tests/unit/i18n.rs` 双向键与占位符守卫，加 `tools/check_health.py`、公开源码、文档链接与工具脚本测试）；17 组真实随机 `ddmin` 收缩属性测试，零变异逃逸；3 个非重言式穷举模型共 13 项负对照 | 补齐 `A26`、`CE-A1..F3`、双向 `i18n` 与 doctor/chezmoi 守卫及 10 项变异逃逸修复 |
+| 测试与形式化校验 | 阶段基线的本地检查包括属性测试、3 个穷举模型及 13 项负对照。变异结果仅适用于实际验证过的改动。 | 补齐 A26、CE-A1..F3、双语文案、doctor 及 10 项漏检的回归保护 |
 | 独立复核 | 独立审查会话实测 `./target/release/macops` 并完成 `CE-E1` 残余环境透传闭环与 PTY 烟测 | 12 个 P1 反例与 3 处界面不符全部归零 |
 
 仍待宿主机实机验收与外部配置的事项：
@@ -28,7 +28,7 @@
 - Vercel 原生 `update` 可能为同一技能新增其他宿主的链接或副本，`mo` 只显示原生命令与范围说明。
 - Codex 原配置根查询可能报 `Operation not permitted`，此时本地市场只读，写操作仍用原配置根。
 - Homebrew 多包前缀上的清理由 Homebrew 决定，验收对照同一原生命令的效果。
-- 不提供 Node 版本切换，`unuse` 只移除当前项目的版本请求。
+- 不提供 Node 版本切换。`unuse` 仅移除选定的一条项目或全局请求，保留安装。
 - 真实 `chezmoi v2.73.3` 在无终端 `forget` 时遇 EOF 会循环输出提示，真机测试需设置超时。
 
 ## 已定决定
@@ -59,7 +59,7 @@
 
 | 项目 | 上限 | 执行方式 |
 | --- | --- | --- |
-| 生产代码 `crates/app/src` | ≤ 13,000 行（含 i18n 与 7 领域模块，当前约 12.5k 行） | 由 `tools/check_health.py`（`dn health run`）自动检查 |
+| 生产代码 `crates/app/src` | ≤ 13,000 行（含 i18n 与 7 个领域模块） | 由 `tools/check_health.py`（`dn health run`）自动检查 |
 | 单个源码文件 | ≤ 600 行 | 由 `tools/check_health.py` 强制门禁，超出须拆分 |
 | TLA+ 模型 | 冻结 | 不新增模型，不扩展现有模型 |
 | `docs/` Markdown（不含冻结的 `docs/development/models/`） | 每种语言 < 120 KB | 英文与 `docs/zh-CN/` 分别计预算；只写现行约定，不保留逐步历史 |

@@ -13,7 +13,7 @@ The `mo agent` top-level list shows terminal agents by application, and detail v
 | `PATH` has only a shim or wrapper script and final binary cannot be verified | "Entry visible" and path, version shown as `—`; never guesses active version from a shim |
 | Only a mise declaration exists, or path is broken | "Configured" or "broken entry"; not counted toward installed total |
 
-Installation facts are read directly from mise's install directory; when needed, `mise --no-config ls --installed --json` confirms exact versions and paths. Symlinks resolving to the same physical binary are deduplicated for display. Browsing checks files and metadata only — it never executes candidate `--version` commands or parses wrapper script control flow.
+Read the mise install directory even when the CLI is unavailable. Count a verified external `mise link` once and ignore automatic version aliases. Browsing never executes a candidate. An exact registered `mise_id` stays read-only even when absent. It cannot silently select a built-in alias. Equal exact matches across managers require selection or `--manager`.
 
 ## Built-In Tools
 

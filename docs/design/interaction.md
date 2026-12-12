@@ -72,6 +72,8 @@ Full paths match exact raw names, preserving trailing spaces and shell metachara
 
 mise example: `mo app unuse --manager mise --id node@22 --scope project --project-dir ./service`. Here `node@22` is the configured request. Preview shows the selected config file, mise's `--cd` directory, and the full command, executing only when the request is unique. When the same request appears in multiple project TOML files, interactive mode lists every source and marks the active one; non-interactive mode lists candidates and fails so scripts can pass the candidate's absolute config file path as `--scope`. When multiple install paths share the exact same version and cannot be distinguished by a single native command, `mo` reports that individual uninstall is not possible.
 
+For versioned mise Agents, `mo app show --id <ID@VERSION> --manager mise --json` includes `action_targets`. Upgrade uses the global tool ID. Uninstall uses the exact installed version. Pick a version before copying an uninstall command.
+
 ## Lists, Filtering, and Entry Ownership
 
 Lists show items from all managers together by default; same-named items appear on separate rows and are never merged. Manager, scope, and status are filters rather than mandatory first steps. Installed items, configured-but-uninstalled requests, and explicit packages to install remain distinguishable.
@@ -96,7 +98,7 @@ For first-time installs, you can specify the manager, native package name/specif
 
 ## Preview and Native Handoff
 
-Any action that modifies local state shows the exact native command and scope before execution. Preview commands are copyable, reproducible semantic commands (program name plus arguments); execution details (`PATH`, temporary prefixes, working directory) appear only in verbose mode. Read-only queries do not preview by default; queries that may download a runner or access the network explain so first and allow cancellation.
+Before writing, show the native command and scope. Text previews preserve argument boundaries in zsh and bash. Control characters and bidirectional formatting use byte escapes inside `$'…'`. For scripts use the raw `argv` and `cwd` in `--json`. Read-only queries normally skip previews. Explain any download or network access first and allow cancellation.
 
 When a terminal is attached, `mo` previews and then hands the terminal directly to the native command: the native tool's own prompts, pickers, and editors receive keyboard input directly, without fake confirmation dialogs or `--no-tty` defaults. After the command finishes, `mo` reads the same object back and displays the result.
 
@@ -108,10 +110,13 @@ Cancellation leaves targets untouched across all entries.
 
 Interactive terminals display the inline UI and colored transcripts. `--json` outputs stable JSON to stdout for lists, details, previews, and results while writing diagnostics to stderr; preview JSON includes `argv`, `cwd`, environment deltas, and scope. `--format tsv` outputs a headered tab-separated list. Like `--preview`, `--json` never executes writes.
 
+On a failed JSON query, diagnostics and any native output fragments go to stderr. After a successful write, failed verification triggers one read-only recheck of the selected object. If required evidence is still missing, exit `5`. A native nonzero exit takes precedence.
+
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success, or interactive browse session exited normally |
 | Native code | Native command started; its exit status is returned verbatim (e.g., `130` for `SIGINT`) |
+| `1` | Domain error, such as incomplete skill arguments, a required interactive handoff or a skill still present after removal |
 | `2` | Usage error |
 | `3` | Ambiguous target with no interactive terminal |
 | `4` | Refused by `mo`: targetless or full/directory `apply`, out-of-bounds path, invalidated plan |

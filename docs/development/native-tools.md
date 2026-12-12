@@ -7,11 +7,11 @@ This page is the adapter reference: where each native tool reads from, what argv
 - **Read**: Read native metadata files directly without building a cache, using `std::thread::scope` across multiple sources; fall back to the native CLI only when no stable file exists. Explain network-accessing queries beforehand and keep them cancellable.
 - **Write**: Object keys `(manager, native_id, scope)` must be unique; place targets after `--` or validate that they do not start with `-`. Preview the native command and scope first; hand the terminal directly to the native command when a TTY is present; never add `--no-tty`, `--yes`, or `--force` by default, and never leak query-only flags into write commands.
 - **Pre-launch verification** checks only three things: the key is still unique, the path stays within its scope or `destDir`, and the target type has not changed.
-- **Readback**: Re-read native records using the same object key. Incomplete readback is marked "unverified" with no automatic retry; a missing record or failed query does not prove uninstallation.
+- On readback failure, query the same key once more without repeating the write. Report incomplete evidence as unverified. A failed query alone cannot establish removal.
 
 ## Skills and Plugins
 
-Verified with gh `2.103.2`, Vercel Skills CLI `1.10.0` (`mo` pins `skills@1.10.1` via `npx`), Claude Code `2.1.332`, and Codex `0.173.0`. Skills install only into the shared root `ROOT` (`~/.agents/skills` or `<repo>/.agents/skills`); plugins install per host; pack operations are covered in [Skills and Plugins](../design/skills-and-plugins.md).
+Reference versions are gh `2.103.2`, Vercel Skills CLI `1.10.1` (pinned by `npx`), Claude Code `2.1.332` and Codex `0.173.0`. `ROOT` is `~/.agents/skills` or `<repo>/.agents/skills`. See [Skills and Plugins](../design/skills-and-plugins.md) for private host packs and plugins.
 
 ### Skills
 
@@ -21,9 +21,9 @@ Read `ROOT/*/SKILL.md` frontmatter; `gh` writes source metadata into skill files
 | --- | --- |
 | gh install | `gh skill install OWNER/REPO MEMBER --dir ROOT` (add `--from-local` for local sources). Takes one member; explicit whole-pack install replaces `MEMBER` with `--all` |
 | gh update | `gh skill update MEMBER --dir ROOT`; queries upstream (even with `--dry-run`). No uninstall in this version; never uninstall cross-tool |
-| Vercel install | `skills add SOURCE --global --agent codex --skill MEMBER`; repeat `--skill` for multi-select; glob matches must equal the previewed set; pass literal `*` for a full pack. Do not use `--all` (selects all hosts); `--agent cursor` and `universal` are not the shared root. Project-level installs use `gh`. Post-install may prompt for `find-skills`—note in preview. List local members with `skills add SOURCE --list` |
+| Vercel install | `skills add SOURCE --agent codex --global --skill MEMBER [MEMBER…]`. Pass each selected member as a separate argument after one `--skill`. A full pack uses a literal `*`. Omit `--skill` for native selection. `--all` would select every host. Targeted project installs use gh |
 | Vercel remove | `skills remove MEMBER --agent codex [--global]`; native tool may leave the shared directory behind—verify via readback |
-| Vercel update | `skills update` cannot restrict hosts, so normal entries do not run it; only `mo pack native update` delegates to Vercel, with a preview warning that other hosts may be affected |
+| Vercel update | For an interactive handoff, `skills update [MEMBER] --global --source SOURCE` targets one member or the installed members of that source. Project updates use `--project`. Other detected hosts can receive links or copies. Scripts must explicitly request native mode to hand off an update |
 
 [gh skill install](https://cli.github.com/manual/gh_skill_install) · [Vercel Skills CLI](https://github.com/vercel-labs/skills) · [Skills and Plugins](../design/skills-and-plugins.md)
 
@@ -64,7 +64,7 @@ Query: `codex plugin list --marketplace MARKET --json`. `installed[]` fields `pl
 
 ## Claude Code
 
-One mise-managed `aqua:anthropics/claude-code` installation paired with multiple configuration directories; see [Claude Code Instances](../design/claude-code-instances.md). Verified with mise `2026.10.19`.
+Use the mise-managed `aqua:anthropics/claude-code` installation and only the official `~/.claude` directory. See [Claude Code scope](../design/claude-code-instances.md). Verified with mise `2026.10.19`.
 
 | Purpose | Native invocation |
 | --- | --- |
@@ -99,7 +99,7 @@ Read literal `node` requests under `[tools]` in config files (global files respe
 - `config get --file FILE tools.node`: raw request string (TOML only).
 - `ls --current --json node`, `ls --installed --backend core --json node`: active request and `install_path`.
 
-Ownership: system, global, and override files discovered from a neutral directory form the baseline—even if redirected into a project, they remain baseline. A project entry `L` resolving via symlink to `T` is writable only when `T` stays inside discovery directory `A` and the request is unique (preview displays both `L` and `T`); otherwise report that no editable Node config declaration could be determined. System, override, `.tool-versions`, and language version files are read-only.
+Compare neutral and project `config ls` entries by file identity. A global link into the project keeps global ownership and is read-only there. A project TOML link can target another TOML in the same directory. System, override and version files are read-only. After the last `ls --current` query, recheck the layer, file and unique literal request. Refuse overlapping Node keys. Check that other requests survive removal.
 
 Write (`unuse` and `uninstall` are strictly separate):
 

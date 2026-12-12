@@ -115,10 +115,13 @@ Setting `NO_COLOR` to any non-empty value disables ANSI colors while keeping the
 - **No flag injection**: User targets and identifiers are passed as positional values or after `--` so native tools never parse them as options.
 - **Strict scope isolation**: Claude Code (official `~/.claude`) never scans `~/.agents/skills`; `mo` never reads `~/.cursor` and never reads or writes the legacy `~/.local/state/macops` directory.
 
+For scripts use `--json` to inspect a preview without writing. Read `argv` and `cwd` directly. For a versioned mise Agent, `mo app show --id <ID@VERSION> --manager mise --json` includes separate upgrade and uninstall keys in `action_targets`. If verification fails, `mo` performs one read-only recheck. After exit `5` inspect the selected object before deciding on another write.
+
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success, or interactive browse session exited normally |
 | Native code | Native command was launched; its exit status is passed through verbatim (e.g., `130` for `SIGINT`) |
+| `1` | Domain error, including an incomplete skill request, a required interactive handoff or a skill confirmed still present after removal |
 | `2` | Usage or argument error |
 | `3` | Ambiguous target with no interactive terminal available |
 | `4` | Refused by `mo` pre-write guard (missing target, full/directory `apply`, out-of-root path, changed target type, or non-unique key) |

@@ -30,7 +30,18 @@ TLA+ 模型已冻结：不新增模型，不扩充现有模型和配置。行为
 
 ## 缺陷与属性测试映射
 
-以下全部历史缺陷与审计反例均已在 v0.1.0 修复并由 `just ci` 持续保护：
+当前检查同时验证正常和拒绝路径。下列定向测试与[验收标准](verification.md)中的原生和 PTY 对照配合使用。后续历史编号对应早期审查。
+
+| 行为 | 约定 | 代表测试 |
+| --- | --- | --- |
+| 对象选择 | 缺席登记不会改投内置别名。链接安装只计一次。卸载精确选版本。 | `native_apps.rs` · `registered_id_cannot_fall_back_to_builtin_even_when_missing`, `exact_agent_version_filters_before_selection_and_actions_roundtrip` |
+| Node | 保留原配置层，最后一次查询后复核，保留其他请求。 | `mise_node.rs` · `neutral_config_identity_wins_over_project_spelling`, `unuse_rechecks_aliases_and_neighbors_after_last_current_query` |
+| 输出 | 打印的命令能还原参数。失败的 JSON 查询不混入原生片段。 | `prop.rs` · `prop_printable_shell_args_restore_original_utf8_bytes` / `config.rs` · `final_printed_command_roundtrips_the_same_argv_as_json_and_handoff`, `failed_queries_do_not_write_native_fragments_to_json` |
+| 共享技能 | 最后查询后核对所选路径。无关成员独立处理。逐项验证明确选择的成员。 | `cap_skills.rs` · `project_upgrade_rechecks_selected_worktree_after_picker`, `gh_install_proves_member_source_and_destination`, `shared_install_requires_each_requested_member_in_the_selected_source`, `targeted_changes_preserve_unreadable_unrelated_managed_skills` |
+| 宿主包 | 用有效时间戳验证刷新前后冲突。原成员必须全部保留。 | `hosted_pack.rs` · `valid_host_timestamps_exercise_uniqueness_before_and_after_refresh`, `refresh_preserves_each_previously_owned_member_and_accepts_additions` |
+| 插件 | 交付前保留工作树、层、市场来源和落点。标明部分结果。 | `plugins_markets.rs` · `codex_dock_keeps_selected_source_through_enter`, `claude_market_identity_includes_source_and_ignores_plugin_timestamp`, `claude_project_plugin_uses_worktree_identity_for_all_entrypoints` |
+| 诊断 | 无效项目或宿主字段不能显示为正常。写入语言偏好时保留其他 TOML 内容。 | `cap_skills.rs` · `explicit_invalid_project_never_cleans_only_the_home`, `wrong_host_field_types_are_not_default_values` / `cli.rs` · `lang_replaces_only_the_top_level_toml_value` |
+| CI | 按事件基线检查。缺历史时停止，首次推送逐段核对第一父链。 | `tools/tests/test_check_test_guard.py` |
 
 | 编号 | 不变量 | 对应测试 | 状态 |
 | --- | --- | --- | --- |

@@ -18,9 +18,13 @@ Skill installation uses `npx skills` or `gh skill`. Hosts that scan `~/.agents/s
 
 Official Claude Code (`~/.claude`) does **not** scan `.agents`. `~/.claude/skills/` manages automatic, manual-only (`user-invocable-only`), and disabled (`off`) invocation via links or official `skillOverrides`. Dangling symlinks in `~/.claude/skills/` can be diagnosed and cleaned with `mo skill doctor [--fix]` (skipping chezmoi-managed links). Never treat `skill-profiles.json` as a control plane, and never edit `SKILL.md` inside `.agents` to toggle invocation: installer updates typically overwrite fields written there.
 
+An invalid explicit project directory stops `mo skill doctor --fix` before any cleanup, including in HOME. Invalid host setting types appear as unverified. Other hosts remain visible.
+
 `mo pack install OWNER/REPO` delegates member selection to Vercel CLI, with `--scope user` pinning user-level scope. Outside a repository, user shared root is the default. Targeted project installs require `--scope project` and a member, defaulting to GitHub CLI. `mo skill uninstall` / `mo pack uninstall` pass `--agent codex` by default (pass `--all-agents` for `--agent '*'`), and fail closed with a non-zero exit code if readback shows the skill is still present.
 
 `mo skill upgrade` updates GitHub CLI-installed skills via `gh skill update`; `mo pack upgrade` updates installed members from the same source. For Vercel installs, ordinary entries show source, scope, and host impact; interactive users can hand off to Vercel, while scripts can explicitly invoke `mo pack native update`.
+
+For a targeted action, check every selected destination and any competing record for that name. A known unrelated member cannot block it. A full pack includes all known destinations from that source. Recheck the worktree from the original caller and run from the selected root. On install, verify each explicitly selected member against its source and actual path. When the native tool picked the members, report only what can be confirmed.
 
 ### Vercel Native Mode
 
@@ -63,11 +67,15 @@ Example: `mo pack install mattpocock/skills --host claude --preview`. `install` 
 
 `uninstall` selects the exact recorded members belonging to that pack. If a same-named shared skill exists, uninstall stops because native cleanup may also touch the shared copy. Because the native tool can retain provenance entries even after private files are removed, listings also cross-check actual files and directory creation timestamps; if a same-named directory was recreated after the lockfile updated, run an explicit pack install first to establish provenance before refreshing or uninstalling.
 
+Hosted refresh must account for every previously verified member, even when the upstream removed one. New members are allowed. A missing or conflicting lock record, a replacement directory without a current record or a missing manifest leaves the result unverified.
+
 ## Plugins
 
 Plugins are keyed by `manager + native id + scope`. `claude plugin` targets the official `~/.claude` directory with an explicit `user`, `project`, or `local` `--layer`. `project` and `local` are offered only when the working directory is an actual repository; requesting `project` layer from `$HOME` fails immediately. Marketplace paths are registered inside `~/.claude/plugins/marketplaces/`.
 
-`mo plugin` lists, installs, uninstalls, enables, or disables plugins; `mo market` adds (`add`), refreshes (`refresh`), or removes (`remove`) marketplaces. `mo plugin ls` and `mo market ls` aggregate Claude Code (`~/.claude`) and Codex (`~/.codex`) concurrently by default; pass `--host claude` or `--host codex` to narrow to one host. Read-only queries read `~/.claude/plugins/*.json` and `~/.codex/config.toml` `[plugins.*]` + cache directly without invoking `mise`. Adding a same-named marketplace may replace an existing source; removing a marketplace may also uninstall its plugins, and preview lists readable installed plugins. Codex refresh applies to registered Git marketplaces.
+`mo plugin ls` and `mo market ls` combine Claude Code and Codex by default. Limit the query with `--host claude` or `--host codex`. Read local records first and use native queries when needed. Missing or conflicting state stays unverified. Claude project and local layers match worktree identity. Before launch, verify the selected marketplace origin and location, even when only the repository changed. Codex requires one local marketplace for a plugin write. A partial query keeps its diagnostics.
+
+`mo plugin` manages plugins. `mo market` adds, refreshes and removes marketplaces. Adding the same name can replace a source. Removal can also uninstall plugins, so the preview lists known installations. Codex refresh applies to Git marketplaces.
 
 Post-install hints appear only when the next step is genuinely applicable (for example, noting that Codex still requires installing the plugin itself) and never auto-chain writes.
 

@@ -7,11 +7,11 @@
 - **读**：直接读原生元数据文件，不建缓存，多来源用 `std::thread::scope` 并发；无稳定文件时才回退原生 CLI。需联网的查询先说明并可取消。
 - **写**：对象键（管理器、原生标识、范围）必须唯一，目标放在 `--` 后或校验不以 `-` 开头。先预览原生命令及范围；有终端时交给原命令；不默认加 `--no-tty`、`--yes`、`--force`，查询用的选项不带进写命令。
 - **启动前复核**只查三项：键仍唯一、路径仍在范围或 `destDir` 内、目标类型未变。
-- **读回**：按同一对象键重读原生记录。读回不全标「待核验」，不自动重试；缺记录或查询失败不等于已卸载。
+- 读回失败后按原键只读重查一次，不重放写入。证据仍不完整时标为待核验。不能仅凭查询失败认定目标已移除。
 
 ## 技能与插件
 
-已核对 gh `2.103.2`、Vercel Skills CLI `1.10.0`（mo 经 `npx` 固定运行 `skills@1.10.1`）、Claude Code `2.1.332`、Codex `0.173.0`。技能只装到共享根 `ROOT`（`~/.agents/skills` 或 `<仓库>/.agents/skills`），插件按宿主各装，整包见[宿主能力包](../design/skills-and-plugins.md#宿主能力包)。
+核对版本为 gh `2.103.2`、Vercel Skills CLI `1.10.1`（由 `npx` 固定版本）、Claude Code `2.1.332`、Codex `0.173.0`。共享根 `ROOT` 为 `~/.agents/skills` 或 `<仓库>/.agents/skills`。宿主私有整包与插件见[技能与插件](../design/skills-and-plugins.md)。
 
 ### 技能
 
@@ -21,9 +21,9 @@
 | --- | --- |
 | gh 安装 | `gh skill install OWNER/REPO MEMBER --dir ROOT`，本地加 `--from-local`。只收一个成员，显式整包用 `--all` 替换 MEMBER |
 | gh 升级 | `gh skill update MEMBER --dir ROOT`，会查上游（`--dry-run` 亦然）。本版没有卸载，不跨工具卸载 |
-| Vercel 安装 | `skills add SOURCE --global --agent codex --skill MEMBER`，多选重复 `--skill`，glob 的匹配结果须等于预览集合，整包传字面量 `*`。不用 `--all`（选中全部宿主）；`--agent cursor`、`universal` 不是共享根。项目级走 gh。安装后可能问是否装 `find-skills`，预览标出。本地来源用 `skills add SOURCE --list` 列成员 |
+| Vercel 安装 | `skills add SOURCE --agent codex --global --skill MEMBER [MEMBER…]`。多选时在一个 `--skill` 后逐个传入成员，整包传字面量 `*`，交给原生工具选择时省略 `--skill`。`--all` 会选中全部宿主。定点项目安装走 gh |
 | Vercel 移除 | `skills remove MEMBER --agent codex [--global]`，原生可能保留共享目录，读回核对 |
-| Vercel 更新 | `skills update` 不能限定宿主，普通入口不代为执行；只通过 `mo pack native update` 交给 Vercel，预览说明可能影响其他宿主 |
+| Vercel 更新 | 交互确认后交付 `skills update [MEMBER] --global --source SOURCE`。指定成员只更新该项，省略成员会更新同源已装成员。项目范围改用 `--project`。其他已发现宿主可能收到链接或副本。脚本交接更新须显式使用原生模式 |
 
 [gh skill install](https://cli.github.com/manual/gh_skill_install) · [Vercel Skills CLI](https://github.com/vercel-labs/skills) · [Vercel 原生模式](../design/skills-and-plugins.md#vercel-原生模式)
 
@@ -64,7 +64,7 @@ mo 只发现并显示各宿主的调用配置，不生成启停计划，不改 `
 
 ## Claude Code
 
-一份 mise 管理的 `aqua:anthropics/claude-code` 安装配合若干配置目录，见[三个入口，三条原生命令](../design/claude-code-instances.md#三个入口三条原生命令)。已核对 mise `2026.10.19`。
+使用 mise 管理的 `aqua:anthropics/claude-code` 和官方唯一配置目录 `~/.claude`，见 [Claude Code 范围](../design/claude-code-instances.md)。已核对 mise `2026.10.19`。
 
 | 用途 | 原生调用 |
 | --- | --- |
@@ -99,7 +99,7 @@ mo 只发现并显示各宿主的调用配置，不生成启停计划，不改 `
 - `config get --file FILE tools.node`：请求原文，仅 TOML。
 - `ls --current --json node`、`ls --installed --backend core --json node`：生效请求与 `install_path`。
 
-归属：中性目录查出的系统、全局、override 文件为基线，重定向到项目内仍按基线。项目入口 `L` 链接解析为 `T`，`T` 留在发现目录 `A` 内且请求唯一才可写，预览显示 `L` 与 `T`；否则显示「无法确定可编辑的 Node 配置声明」。系统、override、`.tool-versions` 和语言版本文件只读。
+按文件身份对照中性目录与项目的 `config ls` 结果。全局入口链接到项目仍属全局，不能在项目层移除。项目 TOML 链接只允许指向同目录的 TOML。系统、override 和版本文件只读。最后一次 `ls --current` 查询后，复核配置层、文件和请求原文是否唯一。多个 Node 键并存时拒绝移除。操作后核对其他请求仍在。
 
 写入（`unuse` 与 `uninstall` 分开）：
 

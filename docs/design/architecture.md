@@ -51,6 +51,8 @@ Adapters declare `list`, `verbs`, and an optional `guard`. Adding an action mean
 | Write | Select action and object -> adapter builds `Plan` -> preview -> `guard` -> terminal handoff -> same-key readback |
 | Failure | Show native output and exit status -> re-query read-only as needed; no "retry whole transaction" |
 
+Finish native discovery before the final local checks. Revalidate the selected object, worktree and path types, then hand off once. A failed readback permits one more read of the same key. Native handoff without readback reports only the native outcome.
+
 Multi-step cross-tool workflows are executed step by step by the user. `mo` exposes standalone native actions and prints next-step hints only when actually applicable — never stateful automatic cross-tool transactions or in-flight journals.
 
 ## Reading Native Facts
@@ -106,7 +108,7 @@ Explicit `--project-dir` takes precedence: absolute paths are used directly, and
 
 The selected directory resolves to an absolute path `DIR` used to determine the mise config hierarchy loaded upwards from `DIR`. Targeting, preview, and readback all use `DIR`, and writes pass `--cd DIR`. Project declarations preserve the entry path reported by mise, the concrete config layer, and the symlink-resolved target; the effective version is shown separately. When a global override shadows a project request, the declaration in the project TOML remains selectable. When Node is declared only at system, global, or override level, project `unuse` explains the source and refuses to write.
 
-Global config operations use native global flags and are unaffected by launch directory. Native identifiers distinguish configured requests (e.g., `node@22`) from exact installed versions (e.g., `node@22.14.0`). `uninstall` requires exactly one installed instance matching the exact version; prefix-only matches or multiple paths for the same version are refused.
+Global operations run from a neutral directory. Node `unuse` passes `--no-prune --path FILE` for the verified config file in either scope. Classify the entry before checking its resolved target. Native identifiers distinguish configured requests (e.g., `node@22`) from exact installed versions (e.g., `node@22.14.0`). `uninstall` requires exactly one installed instance matching the exact version; prefix-only matches or multiple paths for the same version are refused.
 
 ### Configuration Query Scope
 

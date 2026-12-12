@@ -40,16 +40,19 @@ Default display language is English (`en`). Override per invocation with `--lang
 
 `unuse` removes only a configured request, while `uninstall` removes an installed version; they do not substitute for each other. `mo` does not switch Node versions. `mo config apply` must target a single managed file. Vercel native mode (`mo pack native ...`) may affect other detected hosts; verify against native output.
 
+For versioned mise Agents, use `mo app show --id <ID@VERSION> --manager mise --json` and read `action_targets`. Upgrade uses the global tool ID and uninstall requires the full installed version. Resolve equal matches with the user before choosing a manager. Preserve preview `argv`, `cwd` and scope.
+
 ## Results & Recovery
 
 Once a native command starts, its output and exit status are preserved verbatim. Uniform exit codes:
 
 - `0`: Success, or browse session exited normally.
 - Native exit code: Passed through verbatim once the native command starts (for example, `130` on `SIGINT`).
+- `1` can indicate a skill preflight error, a required handoff or a skill still present after removal.
 - `2`: Usage or argument error.
 - `3`: Ambiguous target with no interactive terminal available.
 - `4`: Refused by `mo` pre-write guard (missing target or full/directory `apply`, out-of-root path, changed target type, or non-unique key).
-- `5`: Write completed, but post-write readback could not be verified.
+- `5`: The native command succeeded but evidence is incomplete after one read-only recheck. Do not repeat the write.
 - `6`: Native program failed to start, or its exit status is unknown.
 
 When the effect is unknown, run a read-only query against the same target to confirm current facts before proposing any further write.

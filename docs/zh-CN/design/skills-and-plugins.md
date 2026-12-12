@@ -18,9 +18,13 @@
 
 官方 Claude Code（`~/.claude`）不扫描 `.agents`。`~/.claude/skills/` 用链接或官方 `skillOverrides` 管理自动、仅手动（`user-invocable-only`）和关闭（`off`）；悬空软链可用 `mo skill doctor [--fix]` 诊断与清理（跳过 chezmoi 托管链接）。不要把 `skill-profiles.json` 当作控制面，也不要改 `.agents` 里的 `SKILL.md` 来开关调用方式：安装器更新或覆盖目录时，写在该文件里的字段通常会丢失。
 
+显式项目目录无效时，`mo skill doctor --fix` 在清理前停止，家目录也保持原样。宿主设置的已知字段类型错误时标为待核验，其他宿主仍可查看。
+
 `mo pack install OWNER/REPO` 把成员选择交给 Vercel CLI，`--scope user` 固定用户级范围。仓库外默认使用用户共享根。定点项目安装须指定 `--scope project` 和成员，默认走 GitHub CLI。`mo skill uninstall` / `mo pack uninstall` 默认传 `--agent codex`（传入 `--all-agents` 可改传 `--agent '*'`），并在写后回读发现仍存在时以非零退出码 fail-closed。
 
 `mo skill upgrade` 用 `gh skill update` 更新 GitHub CLI 安装的技能；`mo pack upgrade` 更新同一来源的已装成员。对 Vercel 安装，普通入口显示来源、范围和宿主影响，终端中可选择交给 Vercel，脚本可显式使用 `mo pack native update`。
+
+定点操作检查所选落点和同落点的竞争记录，已知无关的成员不阻断该操作。整包操作还要检查同一来源的全部已知落点。从原调用目录复核工作树，在选中的根目录执行。安装后逐项核对明确选择的成员、来源与实际路径。若由原生工具选择成员，只报告能确认的结果。
 
 ### Vercel 原生模式
 
@@ -63,11 +67,15 @@
 
 `uninstall` 选择记录中属于该包的确切成员。存在同名共享技能时停止，因为原生清理也可能触及共享副本。原生工具可能在移除私有文件后仍保留来源记录；列表同时核对实际文件和目录的创建时间，同名目录在记录更新后重建时，先显式安装整包确认来源，再刷新或卸载。
 
+宿主包刷新后须逐个核对原先已确认的成员，包括上游已删除、本地应保留的项。允许新增成员。锁记录缺失或冲突、目录被替换而无有效新记录、清单缺失时，结果待核验。
+
 ## 插件
 
 插件对象按「管理器 + 原生标识 + 范围」区分。`claude plugin` 固定面向官方 `~/.claude` 目录，并显式指定 `user`、`project` 或 `local` 层（`--layer`）。project 和 local 只在当前目录是真正仓库时提供；在家目录请求 project 层直接报错。市场路径登记在 `~/.claude/plugins/marketplaces/` 内。
 
-`mo plugin` 列出、安装、卸载、启用或停用插件；`mo market` 登记（`add`）、刷新（`refresh`）或移除（`remove`）市场。`mo plugin ls` 与 `mo market ls` 默认并发聚合 Claude Code（`~/.claude`）与 Codex（`~/.codex`），也可传 `--host claude` 或 `--host codex` 限定单一宿主。只读查询直接读取 `~/.claude/plugins/*.json` 与 `~/.codex/config.toml` `[plugins.*]` 及缓存目录，不调用 `mise`。登记同名市场可能替换已登记来源；移除市场可能连带卸载其插件，预览显示可读回的已安装插件。Codex 的刷新适用于已登记的 Git 市场。
+`mo plugin ls` 与 `mo market ls` 默认汇总 Claude Code 和 Codex，可用 `--host claude` 或 `--host codex` 限定宿主。先读本机记录，必要时回退原生查询。状态缺证或冲突时标为待核验。Claude 的 project 和 local 层按实际工作树匹配。启动前核对选中市场的来源和落点，即使目录相同也不能换仓库。Codex 插件写入要求唯一的本地市场。部分查询失败时保留诊断。
+
+`mo plugin` 管理插件，`mo market` 登记、刷新或移除市场。登记同名市场可能替换来源，移除市场可能连带卸载插件，预览列出能查到的安装项。Codex 刷新适用于 Git 市场。
 
 装完只在下一步确实适用时提示，例如「Codex 还需安装对应插件」，不自动连做。
 

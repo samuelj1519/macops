@@ -6,7 +6,7 @@ This page records the `v0.1.0` current baseline, settled decisions, phase comple
 
 ## Current Baseline
 
-The current version is **v0.1.0**, with Phase 0–4 end-to-end rebuilding, independent review closure, runtime internationalization (English default, configurable Simplified Chinese), and full local gate verification complete.
+The package version remains **v0.1.0**. For the current revision verify object selection, native scope, handoff, readback and diagnostic output together. See the [test mapping](invariants-and-proofs.md#defect-and-property-test-mapping). The table records the earlier Phase 0–4 measurements. Each release candidate needs its own results.
 
 | Item | v0.1.0 Measured Baseline | vs. v0.8.0 (`32ea7ba`) |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ The current version is **v0.1.0**, with Phase 0–4 end-to-end rebuilding, indep
 | Build and binary size | `[profile.release]` uses `opt-level = "z"`, `lto`, `strip`, `panic = "abort"`; release binary ~**1.20 MB** | 66.4% smaller (was 3.74 MB) |
 | Read-only performance | Direct reads for Homebrew / npm / pnpm / mise / skill locks and first-4KB frontmatter + `std::thread::scope` concurrency; pure-Rust `worktree()` with no `git` subprocess | Homebrew / npm listing reduced to 0 subprocesses, millisecond response |
 | Runtime i18n | `crates/app/src/i18n.rs` + embedded `crates/app/locales/{en,zh-CN}.toml`; English default, resolved in order `--lang` > `MO_LANG` > `~/.config/macops/config.toml` (configurable via `mo lang <en|zh>`) > English default | Lightweight bilingual runtime with zero extra external dependencies and bilingual doc mirrors |
-| Tests and formal checks | Full `just ci` passing (unit/property/state-machine/offline contract tests, `tests/unit/i18n.rs` bidirectional key & placeholder guards, plus `tools/check_health.py`, public-source, doc-link, and tooling script tests); 17 real-RNG `ddmin`-shrinking property tests with zero surviving mutations; 3 non-tautological exhaustive models with 13 negative controls | Restored `A26`, closed `CE-A1..F3`, added bidirectional `i18n` & doctor/chezmoi guards, and fixed 10 escaping mutations |
+| Tests and formal checks | Local checks at the phase baseline included property tests, 3 exhaustive models and 13 negative controls. Mutation results apply only to the tested changes. | Added regression checks for A26, CE-A1..F3, localization, doctor and 10 missed mutations |
 | Independent review | Independent review session exercised `./target/release/macops`, closed residual `CE-E1` env-passthrough issues, and ran PTY smoke checks | All 12 P1 counterexamples and 3 UI discrepancies resolved |
 
 Items remaining for host acceptance and external release workflows:
@@ -28,7 +28,7 @@ Known limitations (still in effect):
 - Native Vercel `update` may add links or copies for other hosts for the same skill; `mo` only previews the native command and explains its scope.
 - Queries against the original Codex config root may fail with `Operation not permitted`; local marketplaces remain read-only in that state, while writes still target the original config root.
 - Multi-prefix Homebrew cleanup behavior is determined by Homebrew itself; acceptance compares against the identical native command.
-- Node version switching is not provided; `unuse` only removes the current project's version request.
+- Node version switching is unavailable. `unuse` removes one selected project or global request and keeps the installation.
 - Real `chezmoi v2.73.3` loops on prompts when hitting EOF during non-TTY `forget`; real-host tests must enforce a timeout.
 
 ## Settled Decisions
@@ -59,7 +59,7 @@ See [Safety Red-Line Contracts](verification.md#safety-red-line-contracts) and [
 
 | Item | Cap | Enforcement |
 | --- | --- | --- |
-| Production code `crates/app/src` | ≤ 13,000 lines (post-i18n + 7-domain baseline ~12.5k) | Checked automatically by `tools/check_health.py` (`dn health run`) |
+| Production code `crates/app/src` | ≤ 13,000 lines including i18n and all seven domains | Checked automatically by `tools/check_health.py` (`dn health run`) |
 | Single source file | ≤ 600 lines | Enforced by `tools/check_health.py`; split if exceeded |
 | TLA+ models | Frozen | Do not add new models or expand existing ones |
 | `docs/` Markdown (excluding frozen `docs/development/models/`) | < 120 KB per language | Budgeted separately for English and `docs/zh-CN/`; record current contracts only, not step-by-step history |

@@ -30,7 +30,18 @@ Pure-logic proofs that remain valid and continuously checked by property tests:
 
 ## Defect and Property-Test Mapping
 
-All historical defects and audit counterexamples below are fixed in v0.1.0 and continuously guarded by `just ci`:
+Current checks pair successful and rejected cases. Run the named tests with the native and PTY comparisons in [verification](verification.md). The historical IDs below refer to the original audit.
+
+| Behavior | Contract | Representative tests |
+| --- | --- | --- |
+| Object selection | An absent registered tool never selects a built-in alias. Count linked installs only once. Uninstall selects an exact version. | `native_apps.rs` · `registered_id_cannot_fall_back_to_builtin_even_when_missing`, `exact_agent_version_filters_before_selection_and_actions_roundtrip` |
+| Node | Keep the original layer, recheck after the final query and retain sibling requests. | `mise_node.rs` · `neutral_config_identity_wins_over_project_spelling`, `unuse_rechecks_aliases_and_neighbors_after_last_current_query` |
+| Output | The printed command restores argv. Failed JSON queries keep stdout clean. | `prop.rs` · `prop_printable_shell_args_restore_original_utf8_bytes` / `config.rs` · `final_printed_command_roundtrips_the_same_argv_as_json_and_handoff`, `failed_queries_do_not_write_native_fragments_to_json` |
+| Shared skills | Check selected paths after the last query, keep unrelated members independent and verify all requested members. | `cap_skills.rs` · `project_upgrade_rechecks_selected_worktree_after_picker`, `gh_install_proves_member_source_and_destination`, `shared_install_requires_each_requested_member_in_the_selected_source`, `targeted_changes_preserve_unreadable_unrelated_managed_skills` |
+| Host packs | Check collisions with valid timestamps before and after refresh. Preserve all previous members. | `hosted_pack.rs` · `valid_host_timestamps_exercise_uniqueness_before_and_after_refresh`, `refresh_preserves_each_previously_owned_member_and_accepts_additions` |
+| Plugins | Retain worktree, layer, market source and destination through handoff. Keep partial results distinct. | `plugins_markets.rs` · `codex_dock_keeps_selected_source_through_enter`, `claude_market_identity_includes_source_and_ignores_plugin_timestamp`, `claude_project_plugin_uses_worktree_identity_for_all_entrypoints` |
+| Diagnostics | Invalid project and host data cannot become a clean result. Preserve unrelated TOML when saving language. | `cap_skills.rs` · `explicit_invalid_project_never_cleans_only_the_home`, `wrong_host_field_types_are_not_default_values` / `cli.rs` · `lang_replaces_only_the_top_level_toml_value` |
+| CI | Use the event base, stop on unavailable history and check each first-parent step for an initial push. | `tools/tests/test_check_test_guard.py` |
 
 | ID | Invariant | Guarding tests | Status |
 | --- | --- | --- | --- |
