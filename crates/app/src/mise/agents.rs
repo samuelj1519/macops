@@ -102,6 +102,23 @@ fn pick_agent(hits: &[UserAgent], spec: Option<&BuiltinAgent>) -> Result<Option<
     let hdr = ["agent.col.agent", "app.col.id"].map(t);
     picker::choose_row(&hdr, &rows, t("app.title.multi_objects")).map_err(|e| (1, e.to_string()))
 }
+fn registered(
+    u: UserAgent,
+    app: bool,
+    write: bool,
+    scope: Option<&str>,
+) -> Result<Choice, Failure> {
+    if write {
+        return Err((
+            if app { 4 } else { 1 },
+            t("mise_agents.err.not_managed").into(),
+        ));
+    }
+    if scope.is_some_and(|s| s != "global") {
+        return Err((1, t("agent.err.agent_scope").into()));
+    }
+    Ok(Choice::Registered(u))
+}
 pub(crate) fn recognize(
     mut raw: ObjectArgs,
     versioned: bool,
@@ -128,26 +145,15 @@ pub(crate) fn recognize(
         .filter(|(_, v)| versioned && !v.is_empty() && !exact(tok))
         .map_or((tok, ""), |(b, _)| (b, &tok[b.len()..]));
     let precise = exact(base);
-    let matches = |u: &UserAgent| matches_user(u, base, precise);
+    let matches = |u: &UserAgent| {
+        matches_user(u, base, precise) && (raw.manager.is_none() || u.mise_id.is_some())
+    };
     let mut hits: Vec<_> = users.into_iter().filter(matches).collect();
-    let mut spec = builtin
+    let spec = builtin
         .agents
         .iter()
         .find(|b| b.id == base || !precise && hit_builtin(b, base));
-    let user = if hits.len() + usize::from(spec.is_some()) > 1 {
-        let Some(i) = pick_agent(&hits, spec)? else {
-            return Ok(Choice::Cancel);
-        };
-        if i < hits.len() {
-            spec = None;
-            Some(hits.swap_remove(i))
-        } else {
-            None
-        }
-    } else {
-        hits.pop()
-    };
-    if spec.is_none() && user.is_none() {
+    if spec.is_none() && hits.is_empty() {
         return Ok(Choice::Target(raw));
     }
     let managed_id = spec.filter(|s| s.mise_directory.is_some());
@@ -158,11 +164,10 @@ pub(crate) fn recognize(
             .into_iter()
             .map(|(s, i)| s.records[i].key.clone())
             .collect();
-        let n = keys.len();
-        let selected =
-            |k: &ObjectKey| Ok(Choice::Target(ObjectArgs::of(&k.manager, &k.id, &k.scope)));
+        // Resolve exact native IDs before presenting aliases. Select only once.
+        let start = keys.len();
         if precise || !keys.iter().any(|k| k.id == tok) {
-            if let Some(u) = &user {
+            for u in &hits {
                 let id = u.mise_id.as_deref().unwrap_or(&u.executable);
                 keys.push(ObjectKey::new("mise", id, "global"));
             }
@@ -170,30 +175,42 @@ pub(crate) fn recognize(
                 add_versions(&mut keys, sp, suffix, versioned && write)?;
             }
         }
-        if keys.len() > 1 {
+        let index = if keys.len() > 1 {
             let Some(i) = choose(&keys)? else {
                 return Ok(Choice::Cancel);
             };
-            if user.is_none() || i != n {
-                return selected(&keys[i]);
-            }
+            i
         } else if write && inv.notices.iter().any(|n| n.2) {
             return Err((4, t("app.err.query_incomplete").into()));
-        } else if n == 1 {
-            return selected(&keys[0]);
-        }
-    }
-    if let Some(u) = user {
-        if write {
-            let code = if app { 4 } else { 1 };
-            return Err((code, t("mise_agents.err.not_managed").into()));
-        }
-        if raw.manager.is_some() && u.mise_id.is_none()
-            || raw.scope.as_deref().is_some_and(|s| s != "global")
+        } else {
+            0
+        };
+        if let Some(k) = keys
+            .get(index)
+            .filter(|_| start > 0 || !hits.is_empty() || keys.len() > 1)
         {
-            return Err((1, t("agent.err.agent_scope").into()));
+            if !(start..start + hits.len()).contains(&index) {
+                return Ok(Choice::Target(ObjectArgs::of(&k.manager, &k.id, &k.scope)));
+            }
+            return registered(
+                hits.swap_remove(index - start),
+                app,
+                write,
+                raw.scope.as_deref(),
+            );
         }
-        return Ok(Choice::Registered(u));
+    } else if !hits.is_empty() {
+        let index = if hits.len() == 1 && spec.is_none() {
+            0
+        } else {
+            let Some(i) = pick_agent(&hits, spec)? else {
+                return Ok(Choice::Cancel);
+            };
+            i
+        };
+        if index < hits.len() {
+            return registered(hits.swap_remove(index), app, write, raw.scope.as_deref());
+        }
     }
     if let Some(sp) = spec {
         raw.id = Some(format!("{}{suffix}", sp.id));

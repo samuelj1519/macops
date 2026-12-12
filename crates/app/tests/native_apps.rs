@@ -1875,3 +1875,73 @@ fn prop_global_unuse_never_requires_or_targets_a_project() {
         },
     );
 }
+
+#[test]
+fn prop_exact_native_id_and_manager_filter_precede_agent_alias_choices() {
+    check_prop(
+        "filter before picker",
+        1023,
+        8,
+        |r| (r.range(3), r.range(999)),
+        |&(which, patch)| {
+            let env = TestEnv::new("cross-name");
+            let (_, node, marker, path) = seed_brew_and_node_stubs(&env);
+            let (exe, id, dir) = [
+                ("codex", "aqua:openai/codex", "aqua-openai-codex"),
+                ("kimi", "http:kimi", "http-kimi"),
+                ("dsh", "npm:@deepseek-ai/dsh", "npm-deepseek-ai-dsh"),
+            ][which];
+            seed_npm_pkg(&node, exe, "1.0.0");
+            let ver = format!("1.2.{patch}");
+            env.write_exec(
+                &format!("xdg/data/mise/installs/{dir}/{ver}/bin/{exe}"),
+                "#!/bin/sh\nexit 88\n",
+            );
+            env.write_exec("bin/custom", "#!/bin/sh\nexit 91\n");
+            env.write("xdg/config/mo/agents.json",&serde_json::json!({"schema_version":1,"agents":[{"name":exe,"executable":"custom"}]}).to_string());
+            let run = |args: &[&str]| {
+                env.mo()
+                    .env("PATH", format!("{}:{path}", env.bin.display()))
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            for entry in ["app", "agent"] {
+                let out = run(&[
+                    entry,
+                    "show",
+                    exe,
+                    "--manager",
+                    "mise",
+                    "--scope",
+                    "global",
+                    "--json",
+                ]);
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                if !out.status.success() || doc["id"] != id || doc["version"] != ver {
+                    return Err(text(&out));
+                }
+            }
+            for verb in ["uninstall", "upgrade"] {
+                let out = run(&["app", verb, "--id", exe, "--json"]);
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                if !out.status.success()
+                    || doc["manager"] != "npm"
+                    || doc["id"] != exe
+                    || marker.exists()
+                {
+                    return Err(text(&out));
+                }
+            }
+            let out = run(&["app", "uninstall", "--id", exe]);
+            if out.status.code() != Some(77)
+                || fs::read_to_string(marker).as_deref().ok() != Some("node\n")
+            {
+                return Err(text(&out));
+            }
+            Ok(())
+        },
+    );
+}
