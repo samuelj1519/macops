@@ -153,7 +153,8 @@ impl Target {
             return Ok(r);
         }
         let doc = self.cli_json(&["plugin", "marketplace", "list", "--json"])?;
-        need(doc.as_array().cloned(), "claude_plugin.err.list_not_array")
+        let rows = need(doc.as_array().cloned(), "claude_plugin.err.list_not_array")?;
+        Ok(read_markets(&self.0.path)?.unwrap_or(rows))
     }
     pub(super) fn selected(&self, layer: &str, id: &str) -> CRes<Option<Value>> {
         select_plugin(&self.installed(layer).map_err(e4)?, &self.1.path, layer, id)
@@ -535,10 +536,17 @@ pub(crate) fn write(
         let fl = (lay != "user", &["CLAUDE_CONFIG_DIR"][..]);
         let op = Operation::new((act.title(), &key, &imp), (&tgt.2, &tgt.1.path, &args), fl);
         let verify = || {
-            let current = tgt.selected(lay, id).map_err(|(_, e)| e)?;
+            // Finish both fallback queries before trusting local state.
+            let fallback = if util::present(&dir.join("plugins/installed_plugins.json"))? {
+                None
+            } else {
+                Some(tgt.installed(lay)?)
+            };
             let market = check_market(&tgt, mname).map_err(|(_, e)| e)?;
             tgt.0.check()?;
             check_paths(dir, p, lay)?;
+            let rows = need(read_installed(dir)?.or(fallback), changed)?;
+            let current = select_plugin(&rows, p, lay, id).map_err(|(_, e)| e)?;
             let same = layer_cwd(lay, ctx)? == layer
                 && market == mkt
                 && current == before

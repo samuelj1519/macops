@@ -1944,6 +1944,19 @@ fn claude_cli_fixture(mode: &str) -> std::io::Result<TestEnv> {
 set -eu
 cd "$HOME"
 mode=$(cat mode)
+if [ "$2" = marketplace ]; then
+    echo market >> queries
+    if [ -f queried-market ]; then
+        case "$mode" in
+            new-market) printf '{"fixture":{"installLocation":"%s/replacement"}}' "$HOME" > .claude/plugins/known_marketplaces.json ;;
+            new-records) printf '{"plugins":{"demo@fixture":[{"scope":"user"},{"scope":"user"}]}}' > .claude/plugins/installed_plugins.json ;;
+            removed-records) rm .claude/plugins/installed_plugins.json ;;
+        esac
+    fi
+    touch queried-market
+    printf '[{"name":"fixture","installLocation":"%s/.claude/plugins/marketplaces/fixture"}]' "$HOME"
+    exit 0
+fi
 if [ "$2" = list ]; then
     if [ -f first ]; then
         case "$mode" in
@@ -2055,6 +2068,41 @@ fn claude_cli_state_matches_detail_and_list_when_settings_clear_or_conflict() {
             } {
                 assert!(stdout(&out).contains(expected), "{mode}: {}", text(&out));
             }
+        }
+    }
+}
+
+#[test]
+fn claude_market_fallback_rechecks_native_files_changed_during_query() {
+    for mode in ["stable", "new-market", "new-records", "removed-records"] {
+        let env = claude_cli_fixture(mode).unwrap();
+        fs::remove_file(env.home.join(".claude/plugins/known_marketplaces.json")).unwrap();
+        if mode == "removed-records" {
+            env.write(
+                "home/.claude/plugins/installed_plugins.json",
+                r#"{"plugins":{"demo@fixture":[{"scope":"user"}]}}"#,
+            );
+        }
+        let out = env.run(&["plugin", "upgrade", "demo@fixture"]);
+        let writes = env.home.join("writes");
+        if mode == "stable" {
+            assert_eq!(out.status.code(), Some(12), "{}", text(&out));
+            assert_eq!(
+                fs::read_to_string(writes).unwrap(),
+                "plugin update --scope user demo@fixture\n"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(4), "{mode}: {}", text(&out));
+            let queries = if mode == "removed-records" {
+                "market\nmarket\n"
+            } else {
+                "list\nmarket\nlist\nmarket\n"
+            };
+            assert_eq!(
+                fs::read_to_string(env.home.join("queries")).unwrap(),
+                queries
+            );
+            assert!(!writes.exists());
         }
     }
 }
