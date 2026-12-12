@@ -8,7 +8,7 @@ use crate::i18n::{t, tf1, tf2};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::{operation as op, presentation::tty};
 use crate::{app, dispatch, util};
-use std::{env, io, path::Path, process::ExitCode};
+use std::{io, path::Path, process::ExitCode};
 pub(crate) type Context<'a> = (Option<&'a str>, Option<&'a str>);
 pub(super) type CRes<T = ()> = Result<T, (u8, String)>;
 type Opt<'a> = Option<&'a str>;
@@ -24,20 +24,9 @@ pub(super) fn stop_write(prefix: Option<&str>, (code, msg): (u8, String)) -> IoC
     app::stop_code(code, &full)
 }
 pub(crate) fn run(cmd: Option<&PluginCommand>, caller: Opt<'_>, project: Opt<'_>) -> IoCode {
-    let (ctx, is_tty) = ((caller, project), tty());
+    let ctx = (caller, project);
     match cmd {
-        None if is_tty => pick_and_browse_plugins(None, ctx),
         None => list_plugins(None, None, None, ctx),
-        Some(PluginCommand::List { host, layer, scope }) if is_tty => match (host, layer.is_some())
-        {
-            (Some(PluginHost::Codex), true) => app::stop(t("agent.err.codex_plugin_scope")),
-            (Some(PluginHost::Codex), false) => codex::view(None, scope.as_deref(), false),
-            (None, false) => pick_and_browse_plugins(scope.as_deref(), ctx),
-            (h, _) => match claude::config_dir(h.and(scope.as_deref())) {
-                Ok(d) => browse_claude(&d, layer.as_deref(), ctx),
-                Err(r) => app::stop(&r),
-            },
-        },
         Some(PluginCommand::List { host, layer, scope }) => {
             list_plugins(*host, layer.as_deref(), scope.as_deref(), ctx)
         }
@@ -88,6 +77,14 @@ pub(crate) fn run_markets(
         Some(MarketCommand::Remove { name, target }) => go(target, market::Action::Remove(name)),
     }
 }
+fn check_leaf(base: &Path, path: &Path, directory: bool) -> Result<(), String> {
+    dispatch::path_chain(base, path)?;
+    if util::present(path)? && path.is_dir() != directory {
+        let loc = util::disp(path);
+        return Err(tf1("dispatch.preview_path_stale", "path", &loc));
+    }
+    Ok(())
+}
 fn validate_claude_req(
     id: &str,
     layer: &str,
@@ -126,20 +123,8 @@ fn write_plugin(w: &PluginWrite, act: claude::Action, ctx: Context<'_>) -> IoCod
             if tgt.layer != "user" {
                 return app::stop(t("agent.err.codex_plugin_scope"));
             }
-            let sc = tgt.scope.clone().map_or_else(
-                || match env::var("CODEX_HOME") {
-                    Ok(h) => Ok(h),
-                    Err(env::VarError::NotPresent) => {
-                        dispatch::home().map(|h| util::disp(&h.path.join(".codex")))
-                    }
-                    Err(_) => Err(t("agent.err.codex_home_invalid").into()),
-                },
-                Ok,
-            );
-            match sc {
-                Ok(s) => codex::mutate(&tgt.id, &s, act == claude::Action::Uninstall, w.preview),
-                Err(r) => app::stop(&r),
-            }
+            let remove = act == claude::Action::Uninstall;
+            codex::mutate(&tgt.id, tgt.scope.as_deref(), remove, w.preview, None)
         }
         PluginHost::Claude => write_claude_only(
             &tgt.id,
@@ -158,46 +143,35 @@ fn pstate(r: &claude::Plugin) -> &'static str {
     ][usize::from(r.enabled)];
     [s, t("agent.plugin_state.available")][usize::from(r.candidate)]
 }
-fn push_claude_rows(
-    dir: &Path,
-    (list, ro): &(Vec<claude::Plugin>, Option<std::path::PathBuf>),
-    layer: Opt<'_>,
-    rows: &mut Vec<Vec<String>>,
-    lines: &mut Vec<String>,
-) {
-    if layer.is_none() {
-        lines.push(tf1("agent.heading.plugins", "range", &claude::label(dir)));
-    }
-    if let Some(p) = ro {
-        lines.push(tf1("agent.heading.read_only", "path", &util::disp(p)));
-    }
-    for p in list {
-        rows.push(vec![
-            claude::DEFAULT_NAME.into(),
-            p.id.clone(),
-            p.scope.clone(),
-            pstate(p).into(),
-        ]);
-        lines.push(p.label(dir));
-    }
-}
+type Listing = Result<(Vec<Vec<String>>, Vec<String>), String>;
 fn emit_multi(
-    any_ok: bool,
-    errs: &[(&str, String)],
     hdr: &[&'static str],
-    rows: &[Vec<String>],
-    lines: &[String],
+    claude: impl FnOnce() -> Listing,
+    codex: Option<impl FnOnce() -> Listing + Send>,
 ) -> IoCode {
-    if !any_ok && let Some((_, e)) = errs.first() {
+    let (cl, cx) = std::thread::scope(|s| {
+        let cx = codex.map(|f| s.spawn(f));
+        (claude(), cx.and_then(|j| j.join().ok()))
+    });
+    if let Err(e) = &cl
+        && !matches!(cx, Some(Ok(_)))
+    {
         return app::stop(e);
     }
-    for (h, e) in errs {
-        op::warning(&format!("{h} · {e}"))?;
+    let (mut rows, mut lines) = (Vec::new(), Vec::new());
+    for (host, result) in [("claude", Some(cl)), ("codex", cx)] {
+        match result {
+            Some(Ok((data, text))) => {
+                rows.extend(data);
+                lines.extend(text);
+            }
+            Some(Err(e)) => op::warning(&format!("{host} · {e}"))?,
+            None => {}
+        }
     }
-    if cli::output_format().emit_keys(hdr, rows)? {
-        return Ok(ExitCode::SUCCESS);
+    if !cli::output_format().emit_keys(hdr, &rows)? {
+        lines.iter().try_for_each(|l| dispatch::print(l))?;
     }
-    lines.iter().try_for_each(|l| dispatch::print(l))?;
     Ok(ExitCode::SUCCESS)
 }
 fn list_plugins(
@@ -207,125 +181,107 @@ fn list_plugins(
     ctx: Context<'_>,
 ) -> IoCode {
     if host == Some(PluginHost::Codex) {
-        if layer.is_some() {
-            return app::stop(t("agent.err.codex_plugin_scope"));
-        }
-        return codex::view(None, scope, false);
+        return if layer.is_some() {
+            app::stop(t("agent.err.codex_plugin_scope"))
+        } else {
+            codex::view(None, scope, false)
+        };
     }
-    let claude_dir = match host {
-        Some(PluginHost::Claude) => match claude::config_dir(scope) {
-            Ok(d) => Some(d),
-            Err(r) => return app::stop(&r),
-        },
-        _ => None,
+    let both = host.is_none() && layer.is_none();
+    if tty() {
+        if both {
+            match choose_host()? {
+                None => return Ok(ExitCode::SUCCESS),
+                Some(PluginHost::Codex) => return codex::view(None, scope, false),
+                Some(PluginHost::Claude) => {}
+            }
+        }
+        return match claude::config_dir(host.and(scope)) {
+            Ok(d) => browse_claude(&d, layer, ctx),
+            Err(r) => app::stop(&r),
+        };
+    }
+    let cl = || {
+        let dir = claude::config_dir(host.and(scope))?;
+        let label = claude::label(&dir);
+        let res = layer.map_or_else(
+            || claude::list(&dir, ctx),
+            |l| claude::scoped_list(&dir, ctx, l),
+        );
+        let (ps, ro) =
+            res.map_err(|e| tf2("agent.err.plugin_query", "range", &label, "err", &e))?;
+        let (mut rows, mut lines) = (Vec::new(), Vec::new());
+        if layer.is_none() {
+            lines.push(tf1("agent.heading.plugins", "range", &label));
+        }
+        if let Some(p) = ro {
+            lines.push(tf1("agent.heading.read_only", "path", &util::disp(&p)));
+        }
+        for p in ps {
+            lines.push(p.label(&dir));
+            let state = pstate(&p).into();
+            rows.push(vec![claude::DEFAULT_NAME.into(), p.id, p.scope, state]);
+        }
+        Ok((rows, lines))
     };
-    let want_codex = host.is_none() && layer.is_none();
-    let (claude_res, codex_res) = std::thread::scope(|s| {
-        let cl = s.spawn(|| {
-            let dir = claude_dir.map_or_else(|| claude::config_dir(None), Ok)?;
-            let res = layer.map_or_else(
-                || claude::list(&dir, ctx),
-                |l| claude::scoped_list(&dir, ctx, l),
-            )?;
-            Ok::<_, String>((dir, res))
-        });
-        let cx = want_codex.then(|| s.spawn(|| codex::list_rows(scope)));
-        (cl.join().ok(), cx.and_then(|j| j.join().ok()))
-    });
-    if host == Some(PluginHost::Claude)
-        && let Some(Err(e)) = claude_res
-    {
-        let lbl = claude::label(&claude::config_dir(None).unwrap_or_default());
-        return app::stop(&tf2("agent.err.plugin_query", "range", &lbl, "err", &e));
-    }
-    let (mut rows, mut lines, mut any_ok, mut errs) = (Vec::new(), Vec::new(), false, Vec::new());
-    match claude_res {
-        Some(Ok((dir, list))) => {
-            any_ok = true;
-            push_claude_rows(&dir, &list, layer, &mut rows, &mut lines);
+    let cx = || {
+        let (home, list) = codex::list_rows(scope)?;
+        let (mut rows, mut lines) = (Vec::new(), Vec::new());
+        if !list.is_empty() {
+            let root = util::disp(&home);
+            lines.push(tf1("codex_plugin.plugins_header", "path", &root));
         }
-        Some(Err(e)) => errs.push(("claude", e)),
-        None => {}
-    }
-    match codex_res {
-        Some(Ok((home, list))) => {
-            any_ok = true;
-            if !list.is_empty() {
-                let d = util::disp(&home);
-                lines.push(tf1("codex_plugin.plugins_header", "path", &d));
-            }
-            for ((mn, _), p) in &list {
-                rows.push(vec![
-                    "codex".into(),
-                    p.0.clone(),
-                    mn.clone(),
-                    p.state().into(),
-                ]);
-                lines.push(format!("codex · {} · {} · {}", p.0, mn, p.state()));
-            }
+        for ((mn, _), p) in list {
+            let state = p.state();
+            lines.push(format!("codex · {} · {mn} · {state}", p.0));
+            rows.push(vec!["codex".into(), p.0, mn, state.into()]);
         }
-        Some(Err(e)) => errs.push(("codex", e)),
-        None => {}
-    }
+        Ok((rows, lines))
+    };
     let hdr = [
         "agent.col.host",
         "agent.col.plugin",
         "agent.col.scope",
         "agent.col.status",
     ];
-    emit_multi(any_ok, &errs, &hdr, &rows, &lines)
+    emit_multi(&hdr, cl, both.then_some(cx))
 }
 fn list_markets(host: Option<PluginHost>, scope: Opt<'_>, ctx: Context<'_>) -> IoCode {
     if let Some(h) = host {
         return market::run(h, scope, market::Action::List, false, ctx);
     }
-    let (claude_res, codex_res) = std::thread::scope(|s| {
-        let cl = s.spawn(|| {
-            let dir = claude::config_dir(None)?;
-            Ok((dir.clone(), claude::list_markets(&dir)?))
-        });
-        let cx = s.spawn(|| codex::list_markets(scope));
-        (cl.join().ok(), cx.join().ok())
-    });
-    let (mut rows, mut lines, mut any_ok, mut errs) = (Vec::new(), Vec::new(), false, Vec::new());
-    for (hname, res) in [("claude", claude_res), ("codex", codex_res)] {
-        match res {
-            Some(Ok((dir, list))) => {
-                any_ok = true;
-                let sc = util::disp(&dir);
-                lines.push(tf2("marketplace.list_title", "mgr", hname, "scope", &sc));
-                for m in &list {
-                    let src = m.source.clone().unwrap_or_else(|| m.kind.clone());
-                    rows.push(vec![hname.into(), m.name.clone(), src, market::root_of(m)]);
-                    lines.push(market::line(m));
-                }
-            }
-            Some(Err(e)) => errs.push((hname, e)),
-            None => {}
+    let render = |h: &str, dir: &Path, list: Vec<market::Market>| {
+        let mut rows = Vec::new();
+        let root = util::disp(dir);
+        let title = tf2("marketplace.list_title", "mgr", h, "scope", &root);
+        let mut lines = vec![title];
+        for m in list {
+            lines.push(market::line(&m));
+            let root = market::root_of(&m);
+            rows.push(vec![h.into(), m.name, m.source.unwrap_or(m.kind), root]);
         }
-    }
+        Ok((rows, lines))
+    };
+    let cl = || {
+        let dir = claude::config_dir(None)?;
+        render("claude", &dir, claude::list_markets(&dir)?)
+    };
+    let cx = || {
+        let (home, list) = codex::list_markets(scope)?;
+        render("codex", &home, list)
+    };
     let hdr = [
         "agent.col.host",
         "marketplace.col.market",
         "marketplace.col.source",
         "marketplace.col.location",
     ];
-    emit_multi(any_ok, &errs, &hdr, &rows, &lines)
+    emit_multi(&hdr, cl, Some(cx))
 }
 fn choose_host() -> io::Result<Option<PluginHost>> {
     let opts = [vec!["Claude Code".into()], vec!["Codex".into()]];
     let i = picker::choose_row(&[t("agent.col.host")], &opts, t("agent.title.choose_host"))?;
     Ok(i.map(|k| [PluginHost::Claude, PluginHost::Codex][k]))
-}
-fn pick_and_browse_plugins(scope: Opt<'_>, ctx: Context<'_>) -> IoCode {
-    match choose_host()? {
-        None => Ok(ExitCode::SUCCESS),
-        Some(PluginHost::Claude) => match claude::config_dir(None) {
-            Ok(d) => browse_claude(&d, None, ctx),
-            Err(r) => app::stop(&r),
-        },
-        Some(PluginHost::Codex) => codex::view(None, scope, false),
-    }
 }
 pub(crate) fn browse_claude(dir: &Path, layer: Opt<'_>, ctx: Context<'_>) -> IoCode {
     let target = layer.unwrap_or("user");

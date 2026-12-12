@@ -1649,3 +1649,412 @@ exit 0
     let dis = run(&["plugin", "disable", "good@mkt"]);
     assert_eq!(dis.status.code(), Some(5), "{}", text(&dis));
 }
+
+fn codex_query_fixture(mode: &str) -> TestEnv {
+    let env = TestEnv::new("cx-source");
+    for dir in ["first", "next"] {
+        env.write(&format!("home/{dir}/.codex-plugin/marketplace.json"), "{}");
+        env.write(&format!("home/{dir}/plugins/demo/marker"), dir);
+    }
+    env.write("home/mode", mode);
+    env.write(
+        "home/.codex/config.toml",
+        &format!(
+            "[marketplaces.side]\nsource = \"{}/first\"\n",
+            env.home.display()
+        ),
+    );
+    env.write_exec("bin/codex", r#"#!/bin/sh
+set -eu
+cd "$HOME"
+mode=$(cat mode)
+root="$HOME/first"
+if grep -q '/next' .codex/config.toml; then root="$HOME/next"; fi
+case "$2" in
+    marketplace)
+        echo market >> queries
+        if [ "$mode" = partial ]; then exit 21; fi
+        extra=''
+        if [ "$mode" = collision ]; then extra=',{"name":"side","marketplaceSource":{"sourceType":"git"}}'; fi
+        printf '{"marketplaces":[{"name":"side","root":"%s","marketplaceSource":{"sourceType":"local","source":"%s"}}%s]}' "$root" "$root" "$extra"
+        ;;
+    list)
+        echo list >> queries
+        if [ -f seen ] || [ "$mode" = early ]; then
+            case "$mode" in
+                early|redirect) mkdir -p .codex/plugins other; ln -s "$HOME/other" .codex/plugins/cache ;;
+                config-dir) mv .codex/config.toml old; mkdir .codex/config.toml ;;
+                cache-file) mkdir -p .codex/plugins/cache/side; touch .codex/plugins/cache/side/demo ;;
+                switch) sed 's@/first@/next@g' .codex/config.toml > temp; mv temp .codex/config.toml ;;
+            esac
+        fi
+        touch seen
+        printf '{"installed":[],"available":[{"pluginId":"demo@side","marketplaceName":"side","source":{"source":"local","path":"%s/plugins/demo"},"installed":false,"enabled":false}]}' "$root"
+        ;;
+    *) echo "$* $(cat "$root/plugins/demo/marker")" >> writes; exit 12 ;;
+esac
+"#);
+    env
+}
+
+#[test]
+fn codex_invalid_detail_never_queries_native_hosts() {
+    let env = codex_query_fixture("stable");
+    for id in ["invalid", "demo@@side", "demo@"] {
+        let out = env.run(&["plugin", "show", id, "--host", "codex", "--json"]);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(!env.home.join("queries").exists(), "{}", text(&out));
+    }
+    assert!(!env.home.join("writes").exists());
+}
+
+#[test]
+fn codex_detail_rejects_local_and_git_market_name_collision() {
+    let env = codex_query_fixture("collision");
+    env.write(
+        "home/.codex/config.toml",
+        "[plugins.\"demo@side\"]\nenabled = false\n",
+    );
+    let show = env.run(&["plugin", "show", "demo@side", "--host", "codex", "--json"]);
+    assert!(!show.status.success(), "{}", text(&show));
+    assert!(
+        stderr(&show).contains("not unique") && show.stdout.is_empty(),
+        "{}",
+        text(&show)
+    );
+    let list = env.run(&["plugin", "ls", "--host", "codex", "--json"]);
+    assert!(
+        !stdout(&list).contains("demo@side") && stderr(&list).contains("not unique"),
+        "{}",
+        text(&list)
+    );
+    let install = env.run(&["plugin", "install", "demo@side", "--host", "codex"]);
+    assert_eq!(install.status.code(), Some(3), "{}", text(&install));
+    assert!(!env.home.join("writes").exists());
+}
+
+#[test]
+fn codex_market_fallback_reports_partial_results_for_both_entrypoints() {
+    let env = codex_query_fixture("partial");
+    seed_official_claude_plugins(&env, "{}", false);
+    for args in [
+        &["market", "ls", "--host", "codex", "--json"][..],
+        &["market", "ls", "--json"],
+    ] {
+        let out = env.run(args);
+        assert!(
+            out.status.success() && stderr(&out).contains("21"),
+            "{}",
+            text(&out)
+        );
+        assert!(serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).is_ok());
+        assert!(stdout(&out).contains("side"), "{}", text(&out));
+    }
+    assert!(!env.home.join("writes").exists());
+}
+
+#[test]
+fn codex_install_rechecks_paths_after_last_plugin_query() {
+    for mode in [
+        "stable",
+        "early",
+        "redirect",
+        "cache-file",
+        "config-dir",
+        "switch",
+    ] {
+        let env = codex_query_fixture(mode);
+        let out = env.run(&["plugin", "install", "demo@side", "--host", "codex"]);
+        let writes = env.home.join("writes");
+        if mode == "stable" {
+            assert_eq!(out.status.code(), Some(12), "{}", text(&out));
+            assert_eq!(
+                fs::read_to_string(writes).unwrap(),
+                "plugin add demo@side first\n"
+            );
+        } else {
+            let queries = fs::read_to_string(env.home.join("queries")).unwrap();
+            assert_eq!(
+                queries.matches("list").count(),
+                if mode == "early" { 1 } else { 2 },
+                "{mode}: {}",
+                text(&out)
+            );
+            assert_eq!(out.status.code(), Some(4), "{mode}: {}", text(&out));
+            assert!(!writes.exists(), "{mode}: {}", text(&out));
+        }
+    }
+}
+
+#[test]
+fn codex_dock_keeps_selected_source_through_enter() {
+    let py = r#"
+import fcntl, os, pathlib, pty, select, struct, subprocess, sys, termios, time
+mo, home, path, mode = sys.argv[1:]
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 200, 0, 0))
+env = dict(HOME=home, PATH=path, TERM="xterm-256color", NO_COLOR="1")
+p = subprocess.Popen([mo, "plugin", "ls", "--host", "codex"], cwd=home, stdin=s, stdout=s, stderr=s, env=env)
+os.close(s)
+def wait_for(text):
+    buf = bytearray()
+    end = time.monotonic() + 8
+    while text not in buf and time.monotonic() < end:
+        if select.select([m], [], [], 0.1)[0]:
+            buf.extend(os.read(m, 4096))
+    assert text in buf, buf
+    return bytes(buf)
+try:
+    wait_for(b"demo@side")
+    os.write(m, b"\r")
+    assert b"/first/plugins/demo" in wait_for(b"plugin add")
+    if mode == "swap":
+        cfg = pathlib.Path(home, ".codex/config.toml")
+        cfg.write_text(cfg.read_text().replace("/first", "/next"))
+    os.write(m, b"\x1b" if mode == "cancel" else b"\r")
+    if mode != "cancel":
+        sys.stdout.buffer.write(wait_for("↵ Back".encode()))
+        os.write(m, b"\r")
+    wait_for(b"demo@side")
+    os.write(m, b"q")
+    sys.exit(p.wait(timeout=3))
+finally:
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+    os.close(m)
+"#;
+    for mode in ["stable", "cancel", "swap"] {
+        let env = codex_query_fixture("stable");
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                py,
+                env!("CARGO_BIN_EXE_macops"),
+                env.home.to_str().unwrap(),
+                &format!("{}:/usr/bin:/bin", env.bin.display()),
+                mode,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{mode}: {}", text(&out));
+        let log = env.home.join("writes");
+        if mode == "stable" {
+            assert_eq!(
+                fs::read_to_string(log).unwrap(),
+                "plugin add demo@side first\n"
+            );
+        } else {
+            assert!(!log.exists(), "{mode}: {}", text(&out));
+            if mode == "swap" {
+                assert!(stdout(&out).contains("changed"), "{}", text(&out));
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_project_plugin_uses_worktree_identity_for_all_entrypoints() {
+    let env = TestEnv::new("cl-case");
+    let (_, _, _, writes) = seed_fake_mise_claude(&env);
+    seed_official_claude_plugins(&env, "{}", false);
+    env.write(
+        "home/.claude/plugins/marketplaces/fixture/.claude-plugin/marketplace.json",
+        r#"{"plugins":[{"name":"demo"}]}"#,
+    );
+    let root = env.root.join("nested");
+    let alternate = env.root.join("Nested");
+    init_git_repo(&root);
+    env.write(
+        "nested/.claude/settings.json",
+        r#"{"enabledPlugins":{"demo@fixture":true}}"#,
+    );
+    let same = alternate.is_dir();
+    if !same {
+        init_git_repo(&alternate);
+        env.write("Nested/.claude/settings.json", "{}");
+    }
+    let row = |d: &std::path::Path| serde_json::json!({"scope":"project","projectPath":d});
+    let install_records = |records: Vec<serde_json::Value>| {
+        env.write(
+            "home/.claude/plugins/installed_plugins.json",
+            &serde_json::json!({"plugins":{"demo@fixture":records}}).to_string(),
+        );
+    };
+    let run = |verb, args: &[&str]| {
+        let mut cmd = env.mo();
+        cmd.current_dir(&root)
+            .args(["plugin", verb, "--layer", "project"]);
+        if verb == "ls" {
+            cmd.args(["--host", "claude"]);
+        }
+        if verb != "ls" {
+            cmd.arg("demo@fixture");
+        }
+        cmd.args(args).output().unwrap()
+    };
+    install_records(vec![row(&alternate)]);
+    let list = run("ls", &["--json"]);
+    let show = run("show", &["--json"]);
+    let st: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(st["installed"], same, "{st}");
+    assert!(
+        stdout(&list).contains(if same { "Enabled" } else { "Available" }),
+        "{}",
+        text(&list)
+    );
+    if same {
+        assert_eq!(run("install", &[]).status.code(), Some(4));
+        assert!(run("disable", &["--preview"]).status.success());
+    }
+    install_records(vec![row(&alternate), row(&root)]);
+    let out = run("disable", &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(if same { 3 } else { 99 }),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(writes.exists(), !same);
+
+    install_records(vec![row(&env.root.join("unresolved"))]);
+    let unverified = run("show", &["--json"]);
+    let st: serde_json::Value = serde_json::from_slice(&unverified.stdout).unwrap();
+    assert!(st["installed"].is_null(), "{st}");
+    assert_eq!(run("install", &[]).status.code(), Some(4));
+    assert_eq!(writes.exists(), !same);
+}
+
+fn claude_cli_fixture(mode: &str) -> std::io::Result<TestEnv> {
+    let env = TestEnv::new("cl-fallback");
+    let (data, _, _, _) = seed_fake_mise_claude(&env);
+    let enabled = r#"{"enabledPlugins":{"demo@fixture":true}}"#;
+    seed_official_claude_plugins(&env, enabled, false);
+    fs::remove_file(env.home.join(".claude/plugins/installed_plugins.json"))?;
+    fs::create_dir(env.home.join("replacement"))?;
+    env.write("home/mode", mode);
+    for name in ["parent", "parent/sub", "new"] {
+        init_git_repo(&env.home.join(name));
+        env.write(&format!("home/{name}/.claude/settings.json"), enabled);
+    }
+    let exe = data.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
+    fs::write(
+        exe,
+        r#"#!/bin/sh
+set -eu
+cd "$HOME"
+mode=$(cat mode)
+if [ "$2" = list ]; then
+    if [ -f first ]; then
+        case "$mode" in
+            parent) mv parent/sub/.git parent/sub/hidden ;;
+            replace) mv parent/sub/.git parent/sub/hidden; mv new/.git parent/sub/.git ;;
+            market) printf '{"fixture":{"installLocation":"%s/replacement"}}' "$HOME" > .claude/plugins/known_marketplaces.json ;;
+        esac
+    fi
+    touch first
+    echo list >> queries
+    active=true
+    if [ "$mode" = off ] && [ -f writes ]; then active=false; fi
+    row='{"id":"demo@fixture","scope":"user","enabled":'$active'}'
+    project=$(printf '{"id":"demo@fixture","scope":"project","projectPath":"%s/parent/sub","enabled":true}' "$HOME")
+    if [ "${4:-}" = "--available" ]; then printf '{"installed":[%s,%s],"available":[]}' "$row" "$project"; else printf '[%s,%s]' "$row" "$project"; fi
+    exit 0
+fi
+echo "$*" >> writes
+case "$mode" in
+    empty) echo '{}' > .claude/settings.json ;;
+    conflict|off) echo '{"enabledPlugins":{"demo@fixture":false}}' > .claude/settings.json ;;
+    *) exit 12 ;;
+esac
+"#,
+    )?;
+    Ok(env)
+}
+
+#[test]
+fn claude_last_query_cannot_change_project_or_market() {
+    for mode in ["stable", "market", "parent", "replace"] {
+        let env = claude_cli_fixture(mode).unwrap();
+        let sub = env.home.join("parent/sub");
+        let act = if mode == "market" {
+            "upgrade"
+        } else {
+            "disable"
+        };
+        let out = env.run_in(
+            &sub,
+            &[
+                "plugin",
+                act,
+                "demo@fixture",
+                "--layer",
+                "project",
+                "--project-dir",
+                sub.to_str().unwrap(),
+            ],
+        );
+        let log = env.home.join("writes");
+        if mode == "stable" {
+            assert_eq!(out.status.code(), Some(12), "{}", text(&out));
+            assert_eq!(
+                fs::read_to_string(log).unwrap(),
+                "plugin disable --scope project demo@fixture\n"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(4), "{mode}: {}", text(&out));
+            assert_eq!(
+                fs::read_to_string(env.home.join("queries")).unwrap(),
+                "list\nlist\n"
+            );
+            assert!(!log.exists());
+        }
+        assert!(
+            fs::read_to_string(env.home.join("parent/.claude/settings.json"))
+                .unwrap()
+                .contains("true")
+        );
+    }
+}
+
+#[test]
+fn claude_cli_state_matches_detail_and_list_when_settings_clear_or_conflict() {
+    for mode in ["off", "empty", "conflict"] {
+        let env = claude_cli_fixture(mode).unwrap();
+        let out = env.run(&["plugin", "disable", "demo@fixture"]);
+        let show = env.run(&["plugin", "show", "demo@fixture", "--json"]);
+        let list = env.run(&[
+            "plugin", "ls", "--host", "claude", "--layer", "user", "--json",
+        ]);
+        let st: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+        assert_eq!(
+            fs::read_to_string(env.home.join("writes")).unwrap(),
+            "plugin disable --scope user demo@fixture\n"
+        );
+        if mode == "conflict" {
+            assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+            assert!(st["enabled"].is_null(), "{st}");
+            assert!(
+                !list.status.success() && !stderr(&list).is_empty(),
+                "{}",
+                text(&list)
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{mode}: {}", text(&out));
+            let enabled = mode == "empty";
+            assert_eq!(st["enabled"], enabled, "{st}");
+            assert!(
+                stdout(&list).contains(if enabled { "Enabled" } else { "Disabled" }),
+                "{}",
+                text(&list)
+            );
+            for expected in if enabled {
+                ["no change observed", "installed · enabled", "enabled yes"]
+            } else {
+                ["change observed", "installed · disabled", "enabled no"]
+            } {
+                assert!(stdout(&out).contains(expected), "{mode}: {}", text(&out));
+            }
+        }
+    }
+}

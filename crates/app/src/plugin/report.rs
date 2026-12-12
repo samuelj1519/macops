@@ -18,7 +18,7 @@ type Facts = (
 struct DetailRow(String, OptB, OptB, String, String, Vec<String>);
 fn plugin_facts(dir: &Path, ctx: Context<'_>, lay: &str, id: &str) -> Facts {
     let prep = || -> Result<_, String> {
-        let (cwd, dir_id) = (layer_cwd(lay, ctx)?, Identity::directory(dir)?);
+        let ((cwd, _), dir_id) = (layer_cwd(lay, ctx)?, Identity::directory(dir)?);
         check_paths(&dir_id.path, &cwd.path, lay)?;
         Ok((cwd, dir_id))
     };
@@ -94,14 +94,11 @@ pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -
         "project" => prj.as_ref().map(|p| p.join(".claude/settings.json")),
         _ => prj.as_ref().map(|p| p.join(".claude/settings.local.json")),
     };
-    let enabled = sf_p.as_ref().and_then(|f| {
-        let doc = crate::skill::invocation::read_claude_settings(f).ok()?;
-        let Some(v) = doc else { return Some(false) };
-        let Some(x) = v.as_object()?.get("enabledPlugins") else {
-            return Some(false);
-        };
-        x.as_object()?.get(id).map_or(Some(false), Value::as_bool)
-    });
+    let enabled = match &plug {
+        Ok(Some(row)) => jbool(row, "enabled"),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    };
     let mut ev = Vec::new();
     if let Err(err) = &plug {
         ev.push(tf1("claude_drift.plugin_readback_unverified", "err", err));
@@ -187,13 +184,6 @@ pub(super) fn parse_lenient(
     let (mut out, mut bad, mut warns) = (Vec::new(), BTreeSet::new(), Vec::new());
     for i in items {
         let sc = jstr(i, "scope");
-        if let Some((l, cwd)) = filter
-            && sc.is_some_and(valid_layer)
-            && (sc != Some(l)
-                || (l != "user" && jstr(i, "projectPath").is_some_and(|p| Path::new(p) != cwd)))
-        {
-            continue;
-        }
         let one = (|| -> Result<Option<Plugin>, String> {
             let raw_id = jstr(i, "id").filter(|x| valid_id(x));
             let id = need(raw_id, "claude_plugin.err.missing_full_id")?;
@@ -201,8 +191,10 @@ pub(super) fn parse_lenient(
                 sc.filter(|s| valid_layer(s)),
                 "claude_plugin.err.missing_scope",
             )?;
-            if filter.is_some() && sc != "user" {
-                need(jstr(i, "projectPath"), "claude_plugin.err.missing_worktree")?;
+            if let Some((l, cwd)) = filter
+                && (sc != l || (l != "user" && !super::claude::same_project(i, cwd)?))
+            {
+                return Ok(None);
             }
             let en = need(jbool(i, "enabled"), "claude_plugin.err.missing_enabled")?;
             Ok((!id.ends_with("@builtin")).then(|| Plugin::new(id.into(), sc, en, false)))
