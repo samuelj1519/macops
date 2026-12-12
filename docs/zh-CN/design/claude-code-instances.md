@@ -11,7 +11,7 @@ Claude Code 通过 mise（`aqua:anthropics/claude-code`）安装，设置、技�
 - `app`：Claude Code 作为一个 mise 安装对象展示。
 - `agent`：Claude Code 作为独立终端 Agent 行（`claude`）展示，可直接进入插件、市场与 `~/.claude/settings.json` 管理。
 - `config`：按精确的 chezmoi 文件成员列出目标路径，`~/.claude/settings.json` 受管时单独成行。
-- `plugin` / `market`：通过 `--host claude` 操作 `~/.claude`（`mo plugin ls` 与 `mo market ls` 默认聚合 Claude Code 与 Codex）。任何指向自定义 `.claude-*` 目录的请求都会在启动原生命令前拒绝。
+- `plugin` / `market`：通过 `--host claude` 操作 `~/.claude`（`mo plugin ls` 与 `mo market ls` 非交互时默认汇总 Claude Code 与 Codex）。任何指向自定义 `.claude-*` 目录的请求都会在启动原生命令前拒绝。
 
 ## 技能与插件
 

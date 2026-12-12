@@ -125,7 +125,7 @@ For scripts use `--json` to inspect a preview without writing. Read `argv` and `
 | `2` | Usage or argument error |
 | `3` | Ambiguous target with no interactive terminal available |
 | `4` | Refused by `mo` pre-write guard (missing target, full/directory `apply`, out-of-root path, changed target type, or non-unique key) |
-| `5` | Write executed, but post-write readback could not be verified |
+| `5` | Readback remains unverified after a native write, or `skill doctor --fix` found unverified items or cleanup failures. This code alone does not prove a write occurred. |
 | `6` | Native program failed to start, or its exit status is unknown |
 
 ## AI Agent Skill

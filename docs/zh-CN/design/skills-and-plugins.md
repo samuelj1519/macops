@@ -73,7 +73,7 @@
 
 插件对象按「管理器 + 原生标识 + 范围」区分。`claude plugin` 固定面向官方 `~/.claude` 目录，并显式指定 `user`、`project` 或 `local` 层（`--layer`）。project 和 local 只在当前目录是真正仓库时提供；在家目录请求 project 层直接报错。市场路径登记在 `~/.claude/plugins/marketplaces/` 内。
 
-`mo plugin ls` 与 `mo market ls` 默认汇总 Claude Code 和 Codex，可用 `--host claude` 或 `--host codex` 限定宿主。先读本机记录，必要时回退原生查询。状态缺证或冲突时标为待核验。Claude 的 project 和 local 层按实际工作树匹配。启动前核对选中市场的来源和落点，即使目录相同也不能换仓库。Codex 插件写入要求唯一的本地市场。部分查询失败时保留诊断。
+`mo plugin ls` 与 `mo market ls` 在交互终端先选宿主，非交互时默认汇总 Claude Code 和 Codex，可用 `--host claude` 或 `--host codex` 限定宿主。先读本机记录，必要时回退原生查询。状态缺证或冲突时标为待核验。Claude 的 project 和 local 层按实际工作树匹配。启动前核对选中市场的来源和落点，即使目录相同也不能换仓库。Codex 插件写入要求唯一的本地市场。部分查询失败时保留诊断。
 
 `mo plugin` 管理插件，`mo market` 登记、刷新或移除市场。登记同名市场可能替换来源，移除市场可能连带卸载插件，预览列出能查到的安装项。Codex 刷新适用于 Git 市场。
 

@@ -11,7 +11,7 @@ English | [简体中文](../zh-CN/design/native-first-rebuild.md)
 | `app` | Inspect installs, versions, and locations; install, upgrade, uninstall | Homebrew, npm, pnpm, mise |
 | `agent` | Inspect terminal agent installs and official Claude Code (`~/.claude`) | mise, `chezmoi` |
 | `skill`, `pack` | Inspect and manage individual skills (with mode & symlink doctor) and capability packs | `gh skill`, Vercel Skills CLI; default root is `.agents/skills` |
-| `plugin`, `market` | Manage Claude Code and Codex plugins and marketplaces (aggregated by default) | `claude plugin`, Codex plugin commands & `~/.codex/config.toml` |
+| `plugin`, `market` | Manage Claude Code and Codex plugins and marketplaces (interactive host picker, combined by default in scripts) | `claude plugin`, Codex plugin commands & `~/.codex/config.toml` |
 | `config` | List managed files and current diffs; view, edit, single-file apply, re-add local edits | chezmoi |
 | `lang` | Inspect and persist UI display language (default `en`, supports `zh-CN`) | `~/.config/macops/config.toml` |
 

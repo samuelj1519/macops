@@ -45,7 +45,7 @@
 | 管理器 | `--manager` | 原工具在本方案中的名称，如 `mise`、`homebrew`、`skills`、`gh-skill`。对象唯一时可省略 |
 | 标识 | `--id` | 该管理器中的原生标识，从列表复制 |
 | 范围 | `--scope` | 全局、项目、配置目录或安装路径。对象唯一时可省略 |
-| 插件宿主 | `--host` | 插件或市场宿主：`claude` 或 `codex`（`plugin ls` / `market ls` 省略时聚合两者） |
+| 插件宿主 | `--host` | 插件或市场宿主：`claude` 或 `codex`（`plugin ls` / `market ls` 交互时选宿主，非交互默认汇总） |
 | 插件作用层 | `--layer` | Claude 插件作用层：`user`、`project` 或 `local` |
 | 项目目录 | `--project-dir <DIR>` | mise 项目操作和项目级技能、插件；省略时从调用目录定位，显式路径优先 |
 | 显示语言 | `--lang <LANG>` | 覆盖当次运行的界面和帮助语言（`en` 或 `zh` / `zh-CN`） |
@@ -120,7 +120,7 @@ JSON 查询失败时，诊断与原生命令返回的非结构化片段写入 st
 | 2 | 用法错误 |
 | 3 | 对象有歧义且无终端可选 |
 | 4 | mo 拒绝执行：无目标或全量 `apply`、越界、计划失效 |
-| 5 | 写入已完成，但读回待核验 |
+| 5 | 原生写入后读回仍待核验，或 `skill doctor --fix` 有未核验项或清理失败。此码不能证明已执行写入。 |
 | 6 | 原生程序未能启动，或退出状态未知 |
 
 ## 结果与失败
@@ -151,6 +151,6 @@ JSON 查询失败时，诊断与原生命令返回的非结构化片段写入 st
 
 `mo skill show <名称>` 只读展示 6 个共享发现宿主（Codex、Grok、agy、Kimi、MiMo、ZCode）的调用状态、原生配置文件路径与可直接复制的 `mo config edit` / `mo config apply --preview` 指引，同时展示官方 `~/.claude` 的 `skillOverrides` 与符号链接状态。`mo skill doctor` 诊断 `~/.claude/skills` 中的悬空软链并通过 `--fix` 清理（自动跳过受 chezmoi 托管的软链）。单元格与状态行只显示当次读到的原值与来源，无法解析的配置标为「待核验」而不中断只读查询。
 
-`mo plugin ls` 与 `mo market ls` 默认并发聚合 Claude Code（`~/.claude`）与 Codex（`~/.codex`），也可通过 `--host claude|codex` 限定单个宿主。
+`mo plugin ls` 与 `mo market ls` 在交互终端先选宿主。非交互或 `--json` 输出默认汇总 Claude Code 和 Codex。用 `--host claude` 或 `--host codex` 限定单一宿主。
 
 [产品方案](native-first-rebuild.md) · [技术架构](architecture.md) · [技能与插件](skills-and-plugins.md) · [Claude Code 实例](claude-code-instances.md)

@@ -11,7 +11,7 @@ Claude Code is installed via mise (`aqua:anthropics/claude-code`) and stores its
 - `app`: Claude Code appears as a mise installation object.
 - `agent`: Claude Code appears as a single terminal agent row (`claude`) with direct drill-down to its plugins, marketplaces, and `~/.claude/settings.json`.
 - `config`: Lists exact `chezmoi`-managed file members by target path; `~/.claude/settings.json` occupies its own row when managed.
-- `plugin` / `market`: Operates on `~/.claude` via `--host claude` (and aggregates with Codex by default on `mo plugin ls` / `mo market ls`). Requests targeting custom `.claude-*` directories are refused before launching any native command.
+- `plugin` / `market`: Operates on `~/.claude` via `--host claude` (and includes Codex by default in non-interactive output on `mo plugin ls` / `mo market ls`). Requests targeting custom `.claude-*` directories are refused before launching any native command.
 
 ## Skills and Plugins
 

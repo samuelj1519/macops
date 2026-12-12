@@ -45,7 +45,7 @@ For interactive users, duplicate names or multiple installations open a selector
 | Manager | `--manager` | Native tool name in `mo`, such as `mise`, `homebrew`, `skills`, or `gh-skill`. Optional when the target is unique |
 | Identifier | `--id` | Native identifier within that manager, copyable from `list` |
 | Scope | `--scope` | Global, project, config directory, or install path. Optional when unique |
-| Plugin host | `--host` | Plugin or marketplace host: `claude` or `codex` (omitting on `plugin ls` / `market ls` aggregates both) |
+| Plugin host | `--host` | Plugin or marketplace host: `claude` or `codex` (interactive lists prompt for a host, non-interactive lists combine both by default) |
 | Plugin layer | `--layer` | Claude plugin layer: `user`, `project`, or `local` |
 | Project dir | `--project-dir <DIR>` | For mise project operations and project-level skills/plugins; defaults to caller directory, explicit path wins |
 | Display language | `--lang <LANG>` | Override UI and help language for this invocation (`en` or `zh` / `zh-CN`) |
@@ -120,7 +120,7 @@ On a failed JSON query, diagnostics and any native output fragments go to stderr
 | `2` | Usage error |
 | `3` | Ambiguous target with no interactive terminal |
 | `4` | Refused by `mo`: targetless or full/directory `apply`, out-of-bounds path, invalidated plan |
-| `5` | Write completed, but post-write readback could not be verified |
+| `5` | Readback remains unverified after a native write, or `skill doctor --fix` found unverified items or cleanup failures. This code alone does not prove a write occurred. |
 | `6` | Native program failed to start, or exit status unknown |
 
 ## Results and Failures
@@ -151,6 +151,6 @@ Configuration detail views can inspect the local file with `cat` and edit the ma
 
 `mo skill show <NAME>` prints read-only host invocation status across shared-discovery hosts (Codex, Grok, agy, Kimi, MiMo, ZCode) together with native config file paths and copyable `mo config edit` / `mo config apply --preview` guidance, plus official `~/.claude` `skillOverrides` and symlink checks. `mo skill doctor` checks for dangling symlinks in `~/.claude/skills` and cleans them with `--fix` (skipping chezmoi-managed symlinks). Cells and status lines show only raw values read on this run along with their source; unverifiable configs are marked "unverified" rather than crashing read-only discovery.
 
-`mo plugin ls` and `mo market ls` aggregate Claude Code (`~/.claude`) and Codex (`~/.codex`) concurrently by default, or filter to a single host via `--host claude|codex`.
+`mo plugin ls` and `mo market ls` prompt for a host in an interactive terminal. In non-interactive mode or with `--json`, both commands combine Claude Code and Codex by default. Pass `--host claude` or `--host codex` for one host.
 
 [Product Spec](native-first-rebuild.md) · [Architecture](architecture.md) · [Skills & Plugins](skills-and-plugins.md) · [Claude Code Instances](claude-code-instances.md)

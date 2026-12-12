@@ -11,7 +11,7 @@
 | `app` | 查看安装、版本和位置；安装、升级、卸载 | Homebrew、npm、pnpm、mise |
 | `agent` | 查看终端 Agent 安装与官方 Claude Code（`~/.claude`） | mise、`chezmoi` |
 | `skill`、`pack` | 查看和管理单个技能（含调用模式与软链诊断）与能力包 | `gh skill`、Vercel Skills CLI；默认落点为 `.agents/skills` |
-| `plugin`、`market` | 管理 Claude Code 与 Codex 插件与插件市场（默认聚合列出） | `claude plugin`、Codex 插件命令与 `~/.codex/config.toml` |
+| `plugin`、`market` | 管理 Claude Code 与 Codex 插件与插件市场（交互时选宿主，非交互默认汇总） | `claude plugin`、Codex 插件命令与 `~/.codex/config.toml` |
 | `config` | 列出受管文件和当次差异，查看、编辑、按文件应用、收回本机改动 | chezmoi |
 | `lang` | 查看与持久化界面显示语言（默认 `en`，支持 `zh-CN`） | `~/.config/macops/config.toml` |
 

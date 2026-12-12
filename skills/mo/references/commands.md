@@ -18,8 +18,8 @@ Default display language is English (`en`). Override per invocation with `--lang
 | List local apps | `mo app ls`, optionally filtered with `--manager mise`, `homebrew`, `npm`, or `pnpm` |
 | Inspect project Node requests and installed versions | Run `mo app ls --manager mise` in the project directory, or pass top-level `--project-dir <DIR>` |
 | List terminal agents and official Claude Code (`~/.claude`) | `mo agent ls`; `mo agent show claude` or `mo agent show codex` |
-| List host plugins (Claude Code + Codex) | `mo plugin ls` (aggregates both), or filter with `--host claude` / `--host codex` |
-| List plugin marketplaces (Claude Code + Codex) | `mo market ls` (aggregates both), or filter with `--host claude` / `--host codex` |
+| List host plugins (Claude Code + Codex) | `mo plugin ls` (pick a host in the terminal or use `--json` for both), or filter with `--host claude` / `--host codex` |
+| List plugin marketplaces (Claude Code + Codex) | `mo market ls` (pick a host in the terminal or use `--json` for both), or filter with `--host claude` / `--host codex` |
 | List skills and invocation mode | `mo skill ls`; filter with `--mode auto` or `--mode manual`; `mo skill show <NAME>` prints 6-agent config status & paths |
 | Diagnose dangling `~/.claude/skills` symlinks | `mo skill doctor` (pass `--fix --preview` to preview cleanup, `--fix` to remove) |
 | List installed capability packs and source catalogs | `mo pack ls`; `mo pack catalog mattpocock/skills` (defaults to `--manager skills`; pass `--manager gh-skill` for GitHub) |
@@ -52,7 +52,7 @@ Once a native command starts, its output and exit status are preserved verbatim.
 - `2`: Usage or argument error.
 - `3`: Ambiguous target with no interactive terminal available.
 - `4`: Refused by `mo` pre-write guard (missing target or full/directory `apply`, out-of-root path, changed target type, or non-unique key).
-- `5`: The native command succeeded but evidence is incomplete after one read-only recheck. Do not repeat the write.
+- `5`: Native readback remains incomplete after one read-only recheck, or `skill doctor --fix` found unverified items or cleanup failures. Do not infer that a write occurred or repeat it automatically.
 - `6`: Native program failed to start, or its exit status is unknown.
 
 When the effect is unknown, run a read-only query against the same target to confirm current facts before proposing any further write.
