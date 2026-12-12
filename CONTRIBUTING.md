@@ -51,9 +51,9 @@ Runtime translations live under `crates/app/locales/`:
 ### Adding a New Locale
 
 1. Add `crates/app/locales/<locale>.toml` with every key present in `crates/app/locales/en.toml`.
-2. Register the locale in `crates/app/src/i18n.rs`:
-   - Embed the file with `include_str!("../locales/<locale>.toml")`.
-   - Add a variant to `Lang`, update `Lang::parse`, `Lang::code`, `Lang::from_u8`, and the lookup table.
+2. Register the locale in `crates/app/build.rs` and `crates/app/src/i18n.rs`.
+   - Load the catalog in the build script and include it in the test fixtures.
+   - Add a variant to `Lang`, update `Lang::parse`, `Lang::code`, and the lookup table.
    - Add tests verifying key parity against `en.toml`, `Lang::parse`, and config round-tripping.
 3. Update `README.md`, `README.zh-CN.md`, and `skills/mo/references/commands.md` if CLI accepted language codes change.
 4. Run `just ci` to verify everything passes.

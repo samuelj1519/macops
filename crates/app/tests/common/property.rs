@@ -1,12 +1,15 @@
+#![cfg(test)]
 //! Replayable `SplitMix64` cases shared by unit and compiled CLI tests.
 use std::env;
 
 /// Strictly parses `MO_PROP_SEED` (supports decimal and `0x`/`0X` hex).
 /// Invalid values panic immediately instead of silently falling back.
+#[must_use]
 pub fn active_seed() -> u64 {
     seed_or(0x5EED_C0DE_2026_1208)
 }
 
+#[must_use]
 pub fn seed_or(default: u64) -> u64 {
     match env::var("MO_PROP_SEED") {
         Ok(raw) => {
@@ -29,6 +32,7 @@ pub fn seed_or(default: u64) -> u64 {
 pub struct Rng(u64);
 
 impl Rng {
+    #[must_use]
     pub fn from_salt(salt: u64) -> Self {
         Self(active_seed() ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }

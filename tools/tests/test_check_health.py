@@ -34,6 +34,15 @@ class CheckHealthTests(unittest.TestCase):
             self.assertEqual(stats["file_count"], 1)
             self.assertEqual(stats["locale_keys"], 1)
 
+    def test_build_script_cannot_bypass_production_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_minimal_repo(root)
+            (root / "crates/app/build.rs").write_text("fn main() {}\n", encoding="utf-8")
+            failures, stats = check_repo(root, max_prod_loc=1)
+            self.assertEqual(stats["total_loc"], 2)
+            self.assertIn("exceeds budget (1)", "\n".join(failures))
+
     def test_rejects_single_file_and_total_loc_overflow(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

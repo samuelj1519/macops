@@ -477,3 +477,52 @@ fn lang_replaces_only_the_top_level_toml_value() {
         before.replace("'en' # chosen", "\"zh-CN\" # chosen")
     );
 }
+
+#[path = "common/property.rs"]
+pub mod property;
+
+#[test]
+fn prop_lang_only_updates_the_requested_top_level_value() {
+    property::check_prop(
+        "preference preservation",
+        993,
+        16,
+        |r| (r.range(10000), (r.range(4), r.bool())),
+        |(id, (syntax, linked))| {
+            let env = TestEnv::new("lang-prop");
+            let key = ["lang", "'lang'", "\"lang\"", r#""l\u0061ng""#][*syntax];
+            let prefix = format!("note = '''\nlang = 'en'\n{id}'''\n{key}  = ");
+            let suffix = format!(" # {id}\n[other]\nlang = 'en'\n");
+            let before = format!("{prefix}'en'{suffix}");
+            let path = env.write("xdg/config/macops/config.toml", &before);
+            let mut base = env.root.join("xdg/config");
+            if *linked {
+                std::os::unix::fs::symlink(env.root.join("xdg"), env.root.join("redirect"))
+                    .unwrap();
+                base = env.root.join("redirect/config");
+            }
+            let run = |extra: &[&str]| {
+                env.mo()
+                    .env("XDG_CONFIG_HOME", &base)
+                    .env("MO_LANG", "en")
+                    .args(["lang", "zh"])
+                    .args(extra)
+                    .output()
+                    .unwrap()
+            };
+            for extra in [&["--json"][..], &["--format", "json"], &["--preview"], &[]] {
+                let out = run(extra);
+                let writes = !linked && extra.is_empty();
+                let after = format!("{prefix}\"zh-CN\"{suffix}");
+                if out.status.code() != Some(if *linked { 4 } else { 0 })
+                    || std::fs::read_to_string(&path).unwrap()
+                        != if writes { &after } else { &before }.as_str()
+                    || (writes && !stdout(&out).contains("Language set to"))
+                {
+                    return Err(text(&out));
+                }
+            }
+            Ok(())
+        },
+    );
+}

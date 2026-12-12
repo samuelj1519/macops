@@ -3,22 +3,17 @@ use crate::{cli::output_format, output};
 use serde_json::json;
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::{ffi::OsStr, fs, process::ExitCode};
 #[cfg(test)]
 thread_local! {
     static TEST_LANG: Cell<Option<Lang>> = const { Cell::new(None) };
 }
-const EN_RAW: &str = include_str!("../locales/en.toml");
-const ZH_RAW: &str = include_str!("../locales/zh-CN.toml");
+static CATALOG: &[(&str, [&str; 2])] = include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static SOURCE: AtomicU8 = AtomicU8::new(0);
-static EN_MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-static ZH_MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lang {
     En = 0,
@@ -127,72 +122,52 @@ pub(crate) fn config_path() -> Option<PathBuf> {
         .filter(|h| !h.is_empty())
         .map(|h| PathBuf::from(h).join(".config/macops/config.toml"))
 }
-fn flatten_table(prefix: &str, table: &toml::Table, out: &mut BTreeMap<String, String>) {
-    for (k, v) in table {
-        let sep = [".", ""][usize::from(prefix.is_empty())];
-        let full = format!("{prefix}{sep}{k}");
-        match v {
-            toml::Value::String(s) => {
-                out.insert(full, s.clone());
-            }
-            toml::Value::Table(sub) => flatten_table(&full, sub, out),
-            _ => {}
-        }
-    }
-}
-pub(crate) fn parse_catalog(raw: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    if let Ok(table) = toml::from_str::<toml::Table>(raw) {
-        flatten_table("", &table, &mut out);
-    }
-    out
-}
-fn en_map() -> &'static BTreeMap<String, String> {
-    EN_MAP.get_or_init(|| parse_catalog(EN_RAW))
-}
-fn zh_map() -> &'static BTreeMap<String, String> {
-    ZH_MAP.get_or_init(|| parse_catalog(ZH_RAW))
+fn lookup(key: &str, lang: Lang) -> Option<&'static str> {
+    let i = CATALOG.binary_search_by(|(k, _)| k.cmp(&key)).ok()?;
+    Some(CATALOG[i].1[lang as usize])
 }
 pub(crate) fn t_en(key: &'static str) -> &'static str {
-    en_map().get(key).map_or(key, String::as_str)
+    lookup(key, Lang::En).unwrap_or(key)
 }
 pub(crate) fn canonical_label(val: &str) -> &str {
     if !is_zh() {
         return val;
     }
-    zh_map()
+    CATALOG
         .iter()
-        .find(|(_, v)| v.as_str() == val)
-        .and_then(|(k, _)| en_map().get(k))
-        .map_or(val, String::as_str)
+        .find(|(_, [_, zh])| *zh == val)
+        .map_or(val, |(_, [en, _])| en)
 }
 pub(crate) fn t(key: &'static str) -> &'static str {
     t_dyn(key).unwrap_or(key)
 }
 pub(crate) fn t_dyn(key: &str) -> Option<&'static str> {
-    let primary = [en_map(), zh_map()][usize::from(current() != Lang::En)];
-    primary
-        .get(key)
-        .or_else(|| en_map().get(key))
-        .map(String::as_str)
+    lookup(key, current())
 }
 pub(crate) fn tf(key: &'static str, vars: &[(&str, &str)]) -> String {
-    vars.iter().fold(t(key).to_owned(), |s, (n, v)| {
-        s.replace(&format!("{{{n}}}"), v)
-    })
+    let mut parts = t(key).split('{');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        if let Some((name, rest)) = part.split_once('}')
+            && let Some((_, value)) = vars.iter().find(|(n, _)| *n == name)
+        {
+            out.push_str(value);
+            out.push_str(rest);
+        } else {
+            out.push('{');
+            out.push_str(part);
+        }
+    }
+    out
 }
 pub(crate) fn tf1(key: &'static str, name: &str, val: &str) -> String {
-    t(key).replace(&format!("{{{name}}}"), val)
+    tf(key, &[(name, val)])
 }
 pub(crate) fn tf2(k: &'static str, a: &str, av: &str, b: &str, bv: &str) -> String {
     tf(k, &[(a, av), (b, bv)])
 }
 pub(crate) fn pick(cond: bool, a: &'static str, b: &'static str) -> &'static str {
     t([a, b][usize::from(cond)])
-}
-#[cfg(test)]
-pub(crate) fn raw_catalogs() -> (&'static str, &'static str) {
-    (EN_RAW, ZH_RAW)
 }
 pub(crate) fn run(lang: Option<&str>, preview: bool) -> io::Result<ExitCode> {
     lang.map_or_else(show, |raw| set_config(raw, preview))

@@ -59,6 +59,7 @@ def check_repo(
         if p.name != "tests.rs" and not p.name.endswith("_tests.rs")
     ]
 
+    prod_files.extend(src_root.parent.glob("build.rs"))
     failures = check_workspace_lints(root)
     total_loc = 0
     all_src_parts: list[str] = []
@@ -86,7 +87,7 @@ def check_repo(
                     )
 
     if total_loc > max_prod_loc:
-        failures.append(f"crates/app/src: total {total_loc} lines exceeds budget ({max_prod_loc})")
+        failures.append(f"crates/app: total {total_loc} lines exceeds budget ({max_prod_loc})")
 
     all_src = "\n".join(all_src_parts)
     en_flat = flatten(tomllib.loads((root / "crates/app/locales/en.toml").read_text(encoding="utf-8")))
