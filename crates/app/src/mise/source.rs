@@ -1,9 +1,10 @@
 //! Classify native config entries separately from their resolved targets.
 use super::{
-    Class, Res, Session, dynamic_reason, err, is_system, is_toml, node_requests_meta, read_config,
+    Class, Res, Session, dynamic_reason_in, err, is_system, is_toml, node_requests_meta,
+    read_config,
 };
 use crate::{
-    i18n::{t, tf1},
+    i18n::{t, tf1, tf2},
     util::disp as d,
 };
 use serde::Deserialize;
@@ -23,8 +24,9 @@ impl Listed {
     pub(super) fn requests(&self, canon: &Path) -> Res<(Vec<String>, bool)> {
         let text = read_config(canon)?;
         let path = d(&self.entry);
-        if let Some(r) = dynamic_reason(&text) {
-            return Err(err(crate::i18n::tf2(
+        let doc = toml::from_str(&text).ok();
+        if let Some(r) = dynamic_reason_in(&text, doc.as_ref()) {
+            return Err(err(tf2(
                 "mise.err.dynamic_config",
                 "reason",
                 r,
@@ -32,7 +34,7 @@ impl Listed {
                 &path,
             )));
         }
-        let result = node_requests_meta(canon, &self.entry, &text)?;
+        let result = node_requests_meta(canon, &self.entry, &text, doc.as_ref())?;
         for v in &result.0 {
             if v.contains("://") || matches!(v.as_str(), "latest" | "lts") || v.starts_with("lts-")
             {

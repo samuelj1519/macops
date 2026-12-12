@@ -1,4 +1,7 @@
 mod common;
+#[path = "common/property.rs"]
+pub mod property;
+use property::check_prop;
 
 use common::{TestEnv, find_native_tool, stderr, stdout, text};
 use std::{
@@ -1315,4 +1318,323 @@ fn missing_mise_binary_does_not_hide_an_installed_alias_from_brew_selection() {
     assert_eq!(exact.status.code(), Some(77), "{}", text(&exact));
     assert_eq!(fs::read_to_string(log).unwrap(), "brew\n");
     assert!(exe.is_file());
+}
+
+#[test]
+fn prop_registered_agent_and_npm_routing_never_falls_back() {
+    for (registered, npm_present, brew_present) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        check_prop(
+            "exact agent vs npm",
+            0x5013,
+            4,
+            |r| (r.range(3), (r.range(999), r.bool())),
+            |&(which, (patch, visible))| {
+                let env = TestEnv::new("app-routes");
+                let (brew, npm, marker, base) = seed_brew_and_node_stubs(&env);
+                let (exe, dir) = [
+                    ("codex", "aqua-openai-codex"),
+                    ("kimi", "http-kimi"),
+                    ("dsh", "npm-deepseek-ai-dsh"),
+                ][which];
+                if brew_present {
+                    seed_formula(&brew, "homebrew/core", exe, "1.0.0");
+                }
+                if npm_present {
+                    seed_npm_pkg(&npm, exe, "1.0.0");
+                }
+                if registered {
+                    env.write("xdg/config/mo/agents.json",&format!(r#"{{"schema_version":1,"agents":[{{"name":"Custom","executable":"own","mise_id":"{exe}"}}]}}"#));
+                    if visible {
+                        env.write_exec("bin/own", "#!/bin/sh\nexit 91\n");
+                    }
+                }
+                let version = format!("2.1.{patch}");
+                let installed = env.write_exec(
+                    &format!("xdg/data/mise/installs/{dir}/{version}/bin/{exe}"),
+                    "#!/bin/sh\nexit 91\n",
+                );
+                env.write_exec(
+                    "bin/mise",
+                    r#"#!/bin/sh
+case "$*" in *" ls "*) echo '{}';; *) echo "$*" >> "$HOME/writes";; esac
+"#,
+                );
+                let path = format!("{}:{base}", env.bin.display());
+                let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+                let verb = if visible { "upgrade" } else { "uninstall" };
+                let result = run(&["app", verb, "--id", exe]);
+                let (expected, log) = if !registered {
+                    (77, "node\n")
+                } else if npm_present || brew_present {
+                    (3, "")
+                } else {
+                    (4, "")
+                };
+                let observed = fs::read_to_string(&marker).unwrap_or_default();
+                if result.status.code() != Some(expected) || observed != log {
+                    return Err(format!(
+                        "expected {expected} / {log:?}, got {observed:?} {result:?}"
+                    ));
+                }
+                if registered {
+                    let scoped = run(&["agent", "uninstall", "--id", &format!("{exe}@{version}")]);
+                    if scoped.status.success() {
+                        return Err(text(&scoped));
+                    }
+                }
+                if !installed.exists() || env.home.join("writes").exists() {
+                    return Err(text(&result));
+                }
+                Ok(())
+            },
+        );
+    }
+}
+
+#[test]
+fn prop_linked_agent_versions_round_trip_without_aliases() {
+    check_prop(
+        "versioned agent",
+        0x5416,
+        8,
+        |r| (r.bool(), (r.range(60), r.range(4))),
+        |&(scoped, (minor, count))| {
+            use serde_json::{Value, json};
+            let (exe, id, dir) = if scoped {
+                ("dsh", "npm:@deepseek-ai/dsh", "npm-deepseek-ai-dsh")
+            } else {
+                ("codex", "aqua:openai/codex", "aqua-openai-codex")
+            };
+            let env = TestEnv::new("agent-links");
+            let (brew, _, marker, base) = seed_brew_and_node_stubs(&env);
+            seed_formula(&brew, "homebrew/core", exe, "2.0.0");
+            let rel = format!("xdg/data/mise/installs/{dir}");
+            let root = env.root.join(&rel);
+            let v = format!("2.{minor}.1");
+            let key = format!("{id}@{v}");
+            env.write_exec(&format!("{rel}/1.0.0/bin/{exe}"), "#!/bin/sh\n");
+            env.write_exec(&format!("external/bin/{exe}"), "#!/bin/sh\n");
+            symlink(env.root.join("external"), root.join(&v)).unwrap();
+            for n in 0..=count {
+                symlink(format!("./{v}"), root.join(format!("{}", n + 2))).unwrap();
+            }
+            env.write_exec(
+                "bin/mise",
+                r#"#!/bin/sh
+case "$*" in *" ls "*) echo '[]';; *) echo "$*" >> "$HOME/log"; exit 71;; esac
+"#,
+            );
+            let path = format!("{}:{base}", env.bin.display());
+            let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+            let amb = run(&["app", "uninstall", "--id", exe]);
+            if amb.status.code() != Some(3) || stderr(&amb).matches(&key).count() != 1 {
+                return Err(text(&amb));
+            }
+            let show = run(&["app", "show", "--manager", "mise", "--id", &key, "--json"]);
+            let doc: Value =
+                serde_json::from_slice(&show.stdout).map_err(|e| format!("{e} {show:?}"))?;
+            for (verb, target) in [("upgrade", id), ("uninstall", key.as_str())] {
+                let actual = &doc["action_targets"][verb];
+                if *actual != json!({"manager":"mise","scope":"global","id":target}) {
+                    return Err(doc.to_string());
+                }
+                let pv = run(&[
+                    "app",
+                    verb,
+                    "--manager",
+                    "mise",
+                    "--scope",
+                    "global",
+                    "--id",
+                    target,
+                    "--preview",
+                ]);
+                if !pv.status.success() || !stdout(&pv).contains(target) {
+                    return Err(text(&pv));
+                }
+            }
+            let out = run(&["app", "uninstall", "--id", &format!("{exe}@{v}")]);
+            let log = fs::read_to_string(env.home.join("log")).unwrap_or_default();
+            if out.status.code() != Some(71)
+                || marker.exists()
+                || log.lines().count() != 1
+                || !log.ends_with(&format!("--no-config uninstall {key}\n"))
+            {
+                return Err(format!("wrong dispatch {log:?} {out:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_install_readback_matches_selected_tap_or_exact_version() {
+    for manager in ["npm", "pnpm", "homebrew"] {
+        check_prop(
+            manager,
+            0x4312,
+            4,
+            |r| (r.range(999), (r.bool(), r.bool())),
+            |&(patch, (mismatch, tagged))| {
+                let env = TestEnv::new("native-readback");
+                let (brew, npm, _, path) = seed_brew_and_node_stubs(&env);
+                let name = format!("@owner/tool{patch}");
+                let version = format!("1.2.{patch}-rc.1");
+                let got = if mismatch { "2.0.0" } else { &version };
+                let v = if tagged { "v" } else { "" };
+                let spec = format!("{name}@{v}{version}");
+                let stage = env.root.join("stage");
+                let (program, scope, id) = match manager {
+                    "homebrew" => {
+                        let tap = if mismatch { "other/tap" } else { "owner/tap" };
+                        seed_formula(&stage, tap, &format!("tool{patch}"), "1.2.3");
+                        (
+                            "brew/bin/brew",
+                            brew.join("Cellar"),
+                            format!("owner/tap/tool{patch}"),
+                        )
+                    }
+                    "npm" => {
+                        seed_npm_pkg(&stage, &name, got);
+                        ("node/bin/node", npm, spec)
+                    }
+                    _ => {
+                        let root = env.root.join("xdg/data/pnpm");
+                        fs::create_dir_all(root.join("bin")).unwrap();
+                        let layout = stage.join("global/v11");
+                        let data = layout.join("group/node_modules").join(&name);
+                        fs::create_dir_all(&data).unwrap();
+                        fs::write(
+                            data.join("package.json"),
+                            format!(r#"{{"name":"{name}","version":"{got}"}}"#),
+                        )
+                        .unwrap();
+                        fs::write(
+                            layout.join("group/package.json"),
+                            format!(r#"{{"dependencies":{{"{name}":"{got}"}}}}"#),
+                        )
+                        .unwrap();
+                        symlink("group", layout.join("active")).unwrap();
+                        ("node/bin/pnpm", root.join("global/v11"), spec)
+                    }
+                };
+                let destination = match manager {
+                    "homebrew" => brew,
+                    "npm" => scope.clone(),
+                    _ => env.root.join("xdg/data/pnpm"),
+                };
+                env.write_exec(
+                    program,
+                    &format!(
+                        "#!/bin/sh\nset -eu\necho \"$*\" >> \"$HOME/log\"\nmv '{}'/* '{}'/\n",
+                        stage.display(),
+                        destination.display()
+                    ),
+                );
+                let out = env
+                    .mo()
+                    .env("PATH", &path)
+                    .args([
+                        "app",
+                        "install",
+                        "--manager",
+                        manager,
+                        "--scope",
+                        scope.to_str().unwrap(),
+                        "--id",
+                        &id,
+                    ])
+                    .output()
+                    .unwrap();
+                let log = fs::read_to_string(env.home.join("log")).unwrap_or_default();
+                let expected = if mismatch { 5 } else { 0 };
+                if out.status.code() != Some(expected)
+                    || log.lines().count() != 1
+                    || !log.ends_with(&format!(" {id}\n"))
+                {
+                    return Err(format!(
+                        "{manager} {id} expected {expected}, got {log:?} {out:?}"
+                    ));
+                }
+                Ok(())
+            },
+        );
+    }
+}
+
+#[test]
+fn prop_node_uninstall_is_exact_and_keeps_declared_requests() {
+    check_prop(
+        "Node uninstall",
+        0xC206,
+        8,
+        |r| (r.range(30), r.range(100)),
+        |&(major, patch)| {
+            let env = TestEnv::new("node-exact");
+            let (brew, _, marker, base) = seed_brew_and_node_stubs(&env);
+            let major = major + 10;
+            let version = format!("{major}.1.{patch}");
+            let id = format!("node@{version}");
+            seed_formula(&brew, "homebrew/core", "node", &version);
+            let parent = "xdg/data/mise/installs/node";
+            let target = env.write(&format!("{parent}/{version}/bin/node"), "");
+            let other = env.write(&format!("{parent}/{version}0/bin/node"), "");
+            symlink(
+                format!("./{version}"),
+                env.root.join(parent).join(major.to_string()),
+            )
+            .unwrap();
+            let literal = format!("[tools]\nnode='{major}'\n");
+            let cfg = env.write("xdg/config/mise/config.toml", &literal);
+            env.write_exec("bin/mise",r#"#!/bin/sh
+case "$*" in
+ *"config ls --json"*) printf '[{"path":"%s/mise/config.toml","tools":["node"],"override":false}]\n' "$XDG_CONFIG_HOME";;
+ *"ls --current"*) echo '[]';;
+ *"uninstall"*) echo "$*" >> "$HOME/log"; mv "$XDG_DATA_HOME/mise/installs/node/${4#node@}" "$HOME/removed";;
+ *) exit 98;;
+esac
+"#);
+            let path = format!("{}:{base}", env.bin.display());
+            let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+            let log = env.home.join("log");
+            let alias = format!("node@{major}");
+            for (args, code) in [
+                (vec!["app", "uninstall", "--id", "node"], 3),
+                (vec!["app", "uninstall", &id], 2),
+                (
+                    vec!["app", "uninstall", "--manager", "mise", "--id", &alias],
+                    4,
+                ),
+            ] {
+                let out = run(&args);
+                if out.status.code() != Some(code)
+                    || log.exists()
+                    || marker.exists()
+                    || !target.exists()
+                {
+                    return Err(format!("{args:?} expected {code}, got {out:?}"));
+                }
+            }
+            let out = run(&["app", "uninstall", "--manager", "mise", "--id", &id]);
+            let called = fs::read_to_string(log).unwrap_or_default();
+            let expected = format!("--cd {} uninstall {id}\n", env.work.display());
+            if !out.status.success()
+                || called != expected
+                || marker.exists()
+                || target.exists()
+                || !other.exists()
+                || fs::read_to_string(cfg).unwrap_or_default() != literal
+            {
+                return Err(format!(
+                    "expected {expected:?}, observed {called:?} {out:?}"
+                ));
+            }
+            Ok(())
+        },
+    );
 }

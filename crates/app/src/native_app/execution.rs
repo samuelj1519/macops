@@ -57,12 +57,11 @@ impl Launch {
         c
     }
     pub(crate) fn preview(&self, args: &[String]) -> String {
+        if self.leading.is_empty() {
+            return util::command_line(&self.program, args);
+        }
         let parts: Vec<_> = self.leading.iter().chain(args).cloned().collect();
         util::command_line(&self.program, &parts)
-    }
-    #[cfg(test)]
-    pub(crate) fn line(&self, args: &[String]) -> String {
-        self.preview(args)
     }
 }
 #[derive(Debug)]
@@ -107,3 +106,6 @@ pub(crate) fn environment(cwd: &Path) -> Result<Environment> {
     }
     Ok(out)
 }
+#[cfg(test)]
+#[path = "../../tests/unit/launch.rs"]
+mod tests;

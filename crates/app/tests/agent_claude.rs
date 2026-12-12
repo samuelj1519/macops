@@ -1,4 +1,7 @@
 mod common;
+#[path = "common/property.rs"]
+pub mod property;
+use property::check_prop;
 
 use common::{TestEnv, init_git_repo, install_step6_plugin, stderr, stdout, text};
 use std::{
@@ -453,4 +456,76 @@ fn round4_p2_17_22_agent_empty_user_mise_stderr_and_missing_mise_exit6() {
         .output()
         .unwrap();
     assert_eq!(miss.status.code(), Some(6), "{}", text(&miss));
+}
+
+#[test]
+fn prop_agent_catalog_first_valid_unique_rows_only() {
+    use serde_json::{Value, json};
+    check_prop(
+        "catalog order",
+        0xC401,
+        12,
+        |r| {
+            (0..(3 + r.range(9)))
+                .map(|_| (r.range(5), (r.range(5), r.bool())))
+                .collect::<Vec<_>>()
+        },
+        |cases| {
+            let env = TestEnv::new("agent-order");
+            env.write_exec(
+                "bin/mise",
+                r#"#!/bin/sh
+case "$*" in
+  *"--no-config ls --installed --json") echo '{}';;
+  *) echo "$*" >> "$HOME/unexpected"; exit 91;;
+esac
+"#,
+            );
+            let mut rows = vec![
+                json!({"name":"Invalid","executable":"-bad","mise_id":"tool0"}),
+                json!({"name":"Builtin","executable":"CoDeX","mise_id":"tool0"}),
+                json!({"name":"Invalid","executable":"run0","mise_id":"bad value"}),
+                json!({"name":"Builtin","executable":"run0","mise_id":"AQUA:OPENAI/CODEX"}),
+            ];
+            let mut accepted = Vec::new();
+            for (exe, (id, upper)) in [
+                (0, (0, false)),
+                (1, (0, true)),
+                (1, (1, false)),
+                (1, (2, true)),
+                (2, (2, false)),
+            ]
+            .iter()
+            .chain(cases)
+            {
+                let name = format!("Unique-{}", rows.len());
+                let executable = format!("{}{exe}", if *upper { "RUN" } else { "run" });
+                let mise_id = format!("{}{id}", if *upper { "TOOL" } else { "tool" });
+                env.write_exec(
+                    &format!("bin/{executable}"),
+                    "#!/bin/sh\necho run >> \"$HOME/unexpected\"\n",
+                );
+                rows.push(json!({"name":name,"executable":executable,"mise_id":mise_id}));
+                if !accepted.iter().any(|(e, i, _)| e == exe || i == id) {
+                    accepted.push((*exe, *id, name));
+                }
+            }
+            env.write(
+                "xdg/config/mo/agents.json",
+                &json!({"schema_version":1,"agents":rows}).to_string(),
+            );
+            let out = env.run(&["agent", "ls", "--json"]);
+            let got: Vec<Value> =
+                serde_json::from_slice(&out.stdout).map_err(|e| format!("{e}: {out:?}"))?;
+            let names = got.iter().map(|r| &r["Terminal Agent"]);
+            if !out.status.success()
+                || out.stderr.is_empty()
+                || env.home.join("unexpected").exists()
+                || !names.eq(accepted.iter().map(|(_, _, name)| name))
+            {
+                return Err(format!("expected {accepted:?}, got {out:?}"));
+            }
+            Ok(())
+        },
+    );
 }

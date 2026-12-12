@@ -3,7 +3,7 @@ use crate::i18n::{self, t, tf1, tf2};
 use crate::{dispatch, output, util};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{io, sync::OnceLock};
+use std::{collections::HashSet, io, sync::OnceLock};
 #[derive(Debug, Deserialize)]
 pub(crate) struct BuiltinAgent {
     pub(crate) name: String,
@@ -102,28 +102,21 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
         notices.push((key, t("catalog.user_invalid_schema").into()));
         return (agents, notices);
     };
+    let (mut executables, mut ids) = (HashSet::new(), HashSet::new());
+    for b in &builtin.agents {
+        executables.insert(b.executable.to_ascii_lowercase());
+        ids.insert(b.id.to_ascii_lowercase());
+    }
     for (i, row) in rows.iter().enumerate() {
         let idx = (i + 1).to_string();
-        let Ok(a) = serde_json::from_value::<UserAgent>(row.clone()) else {
+        let Ok(a) = UserAgent::deserialize(row) else {
             let msg = tf1("catalog.entry_invalid_fields", "index", &idx);
             notices.push((key.clone(), msg));
             continue;
         };
-        let same = |e: &str, id: Option<&str>| {
-            let eq = a
-                .mise_id
-                .as_deref()
-                .zip(id)
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y));
-            a.executable.eq_ignore_ascii_case(e) || eq
-        };
-        let clash = builtin
-            .agents
-            .iter()
-            .any(|r| same(&r.executable, Some(&r.id)))
-            || agents
-                .iter()
-                .any(|r| same(&r.executable, r.mise_id.as_deref()));
+        let exe = a.executable.to_ascii_lowercase();
+        let id = a.mise_id.as_deref().map(str::to_ascii_lowercase);
+        let clash = executables.contains(&exe) || id.as_ref().is_some_and(|i| ids.contains(i));
         let bad = !valid_name(&a.name)
             || !dispatch::scalar(&a.executable)
             || a.mise_id.as_deref().is_some_and(|m| !mise_id(m));
@@ -131,6 +124,8 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
             let k = ["catalog.entry_duplicate", "catalog.entry_invalid_value"][usize::from(bad)];
             notices.push((key.clone(), tf1(k, "index", &idx)));
         } else {
+            executables.insert(exe);
+            ids.extend(id);
             agents.push(a);
         }
     }

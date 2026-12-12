@@ -110,12 +110,17 @@ fn tool_cells(tool: &Tool<'_>) -> [String; 4] {
     };
     [tool.0.into(), ver, st.into(), src]
 }
+fn mise_notice(why: &str) -> io::Result<()> {
+    let msg = tf1("agent.notice.mise_unverified", "reason", why);
+    writeln!(io::stderr(), "{msg}")
+}
 fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
     let builtin = catalog::builtin().map_err(io::Error::other)?;
     let ((u_agents, u_notices), mut focus) = (catalog::user(builtin), None::<String>);
     loop {
         let (cl_res, inv_res) = std::thread::scope(|s| {
-            let c = (!is_tty).then(|| s.spawn(|| mise::open(None).and_then(|x| x.claude())));
+            let c = (!is_tty && cli::output_format() == op::OutputFormat::Text)
+                .then(|| s.spawn(|| mise::open(None).and_then(|x| x.claude())));
             let inv = mise::open(None).map(|x| x.agent_inventory(&u_agents));
             (c.and_then(|j| j.join().ok()), inv)
         });
@@ -168,11 +173,7 @@ fn show_agents(is_tty: bool, ctx: Context<'_>) -> IoCode {
         }
         let inv_err = inv_res.as_ref().err().map(claude_install::reason);
         for why in inv_err.iter().chain(inv_errs) {
-            writeln!(
-                err,
-                "{}",
-                tf1("agent.notice.mise_unverified", "reason", why)
-            )?;
+            mise_notice(why)?;
         }
         if cli::output_format().emit_keys(&hdr_keys, &rows)? {
             return Ok(ExitCode::SUCCESS);
@@ -210,8 +211,7 @@ fn show_tool(
         Ok(s) => {
             let (m, errs) = s.agent_inventory(users);
             for why in errs {
-                let msg = tf1("agent.notice.mise_unverified", "reason", &why);
-                let _ = writeln!(io::stderr(), "{msg}");
+                let _ = mise_notice(&why);
             }
             m
         }
@@ -317,8 +317,9 @@ fn application_detail(tool: &Tool<'_>, ctx: Context<'_>) -> io::Result<()> {
 }
 fn detail(dir: &Path) -> io::Result<()> {
     let sp = claude_plugin::settings_path(dir);
-    let inst = mise::open(None).and_then(|s| s.claude()).ok().flatten();
+    let query = mise::open(None).and_then(|s| s.claude());
     if cli::output_format() == op::OutputFormat::Json {
+        let inst = query.ok().flatten();
         let bin = inst
             .as_ref()
             .and_then(|f| f.4.as_ref().map(|p| util::disp(&p.path)));
@@ -326,10 +327,8 @@ fn detail(dir: &Path) -> io::Result<()> {
         return op::emit_json(&doc);
     }
     dispatch::print(&claude_plugin::label(dir))?;
-    if let Some(f) = &inst {
-        claude_install::print(Some(f))?;
-    } else if mise::open(None).and_then(|s| s.claude()).is_ok() {
-        claude_install::print(None)?;
+    if let Ok(inst) = query {
+        claude_install::print(inst.as_ref())?;
     }
     if sp.is_file() {
         let q = util::shell_arg(&util::disp(&sp));

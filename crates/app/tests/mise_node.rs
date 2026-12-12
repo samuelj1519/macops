@@ -1,4 +1,7 @@
 mod common;
+#[path = "common/property.rs"]
+pub mod property;
+use property::check_prop;
 
 use common::{TestEnv, find_native_tool, stderr, stdout, text};
 use std::{fs, os::unix::fs::symlink, path::Path};
@@ -965,5 +968,177 @@ esac
             assert!(!log.exists());
             assert_eq!(fs::read_to_string(entry).unwrap(), initial);
         }
+    }
+}
+
+const CHANGE_NODE_REQUESTS: &str = r#"#!/bin/sh
+set -eu
+p=$PWD/mise.toml
+g=$XDG_CONFIG_HOME/mise/config.toml
+if [ "$CHANGE" = global ]; then g=$XDG_CONFIG_HOME/mise/conf.d/shared.toml; fi
+case "$*" in
+ *"config ls --json"*)
+   if [ "$4" = "$PWD" ]; then f=$p
+   elif [ -f "$g" ]; then f=$g
+   else echo '[]'; exit 0; fi
+   printf '[{"path":"%s","tools":["node"],"override":false}]\n' "$f";;
+ *"ls --current"*)
+   if [ -f "$HOME/seen" ]; then
+     case "$CHANGE" in
+       alias) echo "nodejs='19'" >> "$p";;
+       late-global) ln -s "$p" "$g";;
+     esac
+   fi
+   : > "$HOME/seen"
+   echo '[]';;
+ *"unuse"*) echo "$*" >> "$HOME/write"; cat "$HOME/after" > "$p";;
+ *) exit 99;;
+esac
+"#;
+
+#[test]
+fn prop_unuse_requires_local_identity_and_preserves_every_sibling() {
+    for mode in [
+        "ok",
+        "alias",
+        "global",
+        "late-global",
+        "duplicate",
+        "lost",
+        "truncated",
+        "invalid",
+    ] {
+        check_prop(
+            mode,
+            0xA271,
+            2,
+            |r| {
+                let siblings: Vec<_> = (0..r.range(5)).map(|_| r.range(5)).collect();
+                (siblings, (r.range(20), r.bool()))
+            },
+            |(extra, (target, reverse))| {
+                let env = TestEnv::new("node-unuse-prop");
+                let wanted = (20 + target).to_string();
+                let mut neighbors = vec!["18".to_string(), "18".to_string()];
+                neighbors.extend(extra.iter().map(|x| (10 + x).to_string()));
+                let mut before = neighbors.clone();
+                before.push(wanted.clone());
+                if mode == "duplicate" {
+                    before.push(wanted.clone());
+                }
+                if *reverse {
+                    before.reverse();
+                }
+                let cfg = env.write("work/mise.toml", &format!("[tools]\nnode={before:?}\n"));
+                let global = env.root.join("xdg/config/mise/conf.d/shared.toml");
+                fs::create_dir_all(global.parent().unwrap()).unwrap();
+                if mode == "global" {
+                    symlink(&cfg, &global).unwrap();
+                }
+                match mode {
+                    "lost" => neighbors.clear(),
+                    "truncated" => {
+                        neighbors.remove(0);
+                    }
+                    _ => {}
+                }
+                let after = if mode == "invalid" {
+                    "[tools".into()
+                } else {
+                    format!("[tools]\nnode={neighbors:?}\n")
+                };
+                env.write("home/after", &after);
+                env.write_exec("bin/mise", CHANGE_NODE_REQUESTS);
+                let id = format!("node@{wanted}");
+                let out = env
+                    .mo()
+                    .env("CHANGE", mode)
+                    .args([
+                        "app",
+                        "unuse",
+                        "--manager",
+                        "mise",
+                        "--id",
+                        &id,
+                        "--scope",
+                        "project",
+                    ])
+                    .output()
+                    .unwrap();
+                let code = match mode {
+                    "ok" => 0,
+                    "lost" | "truncated" | "invalid" => 5,
+                    _ => 4,
+                };
+                let log = fs::read_to_string(env.home.join("write")).unwrap_or_default();
+                let expected = format!(
+                    "--cd {} unuse --no-prune --path {} {id}\n",
+                    env.work.display(),
+                    cfg.display()
+                );
+                let writes = if code == 4 { "" } else { &expected };
+                if out.status.code() != Some(code)
+                    || log != writes
+                    || code == 5 && stderr(&out).contains("No write executed")
+                {
+                    return Err(format!(
+                        "{mode} expected {code} and {writes:?}, got {log:?} {out:?}"
+                    ));
+                }
+                Ok(())
+            },
+        );
+    }
+}
+
+#[test]
+fn prop_pin_requires_clean_managed_declaration_and_only_hints_on_drift() {
+    for mode in ["dirty", "unmanaged", "clean", "pinned"] {
+        check_prop(
+            mode,
+            0xA026,
+            2,
+            |r| (r.range(100), r.bool()),
+            |&(patch, latest)| {
+                let fix = PinFixture::new("pin-clean");
+                let version = format!("1.0.{patch}");
+                let request = match mode {
+                    "pinned" => "2.1.332",
+                    _ if latest => "latest",
+                    _ => &version,
+                };
+                let declaration =
+                    |v: &str| format!("[tools]\n\"aqua:anthropics/claude-code\" = \"{v}\"\n");
+                let before = declaration(request);
+                fs::write(&fix.global_cfg, &before).unwrap();
+                if mode != "unmanaged" {
+                    let source = if mode == "dirty" {
+                        declaration("0.9.0")
+                    } else {
+                        before.clone()
+                    };
+                    fs::write(&fix.src_cfg, source).unwrap();
+                }
+                let out = fix.run_pin();
+                let allowed = matches!(mode, "clean" | "pinned");
+                let log = fs::read_to_string(&fix.write_log).unwrap_or_default();
+                let after = fs::read_to_string(&fix.global_cfg).unwrap();
+                let expected = if allowed {
+                    declaration("2.1.332")
+                } else {
+                    before
+                };
+                if out.status.success() != allowed
+                    || log.lines().count() != usize::from(allowed)
+                    || after != expected
+                    || stdout(&out).contains("mo config re-add") != (mode == "clean")
+                {
+                    return Err(format!(
+                        "{mode} expected {expected:?}, got {after:?}, log {log:?} {out:?}"
+                    ));
+                }
+                Ok(())
+            },
+        );
     }
 }

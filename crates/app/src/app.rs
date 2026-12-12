@@ -13,7 +13,7 @@ use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::{self as ui, PanelLine};
 use crate::util::{disp, shell_arg};
 use crate::{agent, dispatch, output};
-use std::{env, fs, io, io::Write as _, path::Path, process::ExitCode, sync::Arc};
+use std::{env, io, io::Write as _, path::Path, process::ExitCode, sync::Arc};
 const COLS: [&str; 6] = [
     "app.col.name",
     "app.col.manager",
@@ -275,9 +275,13 @@ fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) 
                 Err(e) => err = Some(e),
             }
             if list {
-                let (rows, note) = mise::agents::standalone_list(ses.as_ref());
-                ags.extend(rows.into_iter().map(|(s, k, v)| Item::Agent(s, k, v)));
-                world.4 = world.4.or(note);
+                let errors = mise::agents::builtins(ses.as_ref(), false, |sp, vs| {
+                    for (v, _) in vs {
+                        let key = ObjectKey::new("mise", &format!("{}@{v}", sp.id), "global");
+                        ags.push(Item::Agent(sp, key, v));
+                    }
+                });
+                world.4 = world.4.or_else(|| errors.into_iter().next());
             }
         }
         let inv = nj.and_then(|j| j.join().ok()).unwrap_or_default();
@@ -286,13 +290,14 @@ fn load_view(ctx: Context<'_>, mgr: Opt<'_>, sc: Opt<'_>, cl: bool, list: bool) 
 }
 fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
     let (mut out, id) = (Vec::new(), sel.id.filter(|i| *i != "node"));
+    let scope = std::cell::OnceCell::new();
     let sc_ok = |cls: Option<Class>, p: &Path| match (sel.scope, cls) {
         (None, _)
         | (Some("project"), Some(Class::Project))
         | (Some("global"), Some(Class::Global))
         | (Some("system"), Some(Class::System)) => true,
         (Some("project" | "global" | "system"), _) => false,
-        (Some(s), _) => fs::canonicalize(s).unwrap_or_else(|_| s.into()) == p,
+        (Some(s), _) => scope.get_or_init(|| crate::util::canon_or(s.into())) == p,
     };
     let ok =
         |k: &ObjectKey| sel.manager.is_none_or(|m| m == k.manager) && id.is_none_or(|x| x == k.id);
@@ -312,14 +317,12 @@ fn view_items(v: &View, sel: Selector<'_>) -> Vec<Item> {
         out.push(Item::Claude(Arc::clone(c)));
     }
     for ag in &v.3 {
-        let ok_id = |sp, k: &ObjectKey| {
-            sel.id
-                .is_none_or(|x| k.id == x || mise::agents::hit_builtin(sp, x))
-        };
         if let Item::Agent(sp, k, _) = ag
             && sel.manager.is_none_or(|m| m == "mise")
             && sel.scope.is_none_or(|s| s == "global")
-            && ok_id(sp, k)
+            && sel
+                .id
+                .is_none_or(|x| k.id == x || mise::agents::hit_builtin(sp, x))
         {
             out.push(ag.clone());
         }
@@ -368,7 +371,7 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
     let world = &v.0.1;
     let plan = match match (verb, item) {
         (Verb::Unuse, Item::Req(r)) => match world.cd_for(r.2) {
-            Some(cd) => mise::unuse_plan(&cd, r),
+            Some(cd) => mise::unuse_plan(cd, r),
             None => return stop(t("app.err.no_project_dir")),
         },
         (Verb::Uninstall, Item::Inst(i, true)) => {
@@ -533,10 +536,6 @@ fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
         let act = ActionItem::new(vb.title()).key(ch).preview(cmd);
         (vb, if dng { act.danger() } else { act })
     };
-    let uniq = |v: &str| {
-        let mut it = world.3.iter().filter(|x| x.installed && x.version == v);
-        it.next().is_some() && it.next().is_none()
-    };
     let up = Verb::Upgrade(false);
     match item {
         Item::Req(r) if r.note().is_empty() => {
@@ -544,13 +543,15 @@ fn actions_for(world: &World, item: &Item) -> Vec<(Verb, ActionItem)> {
             let c = format!("mise unuse --no-prune --path {p} node@{v}");
             vec![mk(Verb::Unuse, 'U', true, c)]
         }
-        Item::Inst(i, true) if i.installed && uniq(&i.version) => {
+        Item::Inst(i, true)
+            if i.installed && mise::unique_install(&world.3, &i.version).is_some() =>
+        {
             let c = format!("mise uninstall node@{}", shell_arg(&i.version));
             vec![mk(Verb::Uninstall, 'x', true, c)]
         }
         Item::Nat(s, i) if s.listing_limit(*i).is_none() => {
             let pv =
-                |a| native_app::Plan::for_record(s, *i, a).map_or_default(|p| p.preview_line());
+                |a| native_app::Plan::for_record(s, *i, a).map_or_default(|p| p.command_line());
             let (u, d) = (pv(Action::Upgrade { latest: false }), pv(Action::Uninstall));
             vec![mk(up, 'u', false, u), mk(Verb::Uninstall, 'x', true, d)]
         }

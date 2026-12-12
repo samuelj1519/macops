@@ -1,11 +1,10 @@
 //! mise installation inventory and upgrade/uninstall execution for terminal agents.
-use super::{Res, Session, claude, err, find_mise, unverified, valid_version, verified};
+use super::{Res, Session, claude, err, unverified, valid_version, verified};
 use crate::catalog::{self, BuiltinAgent, UserAgent};
 use crate::i18n::{t, tf1};
-use crate::native_app::execution::Launch;
 use crate::{app, cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io, process::ExitCode};
@@ -172,32 +171,25 @@ pub(crate) fn recognize(
     }
     Ok(Choice::Target(raw))
 }
-pub(crate) type StandaloneRow = (&'static BuiltinAgent, ObjectKey, String);
-pub(crate) fn standalone_list(ses: Option<&Session>) -> (Vec<StandaloneRow>, Option<String>) {
-    let (mut out, mut err) = (Vec::new(), None);
-    let dir = ses.map_or_else(super::data_dir, |s| Ok(s.4.clone()));
-    let (Ok(dir), Ok(cat)) = (dir, catalog::builtin()) else {
-        return (out, err);
-    };
-    for sp in cat
-        .agents
-        .iter()
-        .filter(|s| s.id != claude::ID && s.mise_directory.is_some())
-    {
-        match scan_agent(&dir, sp) {
-            Ok(vs) => {
-                for (v, _) in vs {
-                    out.push((
-                        sp,
-                        ObjectKey::new("mise", &format!("{}@{v}", sp.id), "global"),
-                        v,
-                    ));
-                }
+pub(crate) fn builtins(
+    session: Option<&Session>,
+    include_claude: bool,
+    mut visit: impl FnMut(&'static BuiltinAgent, Vec<Installed>),
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let data = session.map_or_else(super::data_dir, |s| Ok(s.4.clone()));
+    if let (Ok(data), Ok(cat)) = (data, catalog::builtin()) {
+        for sp in &cat.agents {
+            if sp.mise_directory.is_none() || !include_claude && sp.id == claude::ID {
+                continue;
             }
-            Err(e) => _ = err.get_or_insert_with(|| format!("{} · {}", sp.id, claude::reason(&e))),
+            match scan_agent(&data, sp) {
+                Ok(vs) => visit(sp, vs),
+                Err(e) => errors.push(format!("{} · {}", sp.id, claude::reason(&e))),
+            }
         }
     }
-    (out, err)
+    errors
 }
 const SHIM_DIRS: &[&str] = &["shims", "cmux-cli-shims"];
 fn is_shim_path(path: &Path) -> bool {
@@ -285,21 +277,12 @@ fn scan_agent(data: &Path, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
     Ok(rows)
 }
 impl Session {
-    fn agent_checked(&self, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
-        scan_agent(&self.4, spec)
-    }
     pub(crate) fn agent_inventory(&self, users: &[UserAgent]) -> (Inventory, Vec<String>) {
-        let (installs, mut inv, mut errs) = (self.4.join("installs"), Inventory::new(), Vec::new());
-        if let Ok(cat) = catalog::builtin() {
-            for spec in &cat.agents {
-                if spec.mise_directory.is_some() {
-                    match self.agent_checked(spec) {
-                        Ok(v) => _ = inv.insert(spec.id.clone(), v),
-                        Err(e) => errs.push(format!("{} · {}", spec.id, claude::reason(&e))),
-                    }
-                }
-            }
-        }
+        let mut inv = Inventory::new();
+        let mut errs = builtins(Some(self), true, |sp, vs| {
+            inv.insert(sp.id.clone(), vs);
+        });
+        let installs = self.4.join("installs");
         let um: Vec<_> = users
             .iter()
             .filter_map(|u| Some((u.mise_id.as_deref()?, u.executable.as_str())))
@@ -365,8 +348,9 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
             .join(t("mise_agents.list_sep"))
     };
     let prep = || -> Res<_> {
-        let (s, bin) = (super::open(None)?, claude::Program::at(&find_mise()?)?);
-        let before = s.agent_checked(spec)?;
+        let s = super::open(None)?;
+        let bin = claude::Program::at(&s.2)?;
+        let before = scan_agent(&s.4, spec)?;
         let ok = !before.is_empty()
             && ver.is_none_or(|v| before.iter().filter(|r| r.0 == v).count() == 1);
         verified(ok, t("mise_agents.err.target_unverified"))?;
@@ -377,42 +361,35 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
         Err(e) => return app::adapt(e),
     };
     let (vstr, mut args) = (vers(&before), vec!["--cd".into(), crate::util::disp(&s.1)]);
-    let (action, impact) = if let Some(v) = ver {
-        args.extend([
-            "--no-config".into(),
-            "uninstall".into(),
-            format!("{}@{v}", spec.id),
-        ]);
-        (
-            t("mise_agents.action.uninstall"),
-            t("mise_agents.impact.uninstall"),
-        )
+    let native = if uninstall {
+        ["--no-config", "uninstall", id]
     } else {
-        args.extend(["upgrade".into(), "--global".into(), spec.id.clone()]);
-        (
-            t("mise_agents.action.upgrade"),
-            t("mise_agents.impact.upgrade"),
-        )
+        ["upgrade", "--global", id]
     };
-    let (key, pair) = (
-        ObjectKey::new("mise", id, "global"),
-        (OsString::from("MISE_CEILING_PATHS"), s.0.clone().into()),
+    args.extend(native.map(str::to_owned));
+    let action = crate::i18n::pick(
+        uninstall,
+        "mise_agents.action.upgrade",
+        "mise_agents.action.uninstall",
     );
-    let launch = Launch::with_env(s.2.clone(), BTreeMap::from([pair]));
-    let env_k: &[&str] = &["MISE_CEILING_PATHS"];
+    let impact = crate::i18n::pick(
+        uninstall,
+        "mise_agents.impact.upgrade",
+        "mise_agents.impact.uninstall",
+    );
+    let key = ObjectKey::new("mise", id, "global");
+    let launch = s.global_launch();
     let op = Operation::new(
         (action, &key, impact),
         (&launch, &s.1, &args),
-        (false, env_k),
+        (false, &["MISE_CEILING_PATHS"]),
     );
     let check = || {
-        let ok = find_mise().is_ok_and(|p| p == s.2)
-            && claude::Program::at(&s.2).is_ok_and(|p| p == bin)
-            && s.agent_checked(spec).is_ok_and(|a| a == before);
+        let ok = bin.still_mise() && scan_agent(&s.4, spec).is_ok_and(|a| a == before);
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let after = s.agent_checked(spec).map_err(|e| claude::reason(&e))?;
+        let after = scan_agent(&s.4, spec).map_err(|e| claude::reason(&e))?;
         let gone = ver.is_some_and(|v| !after.iter().any(|r| r.0 == v));
         if gone
             && let Some((v, dir)) = ver.zip(spec.mise_directory.as_deref())

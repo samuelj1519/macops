@@ -7,7 +7,7 @@ use crate::util::{self, ok_or as ensure};
 use crate::{app, dispatch::Operation, object::ObjectKey, terminal::operation as op};
 use execution::{Launch, Workspace, physical};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -37,7 +37,7 @@ impl Manager {
         ["brew", "npm", "pnpm"][self as usize]
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Formula,
     Cask,
@@ -88,6 +88,7 @@ pub(crate) struct Snapshot {
     launch: Launch,
     scopes: Vec<Scope>,
     pub(crate) records: Vec<Record>,
+    by_name: HashMap<(Kind, String), Vec<usize>>,
     issues: Vec<Issue>,
     write_block: Option<String>,
 }
@@ -96,12 +97,18 @@ type SnapBody = (Vec<Scope>, Vec<Record>, Vec<Issue>);
 impl Snapshot {
     fn new(h: SnapHead, b: SnapBody, write_block: Option<String>) -> Self {
         let ((manager, entry, launch), (scopes, records, issues)) = (h, b);
+        let mut by_name = HashMap::new();
+        for (i, r) in records.iter().enumerate() {
+            let key = (r.kind, native_name(manager, &r.name));
+            by_name.entry(key).or_insert_with(Vec::new).push(i);
+        }
         Self {
             manager,
             entry,
             launch,
             scopes,
             records,
+            by_name,
             issues,
             write_block,
         }
@@ -137,16 +144,19 @@ impl Snapshot {
             .find(|s| s.0 == sc)
             .ok_or_else(|| t("native_app.err.scope_changed").into())
     }
-    fn matches<'a>(&'a self, sc: &'a Scope, name: &'a str) -> impl Iterator<Item = &'a Record> {
-        let brew = self.manager == Manager::Brew;
-        self.records.iter().filter(move |r| {
-            r.kind == sc.1
-                && if brew {
-                    r.name.eq_ignore_ascii_case(name)
-                } else {
-                    r.name == name
-                }
-        })
+    fn matches(&self, sc: &Scope, name: &str) -> impl Iterator<Item = &Record> {
+        self.by_name
+            .get(&(sc.1, native_name(self.manager, name)))
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.records[i])
+    }
+}
+fn native_name(manager: Manager, name: &str) -> String {
+    if manager == Manager::Brew {
+        name.to_ascii_lowercase()
+    } else {
+        name.into()
     }
 }
 #[derive(Debug)]
@@ -165,12 +175,14 @@ pub(crate) struct Inventory {
 impl Inventory {
     pub(crate) fn scan(manager: Opt<'_>) -> Self {
         std::thread::scope(|s| {
-            let mut jobs = Vec::new();
-            for m in [Manager::Brew, Manager::Npm, Manager::Pnpm] {
-                if manager.is_none_or(|n| n == m.name()) {
-                    jobs.push(s.spawn(move || scan_manager(m)));
-                }
+            let all = [Manager::Brew, Manager::Npm, Manager::Pnpm];
+            if let Some(name) = manager {
+                return all
+                    .into_iter()
+                    .find(|m| m.name() == name)
+                    .map_or_else(Self::default, scan_manager);
             }
+            let jobs = all.map(|m| s.spawn(move || scan_manager(m)));
             let mut inv = Self::default();
             for j in jobs {
                 if let Ok(mut p) = j.join() {
@@ -192,11 +204,11 @@ impl Inventory {
         let want = scope.map(|s| physical(Path::new(s)).unwrap_or_else(|_| PathBuf::from(s)));
         let (mut exact, mut named) = (Vec::new(), Vec::new());
         for snap in &self.entries {
-            let glob = self.unique_global(snap.manager);
+            let glob =
+                want.as_deref() == Some(Path::new("global")) && self.unique_global(snap.manager);
             for (idx, r) in snap.records.iter().enumerate() {
                 let ok_sc = want.as_ref().is_none_or(|s| {
-                    (s == Path::new("global") && glob)
-                        || s == Path::new(&r.key.scope)
+                    glob || s == Path::new(&r.key.scope)
                         || s == &r.path
                         || r.group.as_ref() == Some(s)
                 });
@@ -415,12 +427,8 @@ impl Plan {
         let r = &before.records[idx];
         prepare_plan(before, act, r.key.clone(), &r.name, Some(idx))
     }
-    pub(crate) fn preview_line(&self) -> String {
-        self.before.launch.preview(&self.args)
-    }
-    #[cfg(test)]
     pub(crate) fn command_line(&self) -> String {
-        self.before.launch.line(&self.args)
+        self.before.launch.preview(&self.args)
     }
     pub(crate) fn effects(&self) -> &'static str {
         match (self.before.manager, self.action) {
@@ -576,5 +584,8 @@ fn plain_component(t: &str) -> bool {
 }
 #[cfg(test)]
 mod cask_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/native_index.rs"]
+mod index_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -5,7 +5,7 @@ use crate::util::{self, canon_or, disp as d, env_path as ep};
 use source::Listed;
 mod source;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -79,6 +79,7 @@ pub(crate) struct Request(
     pub(crate) PathBuf,
     FileId,
     pub(crate) Option<&'static str>,
+    usize,
 );
 impl Request {
     pub(crate) fn note(&self) -> &str {
@@ -104,10 +105,10 @@ impl World {
     pub(crate) fn empty() -> Self {
         Self(None, "/".into(), vec![], vec![], None)
     }
-    pub(crate) fn cd_for(&self, c: Class) -> Option<PathBuf> {
+    pub(crate) fn cd_for(&self, c: Class) -> Option<&Path> {
         match c {
-            Class::Project => self.0.clone(),
-            _ => Some(self.1.clone()),
+            Class::Project => self.0.as_deref(),
+            _ => Some(&self.1),
         }
     }
 }
@@ -117,7 +118,7 @@ pub(crate) struct NodePlan(
     PathBuf,
     String,
     Option<Request>,
-    RefCell<Vec<String>>,
+    RefCell<Vec<(String, usize)>>,
 );
 // 0: ceiling, 1: neutral, 2: mise, 3: project, 4: data_dir
 pub(crate) struct Session(PathBuf, PathBuf, PathBuf, Option<PathBuf>, PathBuf);
@@ -193,11 +194,11 @@ impl Session {
         }
         let val = self.json(&["ls", "--current", "--json", "node"])?;
         let bad_f = || err(t("mise.err.active_source_format"));
-        let mut cur = Vec::new();
+        let mut cur = HashMap::<PathBuf, HashSet<&str>>::new();
         for r in val.as_array().ok_or_else(bad_f)? {
             let p = r["source"]["path"].as_str().ok_or_else(bad_f)?;
-            let rv = r["requested_version"].as_str().unwrap_or("").to_owned();
-            cur.push((canon_or(p.into()), rv));
+            let rv = r["requested_version"].as_str().unwrap_or("");
+            cur.entry(canon_or(p.into())).or_default().insert(rv);
         }
         let mut requests = Vec::new();
         let cdir = xdg_dir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config");
@@ -233,15 +234,28 @@ impl Session {
             let late_global = global_path.as_deref().and_then(file_id) == Some(id);
             let (class, blk) = self.classify(l, &canon, &cs, global, in_cfg(&canon), late_global);
             let edit = matches!(class, Class::Project | Class::Global);
-            let (scope, mut seen) = (d(&l.entry), HashSet::new());
-            for lit in reqs.iter().filter(|x| seen.insert(*x)) {
-                let dup = edit && reqs.iter().filter(|o| *o == lit).count() != 1;
+            let (scope, active) = (d(&l.entry), cur.get(&canon));
+            let mut counts = request_counts(&reqs);
+            for lit in &reqs {
+                let Some(count) = counts.remove(lit.as_str()) else {
+                    continue;
+                };
+                let dup = edit && count > 1;
                 let key = ObjectKey::new("mise", &format!("node@{lit}"), &scope);
-                let eff = cur.iter().any(|(p, a)| p == &canon && a == lit);
+                let eff = active.is_some_and(|a| a.contains(lit.as_str()));
                 let wb = blk
                     .or_else(|| (edit && multi_alias).then(|| t("mise.note.no_remove")))
                     .or_else(|| dup.then(|| t("mise.note.dup_request")));
-                requests.push(Request(key, lit.clone(), class, eff, canon.clone(), id, wb));
+                requests.push(Request(
+                    key,
+                    lit.clone(),
+                    class,
+                    eff,
+                    canon.clone(),
+                    id,
+                    wb,
+                    count,
+                ));
             }
         }
         let (ins, ins_err) = match self.installed_node_checked() {
@@ -264,12 +278,11 @@ impl Session {
             let ok = hits.next().is_some_and(|r| r.note().is_empty()) && hits.next().is_none();
             ok_or(ok, t("mise.err.source_changed"))?;
             let siblings = rows.into_iter().filter(|r| r.4 == p.2 && r.1 != p.3);
-            p.5.replace(siblings.map(|r| r.1).collect());
+            p.5.replace(siblings.map(|r| (r.1, r.7)).collect());
             return Ok(());
         }
         let rows = self.installed_node_checked()?;
-        let mut it = rows.iter().filter(|i| i.installed && i.version == p.3);
-        let ok = matches!((it.next(), it.next()), (Some(i), None) if i.canonical == p.2);
+        let ok = unique_install(&rows, &p.3).is_some_and(|i| i.canonical == p.2);
         ok_or(ok, t("mise.err.install_changed"))
     }
     pub(crate) fn read_removed(&self, p: &NodePlan) -> Res<bool> {
@@ -279,10 +292,12 @@ impl Session {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(e) => return Err(rb_err(&read_file_msg(&p.2, &e))),
             };
-            if !p.5.borrow().iter().all(|s| after.contains(s)) {
-                return Err(rb_err(t("mise.err.source_changed")));
+            let remaining = request_counts(&after);
+            let lost = |(s, n): &(String, usize)| remaining.get(s.as_str()).is_none_or(|m| m < n);
+            if p.5.borrow().iter().any(lost) {
+                return Err(rb_err(t("mise.err.neighbor_changed")));
             }
-            return Ok(!after.iter().any(|r| r == &p.3));
+            return Ok(!remaining.contains_key(p.3.as_str()));
         }
         match fs::symlink_metadata(&p.2) {
             Ok(_) => return Ok(false),
@@ -299,7 +314,7 @@ impl Session {
     }
     pub(crate) fn installed_node_checked(&self) -> Res<Vec<Install>> {
         let dir = self.4.join("installs/node");
-        let rd_e = |p: &Path, e: &io::Error| unverified(read_file_msg(p, e));
+        let rd_e = |p: &Path, e: &io::Error| err(read_file_msg(p, e));
         let Some(entries) = util::read_dir_checked(&dir).map_err(|e| rd_e(&dir, &e))? else {
             return Ok(Vec::new());
         };
@@ -402,12 +417,16 @@ pub(crate) fn unuse_plan(cd: &Path, req: &Request) -> Res<NodePlan> {
         RefCell::default(),
     ))
 }
+pub(crate) fn unique_install<'a>(all: &'a [Install], version: &str) -> Option<&'a Install> {
+    let mut hits = all.iter().filter(|i| i.installed && i.version == version);
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
 pub(crate) fn uninstall_plan(cd: &Path, i: &Install, all: &[Install]) -> Res<NodePlan> {
     if !i.installed {
         return Err(MiseError::Refused(t("mise.err.not_installed").into()));
     }
-    let hit = |x: &&Install| x.installed && x.version == i.version;
-    if all.iter().filter(hit).count() != 1 {
+    if unique_install(all, &i.version).is_none() {
         return Err(MiseError::Refused(t("mise.err.multi_install_paths").into()));
     }
     let (cds, n) = (d(cd), format!("node@{}", i.version));
@@ -422,6 +441,9 @@ pub(crate) fn uninstall_plan(cd: &Path, i: &Install, all: &[Install]) -> Res<Nod
     ))
 }
 pub(crate) fn dynamic_reason(text: &str) -> Option<&'static str> {
+    dynamic_reason_in(text, toml::from_str::<Tv>(text).ok().as_ref())
+}
+fn dynamic_reason_in(text: &str, parsed: Option<&Tv>) -> Option<&'static str> {
     fn scan(v: &Tv) -> Option<&'static str> {
         match v {
             Tv::Table(m) => m.iter().find_map(|(k, x)| match k.as_str() {
@@ -436,7 +458,7 @@ pub(crate) fn dynamic_reason(text: &str) -> Option<&'static str> {
     if text.contains("{{") || text.contains("{%") {
         return Some(t("mise.dynamic.template"));
     }
-    let Ok(Tv::Table(root)) = toml::from_str::<Tv>(text) else {
+    let Some(Tv::Table(root)) = parsed else {
         let inc = ["_.file", "_.source", "_.path"]
             .iter()
             .any(|k| text.contains(k));
@@ -458,10 +480,23 @@ pub(crate) fn unique_dir(prefix: &str) -> Res<PathBuf> {
     fs::create_dir_all(&root).map_err(mk_e)?;
     Ok(root)
 }
-pub(crate) fn node_requests(canon: &Path, disp: &Path, text: &str) -> Res<Vec<String>> {
-    node_requests_meta(canon, disp, text).map(|(v, _)| v)
+fn request_counts(requests: &[String]) -> HashMap<&str, usize> {
+    let mut counts = HashMap::with_capacity(requests.len());
+    for lit in requests {
+        *counts.entry(lit.as_str()).or_default() += 1;
+    }
+    counts
 }
-fn node_requests_meta(canon: &Path, disp: &Path, text: &str) -> Res<(Vec<String>, bool)> {
+pub(crate) fn node_requests(canon: &Path, disp: &Path, text: &str) -> Res<Vec<String>> {
+    let doc = toml::from_str::<Tv>(text).ok();
+    node_requests_meta(canon, disp, text, doc.as_ref()).map(|(v, _)| v)
+}
+fn node_requests_meta(
+    canon: &Path,
+    disp: &Path,
+    text: &str,
+    doc: Option<&Tv>,
+) -> Res<(Vec<String>, bool)> {
     let mut out = Vec::new();
     if !is_toml(canon) {
         if disp.file_name().and_then(OsStr::to_str) == Some(".tool-versions") {
@@ -478,8 +513,8 @@ fn node_requests_meta(canon: &Path, disp: &Path, text: &str) -> Res<(Vec<String>
         }
         return Ok((out, false));
     }
-    let bad = || unverified(tf1("mise.err.parse_file", "path", &d(disp)));
-    let val: Tv = toml::from_str(text).map_err(|_| bad())?;
+    let bad = || err(tf1("mise.err.parse_file", "path", &d(disp)));
+    let val = doc.ok_or_else(bad)?;
     let Some(tools) = val.get("tools").and_then(Tv::as_table) else {
         return Ok((out, false));
     };
