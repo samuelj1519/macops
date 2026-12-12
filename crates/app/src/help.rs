@@ -47,9 +47,6 @@ pub(crate) fn stamped() -> Command {
     fix_help(cmd, col, false)
 }
 fn localize_cmd(mut cmd: Command, parents: &[String], root: bool) -> Command {
-    if !i18n::is_zh() {
-        return cmd;
-    }
     let mut path = parents.to_vec();
     let key = if root {
         "cli.cmd.mo".to_owned()
@@ -60,17 +57,19 @@ fn localize_cmd(mut cmd: Command, parents: &[String], root: bool) -> Command {
     if let Some(ab) = i18n::t_dyn(&key) {
         cmd = cmd.about(ab);
     }
-    cmd = cmd.mut_args(|mut a| {
-        if let Some(h) = i18n::t_dyn(&format!("cli.arg.{}", a.get_id().as_str())) {
-            a = a.help(h);
-        }
-        if let Some(vn) = a.get_value_names().and_then(|v| v.first())
-            && let Some(lv) = i18n::t_dyn(&format!("cli.val.{vn}"))
-        {
-            a = a.value_name(lv);
-        }
-        a
-    });
+    if i18n::is_zh() {
+        cmd = cmd.mut_args(|mut a| {
+            if let Some(h) = i18n::t_dyn(&format!("cli.arg.{}", a.get_id().as_str())) {
+                a = a.help(h);
+            }
+            if let Some(vn) = a.get_value_names().and_then(|v| v.first())
+                && let Some(lv) = i18n::t_dyn(&format!("cli.val.{vn}"))
+            {
+                a = a.value_name(lv);
+            }
+            a
+        });
+    }
     cmd.mut_subcommands(|sub| localize_cmd(sub, &path, false))
 }
 fn flag(id: &'static str, s: char, act: ArgAction, h: &'static str) -> Arg {

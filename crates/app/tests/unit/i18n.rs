@@ -80,6 +80,7 @@ fn locale_catalogs_have_identical_keys_and_placeholders() {
     let zh = catalog("zh-CN");
     assert!(!en.is_empty(), "en.toml must not be empty");
     let en_keys: BTreeSet<&str> = en.keys().map(String::as_str).collect();
+    assert!(i18n::compiled_keys().eq(en_keys.iter().copied()));
     let zh_keys: BTreeSet<&str> = zh.keys().map(String::as_str).collect();
     let missing_in_zh: Vec<_> = en_keys.difference(&zh_keys).copied().collect();
     let extra_in_zh: Vec<_> = zh_keys.difference(&en_keys).copied().collect();

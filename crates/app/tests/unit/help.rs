@@ -200,3 +200,35 @@ fn help_subcommand_stops_at_positionals_and_write_notes_stay_visible() {
         );
     });
 }
+
+#[test]
+fn prop_command_descriptions_follow_the_selected_catalog() {
+    let mut paths = Vec::new();
+    walk(&Cli::command(), &mut Vec::new(), &mut paths);
+    let mut rng = crate::prop_tests::property::Rng::from_salt(989);
+    for lang in [Lang::En, Lang::ZhCn] {
+        with_lang(lang, || {
+            let root = crate::help::localized_root();
+            for path in &paths {
+                let mut command = &root;
+                let mut argv = vec!["mo"];
+                for (i, name) in path.iter().enumerate() {
+                    command = command.find_subcommand(name).unwrap();
+                    let names: Vec<_> = command.get_all_aliases().chain([name.as_str()]).collect();
+                    argv.push(rng.pick(&names));
+                    let key = format!("cli.cmd.{}", path[..=i].join("."));
+                    let expected = i18n::t_dyn(&key).unwrap();
+                    assert_eq!(command.get_about().unwrap().to_string(), expected);
+                }
+                argv.push(if rng.bool() { "-h" } else { "--help" });
+                let help = root.clone().try_get_matches_from(&argv).unwrap_err();
+                assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+                assert!(
+                    help.to_string()
+                        .contains(&command.get_about().unwrap().to_string()),
+                    "{argv:?}"
+                );
+            }
+        });
+    }
+}

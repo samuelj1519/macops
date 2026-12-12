@@ -49,19 +49,19 @@ pub(super) fn plain_width(mut rest: &str) -> usize {
 pub(super) fn wrap_notes(notes: &[String], cols: usize, cap: usize) -> Row {
     let mut out = Vec::new();
     for note in notes {
-        for part in wrap_soft(&sanitize(note, false), cols) {
-            if out.len() >= cap {
-                return out;
-            }
-            out.push(part.to_owned());
+        let clean = sanitize(note, false);
+        out.extend(
+            wrap_soft(&clean, cols)
+                .take(cap - out.len())
+                .map(str::to_owned),
+        );
+        if out.len() == cap {
+            break;
         }
     }
     out
 }
 fn prefix_len(text: &str, cols: usize) -> usize {
-    if width(text) <= cols {
-        return text.len();
-    }
     let (mut rem, mut len) = (cols, 0);
     for g in text.graphemes(true) {
         let gw = UnicodeWidthStr::width(g);
@@ -104,7 +104,7 @@ pub(crate) fn soft_wrap_len(text: &str, cols: usize) -> usize {
         .unwrap_or(end)
 }
 pub(crate) fn fit(text: &str, cols: usize) -> String {
-    if width(text) <= cols {
+    if prefix_len(text, cols) == text.len() {
         text.into()
     } else if cols == 0 {
         String::new()
@@ -113,8 +113,11 @@ pub(crate) fn fit(text: &str, cols: usize) -> String {
     }
 }
 pub(crate) fn fit_middle(text: &str, cols: usize) -> String {
-    if width(text) <= cols || cols < 3 {
+    if cols < 3 {
         return fit(text, cols);
+    }
+    if prefix_len(text, cols) == text.len() {
+        return text.into();
     }
     let (budget, cap, mut tw, mut start) = (cols - 1, (cols - 1) / 2, 0, text.len());
     for (idx, g) in text.grapheme_indices(true).rev() {
@@ -206,16 +209,14 @@ pub(super) fn field_table(fields: &[(&str, String)], lim: usize) -> String {
         .collect();
     wrapped_table(&["", ""], &rows, lim, &[8, 12], false)
 }
-pub(super) fn wrap_soft(mut rest: &str, room: usize) -> Vec<&str> {
-    let mut parts = Vec::new();
-    loop {
-        let (part, tail) = rest.split_at(soft_wrap_len(rest, room));
-        parts.push(part);
-        if tail.is_empty() || part.is_empty() {
-            return parts;
-        }
-        rest = tail;
-    }
+pub(super) fn wrap_soft(text: &str, room: usize) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let line = rest.take()?;
+        let (part, tail) = line.split_at(soft_wrap_len(line, room));
+        rest = (!tail.is_empty() && !part.is_empty()).then_some(tail);
+        Some(part)
+    })
 }
 pub(crate) fn wrapped_table(h: Hdr<'_>, rs: &[Row], lim: usize, min: &[usize], hd: bool) -> String {
     if rs.is_empty() {
@@ -235,12 +236,8 @@ pub(crate) fn wrapped_table(h: Hdr<'_>, rs: &[Row], lim: usize, min: &[usize], h
             }
             for (name, val) in h.iter().zip(row) {
                 let lead = format!("{name}{}  ", " ".repeat(lab - width(name)));
-                let ps = if room < 8 {
-                    vec![val.as_str()]
-                } else {
-                    wrap_soft(val, room)
-                };
-                for (pos, part) in ps.into_iter().enumerate() {
+                let budget = if room < 8 { usize::MAX } else { room };
+                for (pos, part) in wrap_soft(val, budget).enumerate() {
                     let pre = [hang.as_str(), lead.as_str()][usize::from(pos == 0)];
                     let _ = writeln!(out, "{pre}{part}");
                 }

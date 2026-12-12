@@ -273,3 +273,29 @@ fn prop_aligned_members_hoists_root_and_aligns_within_budget() {
         }
     }
 }
+
+#[test]
+fn prop_soft_wrap_is_lossless_and_stops_at_the_requested_page() {
+    crate::prop_tests::property::check_prop(
+        "visible rows agree with the whole transcript",
+        986,
+        120,
+        |r| {
+            (
+                r.string_from(&['a', ' ', '/', '中', '\u{301}', '🐾', '_'], 100),
+                (r.range(20), r.range(12)),
+            )
+        },
+        |(line, (width, cap))| {
+            let cols = width + 1;
+            let chunks: Vec<_> = wrap_soft(line, cols).collect();
+            let page = wrap_notes(std::slice::from_ref(line), cols, *cap);
+            if chunks.concat() != *line || page != chunks[..chunks.len().min(*cap)] {
+                return Err(format!("{chunks:?} vs {page:?}"));
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(wrap_soft("中", 1).collect::<Vec<_>>(), ["中"]);
+    assert!(width("中") > 1);
+}

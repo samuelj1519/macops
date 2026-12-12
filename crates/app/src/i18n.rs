@@ -122,6 +122,10 @@ pub(crate) fn config_path() -> Option<PathBuf> {
         .filter(|h| !h.is_empty())
         .map(|h| PathBuf::from(h).join(".config/macops/config.toml"))
 }
+#[cfg(test)]
+pub(crate) fn compiled_keys() -> impl Iterator<Item = &'static str> {
+    CATALOG.iter().map(|(k, _)| *k)
+}
 fn lookup(key: &str, lang: Lang) -> Option<&'static str> {
     let i = CATALOG.binary_search_by(|(k, _)| k.cmp(&key)).ok()?;
     Some(CATALOG[i].1[lang as usize])

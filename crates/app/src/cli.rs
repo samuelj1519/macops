@@ -21,7 +21,6 @@ pub(crate) struct Sub<T: Subcommand> {
     #[command(subcommand)]
     pub(crate) c: Option<T>,
 }
-/// Manage local apps, terminal agents, skills, plugins, and config
 #[derive(Debug, Parser)]
 #[command(name = "macops", bin_name = "mo", version)]
 pub(crate) struct Cli {
@@ -56,21 +55,13 @@ pub(crate) struct Cli {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum Section {
-    /// Inspect and manage local CLI apps and runtimes
     App(Sub<AppCommand>),
-    /// Inspect and manage terminal agents and Claude Code
     Agent(Sub<AgentCommand>),
-    /// Inspect and manage individual skills
     Skill(Sub<SkillCommand>),
-    /// Inspect and manage skill packs by source
     Pack(Sub<PackCommand>),
-    /// Inspect and manage Claude Code and Codex plugins
     Plugin(Sub<PluginCommand>),
-    /// Register, refresh, and remove plugin marketplaces
     Market(Sub<MarketCommand>),
-    /// Inspect and manage chezmoi-managed files by home path
     Config(Sub<ConfigCommand>),
-    /// Show or save display language (en or zh)
     Lang {
         #[arg(value_name = "LANG", help = "Language to save (en or zh)")]
         value: Option<String>,
@@ -131,7 +122,6 @@ pub(crate) enum SkillMode {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum SkillCommand {
-    /// List installed skills
     #[command(visible_alias = "ls")]
     List {
         #[command(flatten)]
@@ -139,9 +129,7 @@ pub(crate) enum SkillCommand {
         #[arg(long, value_enum, value_name = "MODE")]
         mode: Option<SkillMode>,
     },
-    /// Show details, host status, and config paths for a skill
     Show(TargetArgs),
-    /// Install a single skill from a source
     #[command(visible_alias = "add")]
     Install {
         #[command(flatten)]
@@ -149,10 +137,8 @@ pub(crate) enum SkillCommand {
         #[arg(long, value_name = "SOURCE")]
         source: Option<String>,
     },
-    /// Upgrade a skill installed via gh-skill
     #[command(visible_alias = "update")]
     Upgrade(PreviewTarget),
-    /// Uninstall a skill installed via skills
     #[command(visible_aliases = ["rm", "remove"])]
     Uninstall {
         #[command(flatten)]
@@ -160,7 +146,6 @@ pub(crate) enum SkillCommand {
         #[arg(long)]
         all_agents: bool,
     },
-    /// Check and clean dangling skill symlinks
     Doctor {
         #[arg(long)]
         fix: bool,
@@ -193,12 +178,9 @@ pub(crate) struct PackPreview {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum PackCommand {
-    /// List installed skill packs
     #[command(visible_alias = "ls")]
     List(PackTarget),
-    /// Show details and members for a skill pack
     Show(PackTarget),
-    /// List available members in a pack source
     Catalog {
         #[arg(value_name = "SOURCE")]
         source: String,
@@ -207,7 +189,6 @@ pub(crate) enum PackCommand {
         #[arg(long, value_name = "SCOPE", default_value = "user")]
         scope: String,
     },
-    /// Install a skill pack or selected members
     #[command(visible_alias = "add")]
     Install {
         #[command(flatten)]
@@ -217,10 +198,8 @@ pub(crate) enum PackCommand {
         #[arg(long)]
         all_members: bool,
     },
-    /// Upgrade installed members of a skill pack
     #[command(visible_alias = "update")]
     Upgrade(PackPreview),
-    /// Uninstall installed members of a skill pack
     #[command(visible_aliases = ["rm", "remove"])]
     Uninstall {
         #[command(flatten)]
@@ -228,7 +207,6 @@ pub(crate) enum PackCommand {
         #[arg(long, conflicts_with = "host")]
         all_agents: bool,
     },
-    /// Run native Vercel Skills CLI (may affect multiple host directories)
     Native {
         #[arg(long, global = true, help = PREVIEW)]
         preview: bool,
@@ -238,7 +216,6 @@ pub(crate) enum PackCommand {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum NativePack {
-    /// Install skills from a source
     Add {
         #[arg(value_name = "SOURCE")]
         source: Option<String>,
@@ -247,7 +224,6 @@ pub(crate) enum NativePack {
         #[command(flatten)]
         options: NativePackOptions,
     },
-    /// Upgrade installed skills
     Update {
         #[arg(long, value_name = "SOURCE")]
         source: Option<String>,
@@ -258,7 +234,6 @@ pub(crate) enum NativePack {
         #[arg(long)]
         yes: bool,
     },
-    /// Remove installed skills
     #[command(visible_alias = "rm")]
     Remove {
         #[arg(value_name = "TARGET")]
@@ -278,17 +253,12 @@ pub(crate) struct NativePackOptions {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum AppCommand {
-    /// List local apps across managers and mise Node requests
     #[command(visible_alias = "ls")]
     List(TargetArgs),
-    /// Show details for an app or mise Node request
     Show(TargetArgs),
-    /// Pin the selected app to an exact version
     Pin(PreviewTarget),
-    /// Install a package that is not yet installed
     #[command(visible_alias = "add")]
     Install(PreviewTarget),
-    /// Upgrade an installed package
     #[command(visible_alias = "update")]
     Upgrade {
         #[arg(long, help = "Upgrade pnpm package to latest")]
@@ -296,9 +266,7 @@ pub(crate) enum AppCommand {
         #[command(flatten)]
         write: PreviewTarget,
     },
-    /// Remove a configured mise request while keeping installed versions
     Unuse(PreviewTarget),
-    /// Remove an installed package or version
     #[command(visible_aliases = ["rm", "remove"])]
     Uninstall(PreviewTarget),
 }
@@ -311,18 +279,13 @@ pub(crate) struct NamedSel {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum AgentCommand {
-    /// List local terminal agents and versions
     #[command(visible_alias = "ls")]
     List,
-    /// Show details for a terminal agent
     Show(NamedSel),
-    /// Upgrade the selected terminal agent per global config
     #[command(visible_alias = "update")]
     Upgrade(PreviewTarget),
-    /// Uninstall one installed version of the selected terminal agent
     #[command(visible_aliases = ["rm", "remove"])]
     Uninstall(PreviewTarget),
-    /// Pin the selected terminal agent to an exact version
     Pin(PreviewTarget),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -359,7 +322,6 @@ pub(crate) struct ClaudePluginWrite {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum PluginCommand {
-    /// List installed plugins across Claude Code and Codex
     #[command(visible_alias = "ls")]
     List {
         #[arg(long, value_enum, value_name = "HOST")]
@@ -369,20 +331,14 @@ pub(crate) enum PluginCommand {
         #[arg(long, value_name = "DIR", help = CX_SC)]
         scope: Option<String>,
     },
-    /// Show details for a plugin
     Show(PluginTarget),
-    /// Install a plugin
     #[command(visible_alias = "add")]
     Install(PluginWrite),
-    /// Upgrade a Claude Code plugin
     #[command(visible_alias = "update")]
     Upgrade(ClaudePluginWrite),
-    /// Uninstall a plugin
     #[command(visible_aliases = ["rm", "remove"])]
     Uninstall(PluginWrite),
-    /// Enable a Claude Code plugin
     Enable(ClaudePluginWrite),
-    /// Disable a Claude Code plugin
     Disable(ClaudePluginWrite),
 }
 #[derive(Debug, Args)]
@@ -396,7 +352,6 @@ pub(crate) struct MarketScope {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum MarketCommand {
-    /// List registered plugin marketplaces across Claude Code and Codex
     #[command(visible_alias = "ls")]
     List {
         #[arg(long, value_enum, value_name = "HOST")]
@@ -404,21 +359,18 @@ pub(crate) enum MarketCommand {
         #[arg(long, value_name = "DIR", help = CX_SC)]
         scope: Option<String>,
     },
-    /// Register a plugin marketplace
     Add {
         #[arg(value_name = "SOURCE")]
         source: String,
         #[command(flatten)]
         target: MarketScope,
     },
-    /// Refresh a registered marketplace
     Refresh {
         #[arg(value_name = "MARKETPLACE")]
         name: String,
         #[command(flatten)]
         target: MarketScope,
     },
-    /// Remove a registered marketplace
     #[command(visible_alias = "rm")]
     Remove {
         #[arg(value_name = "MARKETPLACE")]
@@ -441,27 +393,19 @@ pub(crate) struct PathWrite {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
-    /// List managed home paths and current drift
     #[command(visible_alias = "ls")]
     List,
-    /// Show details and diff for a managed home path
     Show(PathArg),
-    /// Show diff between local file and managed source
     Diff(PathArg),
-    /// Edit a managed file via `chezmoi edit`
     Edit(PathWrite),
-    /// Apply a single managed config file
     Apply {
         #[arg(long, help = PREVIEW)]
         preview: bool,
         #[arg(value_name = "HOME_PATH", required = true)]
         path: Option<String>,
     },
-    /// Re-add local changes back to chezmoi source
     #[command(name = "re-add")]
     ReAdd(PathWrite),
-    /// Add a home path to chezmoi management
     Add(PathWrite),
-    /// Stop managing a path in chezmoi (`forget`)
     Forget(PathWrite),
 }
