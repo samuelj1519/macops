@@ -1489,3 +1489,58 @@ esac
         },
     );
 }
+
+#[test]
+fn prop_directory_readd_tracks_any_renamed_member_and_scope() {
+    property::check_prop(
+        "re-add directory",
+        1018,
+        6,
+        |r| (r.range(20), r.range(1000)),
+        |(idx, payload)| {
+            let env = TestEnv::new("readd-dir");
+            let file = format!("f{idx:02}.txt");
+            let dest = env.write("dest", env.home.to_str().unwrap());
+            let log = env.root.join("log");
+            for i in 0..20 {
+                let body = format!("{i}={payload}");
+                env.write(&format!("home/.dir/f{i:02}.txt"), &body);
+                env.write(&format!("home/src/dot_dir/f{i:02}.txt"), &body);
+            }
+            env.write_exec("bin/chezmoi", &R3_CHEZMOI_SH.replace("f00.txt", &file));
+            let run = |json: bool| {
+                let mut cmd = env.mo();
+                cmd.env("R3_DEST_FILE", &dest)
+                    .env("R3_CALL_LOG", &log)
+                    .args(["config", "re-add", "~/.dir"]);
+                if json {
+                    cmd.arg("--json");
+                }
+                cmd.output().unwrap()
+            };
+            let pv = run(true);
+            let doc: serde_json::Value =
+                serde_json::from_slice(&pv.stdout).map_err(|_| text(&pv))?;
+            let changed = env.home.join(format!("src/dot_dir/executable_{file}"));
+            if !pv.status.success()
+                || !doc["impact"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("directory"))
+                || changed.exists()
+            {
+                return Err(text(&pv));
+            }
+            fs::write(&log, "").unwrap();
+            let out = run(false);
+            let calls = fs::read_to_string(&log).unwrap();
+            if !out.status.success()
+                || !stdout(&out).contains("· change observed ·")
+                || !changed.is_file()
+                || calls.lines().count() > 22
+            {
+                return Err(format!("{}\n{calls}", text(&out)));
+            }
+            Ok(())
+        },
+    );
+}

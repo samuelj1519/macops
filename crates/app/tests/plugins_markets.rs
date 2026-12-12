@@ -2745,3 +2745,173 @@ fn prop_claude_detail_keeps_original_settings_after_fallback() {
         },
     );
 }
+
+#[test]
+fn prop_market_preview_tracks_removed_environment_and_native_action() {
+    check_prop(
+        "preview removed variables",
+        1019,
+        8,
+        |r| (r.range(32), r.range(10000)),
+        |(mask, n)| {
+            let env = TestEnv::new("market-env");
+            env.write("home/.codex/config.toml", "");
+            let keys = [
+                "GIT_DIR",
+                "GIT_COMMON_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_PREFIX",
+            ];
+            let name = format!("repo{n}");
+            env.write("home/markets", &json!({"marketplaces":[{"name":name,"marketplaceSource":{"sourceType":"git","source":"owner/old"}}]}).to_string());
+            env.write("home/rows", r#"{"installed":[],"available":[]}"#);
+            env.write_exec(
+                "bin/codex",
+                &CODEX_LAST_QUERY.replace(
+                    "echo \"$*\" >> writes",
+                    "env > observed; echo \"$*\" >> writes",
+                ),
+            );
+            let run = |lang: Option<&str>| {
+                let mut cmd = env.mo();
+                for (i, k) in keys.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        cmd.env(k, "fixture");
+                    }
+                }
+                cmd.args(["market", "remove", &name, "--host", "codex"]);
+                if let Some(lang) = lang {
+                    cmd.args(["--lang", lang, "--json"]);
+                }
+                cmd.output().unwrap()
+            };
+            let en = plugin_json(&run(Some("en")))?;
+            let zh = plugin_json(&run(Some("zh")))?;
+            let diff = &en["env_diff"];
+            if en["action"].as_str().is_none()
+                || en["action"] != zh["action"]
+                || zh["env_diff"] != *diff
+                || env.home.join("writes").exists()
+                || keys
+                    .iter()
+                    .enumerate()
+                    .any(|(i, k)| diff.get(*k) != (mask & (1 << i) != 0).then_some(&Value::Null))
+            {
+                return Err(format!("{en}, {zh}"));
+            }
+            let out = run(None);
+            let actual = fs::read_to_string(env.home.join("observed")).map_err(|_| text(&out))?;
+            if keys.iter().any(|k| actual.contains(&format!("{k}="))) {
+                return Err(actual);
+            }
+            plugin_dispatch(
+                &out,
+                &env.home.join("writes"),
+                5,
+                Some(&format!("plugin marketplace remove {name}\n")),
+            )
+        },
+    );
+}
+
+#[test]
+fn prop_partial_host_list_keeps_local_codex_rows_and_diagnostics() {
+    check_prop(
+        "local and aggregate hosts",
+        1020,
+        8,
+        |r| (r.range(2048), r.bool()),
+        |(n, enabled)| {
+            let env = TestEnv::new("agg");
+            let id = format!("demo{n}@fixture");
+            env.write(
+                "home/.codex/config.toml",
+                &format!("[plugins.'{id}']\nenabled={enabled}\n"),
+            );
+            env.write(
+                &format!("home/.codex/plugins/cache/fixture/demo{n}/1.0.0/plugin.json"),
+                "{}",
+            );
+            env.write(
+                "home/.claude/plugins/installed_plugins.json",
+                &format!("{{broken{n}"),
+            );
+            let one = env.run(&["plugin", "list", "--host", "codex", "--json"]);
+            let all = env.run(&["plugin", "list", "--json"]);
+            if !plugin_json(&one)?.to_string().contains(&id)
+                || !plugin_json(&all)?.to_string().contains(&id)
+                || all.stderr.is_empty()
+            {
+                return Err(format!("host: {}, all: {}", text(&one), text(&all)));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_claude_market_scratch_lives_through_each_native_command() {
+    check_prop(
+        "market working directory",
+        1021,
+        5,
+        |r| (r.range(1000), r.range(3)),
+        |(n, repeats)| {
+            let env = TestEnv::new("live-scratch");
+            let name = format!("fresh{n}");
+            let root = env.root.join(format!("market copy {n}"));
+            fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+            env.write(
+                "home/.claude/plugins/installed_plugins.json",
+                r#"{"plugins":{}}"#,
+            );
+            env.write("home/.claude/plugins/known_marketplaces.json", "{}");
+            env.write(
+                "home/registered",
+                &json!({&name:{"source":{"source":"path","path":root},"installLocation":root}})
+                    .to_string(),
+            );
+            let (data, cfg, _, _) = seed_fake_mise_claude(&env);
+            fs::write(
+                data.join("installs/aqua-anthropics-claude-code/2.1.332/claude"),
+                r#"#!/bin/sh
+set -eu
+test -d "$PWD"
+pwd -P >> "$HOME/commands"
+km="$HOME/.claude/plugins/known_marketplaces.json"
+case "$*" in
+    *"marketplace add"*) cat "$HOME/registered" > "$km";;
+    *"marketplace remove"*) echo '{}' > "$km";;
+esac
+"#,
+            )
+            .unwrap();
+            let run = |verb: &str, target: &str, preview: bool| {
+                let mut cmd = env.mo();
+                cmd.env("MISE_DATA_DIR", &data)
+                    .env("MISE_CONFIG_DIR", &cfg)
+                    .args(["market", verb, target, "--host", "claude"]);
+                if preview {
+                    cmd.arg("--preview");
+                }
+                cmd.output().unwrap()
+            };
+            let log = env.home.join("commands");
+            let commands = std::iter::once(("add", root.to_str().unwrap()))
+                .chain(std::iter::repeat_n(("refresh", name.as_str()), repeats + 1))
+                .chain([("remove", name.as_str())]);
+            for (i, (verb, target)) in commands.enumerate() {
+                for preview in [true, false] {
+                    let out = run(verb, target, preview);
+                    let actual = fs::read_to_string(&log).unwrap_or_default();
+                    if !out.status.success() || actual.lines().count() != i + usize::from(!preview)
+                    {
+                        return Err(format!("{} {actual}", text(&out)));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}

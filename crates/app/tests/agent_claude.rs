@@ -614,3 +614,76 @@ fn prop_ambiguous_registration_lists_each_candidate_and_preserves_exact_id() {
         },
     );
 }
+
+#[test]
+fn prop_path_only_agent_and_json_queries_need_no_claude_declaration() {
+    property::check_prop(
+        "launcher-only discovery and machine output",
+        1022,
+        6,
+        |r| (r.range(10000), r.bool()),
+        |(n, zh)| {
+            let env = TestEnv::new("launcher");
+            env.write("home/.claude/settings.json", "{}");
+            env.write_exec("bin/mise", "#!/bin/sh\necho '[]'\n");
+            let dir = format!("custom {n}");
+            let launch = env.write_exec(&format!("{dir}/zcode"), "#!/bin/sh\nexit 88\n");
+            let member = format!("demo{n}");
+            env.write_exec(
+                "bin/skills",
+                &format!("#!/bin/sh\nprintf '│    Available Skills\\n│    {member}\\n└\\n'\n"),
+            );
+            let run = |args: &[&str]| {
+                env.mo()
+                    .env(
+                        "PATH",
+                        format!(
+                            "{}:{}:/usr/bin:/bin",
+                            launch.parent().unwrap().display(),
+                            env.bin.display()
+                        ),
+                    )
+                    .env("MO_LANG", if *zh { "zh" } else { "en" })
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            for args in [vec!["agent", "list"], vec!["agent", "show", "zcode"]] {
+                let out = run(&args);
+                if !out.status.success()
+                    || !stdout(&out).contains("ZCode")
+                    || stdout(&out).contains("Claude Code")
+                {
+                    return Err(text(&out));
+                }
+            }
+            for (args, expected) in [
+                (vec!["agent", "list", "--json"], "ZCode"),
+                (
+                    vec!["agent", "show", "zcode", "--json"],
+                    launch.to_str().unwrap(),
+                ),
+                (
+                    vec!["app", "show", "claude", "--json"],
+                    "aqua:anthropics/claude-code",
+                ),
+                (
+                    vec!["skill", "doctor", "--fix", "--json"],
+                    "skill_doctor_fix",
+                ),
+                (
+                    vec!["pack", "catalog", "owner/pack", "--json"],
+                    member.as_str(),
+                ),
+            ] {
+                let out = run(&args);
+                let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+                    .map_err(|_| format!("{args:?} {}", text(&out)))?;
+                if !out.status.success() || !doc.to_string().contains(expected) {
+                    return Err(format!("{args:?} {}", text(&out)));
+                }
+            }
+            Ok(())
+        },
+    );
+}

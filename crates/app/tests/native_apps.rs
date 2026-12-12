@@ -1638,3 +1638,240 @@ esac
         },
     );
 }
+
+const MISE_DENY_ON_WRITE: &str = r#"#!/bin/sh
+case "$*" in
+ *"config ls --json"*) printf '[{"path":"%s/mise/config.toml","tools":["node"],"override":false}]\n' "$XDG_CONFIG_HOME";;
+ *" ls "*) echo '[]';;
+ *) [ "$1" = --cd ] && [ "$2" = "$PWD" ] || exit 97
+    shift 2; echo "$*" >> "$HOME/writes"; chmod "$MODE" "$DENIED";;
+esac
+"#;
+
+#[test]
+fn prop_mise_unreadable_installations_block_fallback_and_require_readback() {
+    for (tool, depth, mode) in [
+        ("node", 0, 0o111),
+        ("node", 0, 0),
+        ("codex", 0, 0),
+        ("codex", 1, 0),
+        ("codex", 2, 0),
+    ] {
+        check_prop(
+            &format!("unreadable {tool} depth={depth} mode={mode:o}"),
+            0xD107,
+            3,
+            |r| (r.range(100), r.range(1000)),
+            |&(minor, patch)| {
+                let env = TestEnv::new("mise-permissions");
+                let (brew, _, marker, base) = seed_brew_and_node_stubs(&env);
+                let version = format!("22.{minor}.{patch}");
+                seed_formula(&brew, "homebrew/core", tool, &version);
+                let node = tool == "node";
+                let (name, dir, verb) = if node {
+                    ("node", "node", "uninstall")
+                } else {
+                    ("aqua:openai/codex", "aqua-openai-codex", "upgrade")
+                };
+                let parent = format!("xdg/data/mise/installs/{dir}");
+                let file = env.write_exec(
+                    &format!("{parent}/{version}/bin/{tool}"),
+                    "#!/bin/sh\nexit 90\n",
+                );
+                let root = env.root.join(&parent);
+                let denied = &[
+                    root.clone(),
+                    root.join(&version),
+                    root.join(&version).join("bin"),
+                ][depth];
+                let writes = env.home.join("writes");
+                env.write("xdg/config/mise/config.toml", "[tools]\nnode='22'\n");
+                env.write_exec("bin/mise", MISE_DENY_ON_WRITE);
+                let run = |args: &[&str]| {
+                    let out = env
+                        .mo()
+                        .env("PATH", format!("{}:{base}", env.bin.display()))
+                        .env("MODE", format!("{mode:o}"))
+                        .env("DENIED", denied)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    fs::set_permissions(denied, fs::Permissions::from_mode(0o700)).unwrap();
+                    out
+                };
+                let args = ["app", verb, "--id", tool];
+                let ambiguous = run(&args);
+                fs::set_permissions(denied, fs::Permissions::from_mode(mode)).unwrap();
+                let refused = run(&args);
+                if ambiguous.status.code() != Some(3)
+                    || refused.status.code() != Some(4)
+                    || marker.exists()
+                    || writes.exists()
+                {
+                    return Err(format!("before launch: {ambiguous:?} {refused:?}"));
+                }
+                let id = format!("{name}@{version}");
+                let native = if node {
+                    format!("uninstall {id}")
+                } else {
+                    format!("--no-config uninstall {id}")
+                };
+                let mut expected = String::new();
+                // Search-only permissions still allow a direct stat of the exact Node version.
+                let visible = mode == 0o111;
+                for domain in ["app", "agent"].into_iter().take(if node { 1 } else { 2 }) {
+                    let out = run(&[domain, "uninstall", "--manager", "mise", "--id", &id]);
+                    let log = fs::read_to_string(&writes).unwrap_or_default();
+                    expected.push_str(&native);
+                    expected.push('\n');
+                    let msg = text(&out);
+                    if out.status.code() != Some(if visible { 0 } else { 5 })
+                        || msg.contains("Installation still present") != visible
+                        || log != expected
+                        || marker.exists()
+                        || !file.exists()
+                        || [
+                            "Installation removed",
+                            "change observed · none",
+                            "No write executed",
+                        ]
+                        .iter()
+                        .any(|s| msg.contains(s))
+                    {
+                        return Err(format!("after {domain} write: {out:?} {log:?}"));
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+}
+
+#[test]
+fn prop_missing_native_program_is_distinct_from_plan_refusal() {
+    check_prop(
+        "missing program vs duplicate declarations",
+        0xD422,
+        6,
+        |r| (r.range(30), (r.range(100), r.bool())),
+        |&(n, (patch, js))| {
+            let env = TestEnv::new("missing-native");
+            let major = 10 + n;
+            let version = format!("{major}.1.{patch}");
+            let codex = format!("aqua:openai/codex@{version}");
+            let node = format!("node@{version}");
+            let pkg = format!("example-{patch}");
+            let target = env.write_exec(
+                &format!("xdg/data/mise/installs/aqua-openai-codex/{version}/bin/codex"),
+                "#!/bin/sh\nexit 90\n",
+            );
+            let installed = env.write(&format!("xdg/data/mise/installs/node/{version}/.keep"), "");
+            for args in [
+                vec![
+                    "app",
+                    "install",
+                    "--manager",
+                    "npm",
+                    "--scope",
+                    "global",
+                    "--id",
+                    &pkg,
+                ],
+                vec!["app", "uninstall", "--manager", "mise", "--id", &node],
+                vec!["agent", "uninstall", "--id", &codex],
+                vec!["app", "uninstall", "--manager", "mise", "--id", &codex],
+            ] {
+                let out = env.mo().env("PATH", &env.bin).args(&args).output().unwrap();
+                if out.status.code() != Some(6) || !target.exists() || !installed.exists() {
+                    return Err(format!("missing tool {args:?} {out:?}"));
+                }
+            }
+            let alias = if js { "nodejs" } else { "'core:node'" };
+            let contents = format!("[tools]\nnode='{major}'\n{alias}='{}'\n", major + 1);
+            let config = env.write("work/mise.toml", &contents);
+            env.write_exec("bin/mise",r#"#!/bin/sh
+case "$*" in
+ *"config ls --json"*) printf '[{"path":"%s/mise.toml","tools":["node"],"override":false}]\n' "$PWD";;
+ *" ls "*) echo '[]';;
+ *) echo "$*" >> "$HOME/writes";;
+esac
+"#);
+            let out = env.run(&[
+                "app",
+                "unuse",
+                "--manager",
+                "mise",
+                "--scope",
+                "project",
+                "--id",
+                &format!("node@{major}"),
+            ]);
+            if out.status.code() != Some(4)
+                || !text(&out).contains("Removing config requests is not supported")
+                || env.home.join("writes").exists()
+                || fs::read_to_string(config).unwrap_or_default() != contents
+            {
+                return Err(format!("plan refusal {out:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_global_unuse_never_requires_or_targets_a_project() {
+    check_prop(
+        "global request without a caller",
+        0xD020,
+        6,
+        |r| (r.range(30), r.range(100)),
+        |&(n, patch)| {
+            let env = TestEnv::new("unuse-global");
+            let (_, writes) = seed_fake_mise_node_and_codex(&env);
+            let version = format!("{}.{patch}.0", 10 + n);
+            let id = format!("node@{version}");
+            let contents = format!("[tools]\nnode='{version}'\n");
+            let global = env.write("xdg/config/mise/config.toml", &contents);
+            let project = env.write("work/mise.toml", &contents);
+            let args = [
+                "app",
+                "unuse",
+                "--manager",
+                "mise",
+                "--id",
+                &id,
+                "--scope",
+                "global",
+                "--preview",
+                "--json",
+            ];
+            for prefix in [vec![], vec!["--caller-dir=-"]] {
+                let out = env.mo().args(&prefix).args(args).output().unwrap();
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                let cwd = doc["cwd"].as_str().ok_or_else(|| text(&out))?;
+                let expected = serde_json::json!([
+                    "mise",
+                    "--cd",
+                    cwd,
+                    "unuse",
+                    "--no-prune",
+                    "--path",
+                    global,
+                    id
+                ]);
+                if !out.status.success()
+                    || doc["argv"] != expected
+                    || !Path::new(cwd).starts_with(&env.tmp)
+                    || writes.exists()
+                    || [&global, &project]
+                        .iter()
+                        .any(|p| fs::read_to_string(p).unwrap_or_default() != contents)
+                {
+                    return Err(format!("preview {prefix:?} {out:?}"));
+                }
+            }
+            Ok(())
+        },
+    );
+}
