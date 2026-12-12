@@ -37,9 +37,9 @@ The repository uses [`justfile`](../../justfile) as the shared entrypoint for de
 | `just native` | Run local real-host and PTY acceptance tests marked `#[ignore = "native"]`. |
 | `just release` | Build the size-optimized release binary with `--locked`. |
 
-To run a targeted test binary or case, invoke Cargo directly (for example, `cargo test --workspace --locked --lib -- prop_` or `cargo test --workspace --locked --test cli -- help_`). The GitHub Actions `audit` job also verifies that every workspace member inherits `[lints] workspace = true`.
+To run a targeted test binary or case, invoke Cargo directly (for example, `cargo test --workspace --all-targets --locked --offline -- prop_` or `cargo test --workspace --locked --test cli -- help_`). The GitHub Actions `audit` job also verifies that every workspace member inherits `[lints] workspace = true`.
 
-Runtime localization lives in `crates/app/src/i18n.rs` with embedded catalogs `crates/app/locales/{en,zh-CN}.toml` (English default; `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, or `mo lang <en|zh>`). `crates/app/tests/unit/i18n.rs` verifies that English and Simplified Chinese catalogs have identical key sets and placeholders, that language precedence resolves accurately, and that every static key referenced in source exists in `en.toml`.
+The build checks both TOML catalogs and embeds the sorted rows. Runtime localization lives in `crates/app/src/i18n.rs` with embedded catalogs `crates/app/locales/{en,zh-CN}.toml` (English default; `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, or `mo lang <en|zh>`). `crates/app/tests/unit/i18n.rs` verifies that English and Simplified Chinese catalogs have identical key sets and placeholders, that language precedence resolves accurately, and that every static key referenced in source exists in `en.toml`.
 
 Standard tests are fully deterministic, offline, and independent of host tool versions. `native` tests probe local `chezmoi`, `mise`, `brew`, and terminal capabilities dynamically, recording `not_run` when prerequisites are absent. Place run logs and build outputs in Git-excluded `artifacts/` or `target/`; keep `artifacts/` only during review.
 

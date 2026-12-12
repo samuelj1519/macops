@@ -40,7 +40,7 @@ The following 7 decisions are approved and enforced as current rules:
 3. **All write-safety red lines preserved**: Single-file `chezmoi apply`, unique object keys, no flag injection, pre-write preview with native TTY handoff, no default `--no-tty` / `--yes` / `--force`, no access to `~/.local/state/macops`, Claude never scans `~/.agents`, never read `~/.cursor`, separate `unuse` and `uninstall`, and unified exit codes.
 4. **Narrowed scope**: `skill/invocation.rs` remains a read-only host config path and matrix view folded directly into `mo skill show` (editing goes through `mo config edit` + single-file `apply`); see [Skills and Plugins](../design/skills-and-plugins.md). `recommend` is removed from the CLI and handled by the [dedicated mo Skill](../../skills/mo/SKILL.md).
 5. **Interface and interaction**: Flat seven-domain CLI (`app`, `agent`, `skill`, `pack`, `plugin`, `market`, `config`) plus `lang [en|zh]` with short verb aliases (`ls`/`add`/`update`/`rm`); single official `~/.claude` scope; `/` fuzzy matching; main menu loop (Esc returns from sub-entries, `q` exits at root); action dock with "preview is focus"; pack members hoist common root above aligned columns; verified successful writes auto-return to browse; `--json` and `--format tsv`; non-empty `NO_COLOR` respected.
-6. **Runtime i18n and bilingual docs**: At runtime, `crates/app/src/i18n.rs` loads embedded `crates/app/locales/{en,zh-CN}.toml` with English as default and `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, and `mo lang <en|zh>`, guarded by `crates/app/tests/unit/i18n.rs` for key and placeholder parity. Documentation defaults to English under `docs/` with one-to-one Simplified Chinese mirrors under `docs/zh-CN/`.
+6. **Runtime i18n and bilingual docs**: `crates/app/build.rs` compiles `crates/app/locales/{en,zh-CN}.toml` into a sorted table for `crates/app/src/i18n.rs` with English as default and `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, and `mo lang <en|zh>`, guarded by `crates/app/tests/unit/i18n.rs` for key and placeholder parity. Documentation defaults to English under `docs/` with one-to-one Simplified Chinese mirrors under `docs/zh-CN/`.
 7. **Anti-bloat governance**: Control size under the [Anti-Bloat Budget](#anti-bloat-budget); TLA+ models are frozen (see [Model Freeze and Drift Lessons](invariants-and-proofs.md#model-freeze-and-drift-lessons)); every defect and safety red line is protected by real property or contract tests (see [Defect and Property-Test Mapping](invariants-and-proofs.md#defect-and-property-test-mapping)).
 
 ## Implementation Order
@@ -59,7 +59,7 @@ See [Safety Red-Line Contracts](verification.md#safety-red-line-contracts) and [
 
 | Item | Cap | Enforcement |
 | --- | --- | --- |
-| Production code `crates/app/src` | ≤ 13,000 lines including i18n and all seven domains | Checked automatically by `tools/check_health.py` (`dn health run`) |
+| Production code `crates/app/src` + `crates/app/build.rs` | ≤ 13,000 lines including i18n and all seven domains | Checked automatically by `tools/check_health.py` (`dn health run`) |
 | Single source file | ≤ 600 lines | Enforced by `tools/check_health.py`; split if exceeded |
 | TLA+ models | Frozen | Do not add new models or expand existing ones |
 | `docs/` Markdown (excluding frozen `docs/development/models/`) | < 120 KB per language | Budgeted separately for English and `docs/zh-CN/`; record current contracts only, not step-by-step history |

@@ -2,10 +2,10 @@
 
 # 不变量、模型与属性测试
 
-本页记录形式化模型的现状、模型与代码漂移的教训，以及全部历史缺陷与反例对应的自动化测试。测试要求见[安全红线契约](verification.md#安全红线契约)。
+本页记录形式化模型的现状、模型与代码漂移的教训，以及缺陷回归、反例和证明边界。测试要求见[安全红线契约](verification.md#安全红线契约)。
 
-- 属性测试：[prop.rs](../../../crates/app/tests/unit/prop.rs)、[picker.rs](../../../crates/app/tests/unit/picker.rs)、[presentation.rs](../../../crates/app/tests/unit/presentation.rs)。使用 SplitMix64 `Rng` 与通用 `ddmin` 最小反例收缩器，支持十进制与 `0x` 十六进制 `MO_PROP_SEED` 回放，失败时打印种子与收缩结果。
-- 穷举状态检验：[invariants.rs](../../../crates/app/tests/unit/invariants.rs)。每次 `cargo test` 遍历有限状态空间，检验安全性质、无死锁与终止性，3 个模型共验证 13 项负对照。
+- 属性测试：[prop.rs](../../../crates/app/tests/unit/prop.rs)、[picker.rs](../../../crates/app/tests/unit/picker.rs)、[presentation.rs](../../../crates/app/tests/unit/presentation.rs)。单元和 CLI 测试共用 SplitMix64。用十进制或十六进制 `MO_PROP_SEED` 回放。`check_prop` 最多尝试 2,000 步收缩，不保证全局最小。
+- 穷举状态检验：[invariants.rs](../../../crates/app/tests/unit/invariants.rs)。每次 `cargo test` 遍历有限状态空间，检验安全性质、无死锁与终止性，3 个模型共验证 15 项负对照。
 - 国际化守卫：[i18n.rs](../../../crates/app/tests/unit/i18n.rs)。校验 `crates/app/locales/{en,zh-CN}.toml` 键集合与占位符严格一致、语言优先级解析无误、源码静态键无缺失且反向无死词条。
 - TLA+ 规范：[模型验证记录](../../development/models/README.md)，已冻结，仅供复核参考。
 
@@ -19,14 +19,17 @@ TLA+ 模型已冻结：不新增模型，不扩充现有模型和配置。行为
 | `HostedPack.tla` / `HostedPackModel` | `neighborIntact` 曾恒为 `TRUE`，且未建模多键碰撞。 | 没有负对照的性质不算证明。v0.1.0 已补充 `LeakProfileEnv` 与 `IgnoreLockCollision` 负对照。 |
 | `ConfigFlow.tla` | 声明 `Terminates`，但真实 `chezmoi v2.73.3` 在无终端 `forget` 遇 EOF 时无限循环输出提示。 | 模型对原生工具的假设必须用真实工具实测，模型通过不能代替[真实入口场景](verification.md#真实入口场景)。 |
 | 多入口实现 | 模型描述单一交付流程，旧代码却分散了 3 份 `handoff` 与 9 套浏览循环。 | 先收敛到共用引擎（`dispatch` / `terminal`），再谈一致证明。 |
-| 属性测试 | 曾有 5 个 `prop_*` 不调用 `Rng`，实测 10 项变异全部逃逸。 | v0.1.0 全部升级为真实 `Rng` 生成与 `ddmin` 收缩，10/10 变异逃逸已清零。 |
+| 属性测试 | 曾有 5 个 `prop_*` 不调用 `Rng`，实测 10 项变异全部逃逸。 | 输入需由生成器产生，变异验证只适用于实际检查过的分支。 |
 | 测试迁移 | 早期精简曾误删 `mise/claude.rs` 的全部 `pin` 测试（`A26`）。 | 迁移或删除测试前必须标明受影响行为与替换保护；`A26` 已在 `mise_node.rs` 恢复。 |
 
-仍然成立且持续受属性测试保护的纯逻辑证明：
+## 证明与反例
 
-- `presentation::wrapped_len`：对非空文本和 `cols >= 1`，每步至少推进一个合法 UTF-8 字符边界，因此必然终止、不丢字节且不越宽。
-- `output::sanitize`、`chezmoi::lexical`、`skill::vercel::vercel_name`：输出落在不再被改写的字符集或规范形式内，因此幂等。
-- `dispatch::path_chain`：先校验后缀全部组件为 `Component::Normal`，再逐级核对已存在前缀与叶节点 `nlink == 1`，因此 `..` 无法越过不存在的中间目录。
+- **终止性**。在封闭有限图中，首次到达终态即停止。先拒绝可达的非终态死锁。终态的秩为 0。某个状态的所有后继都有秩后，令其秩等于后继最大秩加一。每步都使自然数严格递减，所以路径必然终止。反过来，每个未标记状态至少还有一个未标记后继，有限图中必有可达环。旧算法会放过同时存在的 `A → A` 和 `A → Done`。另用三步展开穷举 512 张三节点图与 8 种终态集合，独立对照算法。
+- **读回**。假设诊断输出成功且原生命令返回，首次读到确定状态就返回，仅未知时重查一次。两次均未知时，原生成功改为退出 5，原生失败保留原码。旧模型允许首次未知就结束，或两次未知仍报成功。两项负对照分别拦截这两条路径。`dispatch/tests.rs` 用 3 × 3 种观测组合检查实际实现。
+- **对象身份**。单次读取的 `skill::unique_by` 从空表开始。首次遇到键存入唯一记录，第二次改为歧义，此后再遇到仍为歧义。重新读取就要重建索引。仅比较集合会漏掉 Node 相邻请求从 `[24,24]` 变成 `[24]`，读回须比较重数。别名也可能与原生 ID 同名，须先按管理器筛选和匹配精确 ID，再统一选择。
+- **范围**。`dispatch::path_chain` 在遍历现有路径之前检查全部后缀组件，连 `missing/../file` 也会拒绝。启动后的路径替换由原生工具处理。Claude 详情复用回退查询前确定的工作树。若内层仓库消失，重新解析会把子项目状态和父项目路径拼在一起。
+- **输出**。列宽为正时，`wrapped_len` 每步取非空 UTF-8 前缀，剩余字节数严格递减，拼接各段还原原文。单列放不下宽两列的“中”，此时优先保证推进。插值只遍历一次模板，保留参数中的字面量 `{scope}`。
+- **边界**。宿主包和双 Claude 配置是历史抽象。当前约定只管理官方 `~/.claude`，需用独立元数据、原生夹具和 PTY 验证实际二进制。有限模型不能保证外部进程返回。
 
 ## 缺陷与属性测试映射
 
@@ -46,23 +49,23 @@ TLA+ 模型已冻结：不新增模型，不扩充现有模型和配置。行为
 | 编号 | 不变量 | 对应测试 | 状态 |
 | --- | --- | --- | --- |
 | B1.1–B1.3 | JSON 解析深度 ≤ 128、无重复键、严格 RFC 8259 数字与 `\u` 转义（基于 `serde_json` 严格封装） | `prop.rs`：`prop_json_strict_rfc8259_bounded_depth_and_unique_keys` | 已修 |
-| B2.1 | 终端输出中和 C0/C1 控制符、BiDi 与行分隔符，且幂等 | `prop.rs`：`prop_output_sanitize_neutralizes_controls_bidi_linebreaks_and_is_idempotent` | 已修 |
-| B3.1、B4.6 | shell 引号往返保真，空参数不消失 | `prop.rs`：`prop_shell_quote_handles_empty_spaces_metachars_consistently` | 已修 |
+| B2.1 | 终端输出中和 C0/C1 控制符、BiDi 与行分隔符，且幂等 | `prop.rs`：`prop_output_sanitize_neutralizes_controls_c1_bidi_linebreaks_and_is_idempotent` | 已修 |
+| B3.1、B4.6 | shell 引号往返保真，空参数不消失 | `prop.rs`：`prop_util_quote_handles_empty_spaces_metachars_and_roundtrips` | 已修 |
 | B3.2 | 词法归一化保留相对路径前导 `..` 且幂等 | `prop.rs`：`prop_chezmoi_lexical_normalization_preserves_leading_parent_semantics` | 已修 |
-| B3.3–B3.5、A1–A5 | chezmoi 源控制文件、`.tmpl` 大小写、路径换行与配置安全检查 | `prop.rs`：`prop_chezmoi_source_controls_and_status_paths`；`config.rs` | 已修 |
-| B4.1–B4.5 | mise `dynamic_reason`、多版本请求、`resolve` 与 `uninstall_plan` | `prop.rs`：`prop_mise_dynamic_hooks_requests_and_resolve`；`mise_node.rs` | 已修 |
+| B3.3–B3.5、A1–A5 | chezmoi 源控制文件、`.tmpl` 大小写、路径换行与配置安全检查 | `prop.rs`：`prop_chezmoi_path_ok_and_scan_source_invariants`；`config.rs` | 已修 |
+| B4.1–B4.5 | mise `dynamic_reason`、多版本请求、`resolve` 与 `uninstall_plan` | `prop.rs`：`prop_mise_dynamic_reason_catches_all_toml10_forms_and_resolve_rejects_empty_project`, `prop_mise_node_requests_and_uninstall_plan_invariants`；`mise_node.rs` | 已修 |
 | B5.1 | 列表显示的 `--scope` 可原样复用 | `hosted_pack.rs`：`hosted_pack_aliases_exact_scope_and_skill_host_rejection` | 已修 |
-| B6.1–B6.6 | 透传参数拒绝选项注入与控制字符；来源匹配不越界；`vercel_name` 幂等 | `prop.rs`：`prop_flag_injection_and_source_matching_invariants`、`prop_vercel_name_safe_bounded_and_idempotent` | 已修 |
-| B7.1–B7.2 | 插件 ID 拒绝 `.`/`..` 且正例完备；`codex_plugin` 真实 TOML 解析且不含 `.cursor-plugin` | `prop.rs`：`prop_dispatch_scalar_and_claude_valid_id_reject_flags_and_traversal`、`prop_codex_plugin_toml_and_corresponds` | 已修 |
+| B6.1–B6.6 | 透传参数拒绝选项注入与控制字符；来源匹配不越界；`vercel_name` 幂等 | `prop.rs`：`prop_skill_sources_names_and_flag_injection_invariants`、`prop_vercel_name_equals_skill_dest_safe_bounded_and_idempotent` | 已修 |
+| B7.1–B7.2 | 插件 ID 拒绝 `.`/`..` 并接受合法样例；`codex_plugin` 真实 TOML 解析且不含 `.cursor-plugin` | `prop.rs`：`prop_dispatch_scalar_and_claude_valid_id_reject_adversarial_and_accept_valid`、`prop_codex_local_checkouts_and_corresponds_skill_md` | 已修 |
 | A25–A29 | Claude 插件解析与官方 `~/.claude` 范围隔离 | `prop.rs`：`prop_claude_plugin_parser_profile_matching_and_drift_invariants`；`plugins_markets.rs`、`agent_claude.rs` | 已修 |
-| B8.1–B8.4 | npm `@scope/` 跳过点文件与普通文件、pnpm scoped YAML、`brew.env` 键裁剪与 `safe_key` | `prop.rs`：`prop_native_app_specs_settings_scoped_dotfiles_and_brew_env`；`native_app/tests.rs` | 已修 |
+| B8.1–B8.4 | npm `@scope/` 跳过点文件与普通文件、pnpm scoped YAML、`brew.env` 键裁剪与 `safe_key` | `prop.rs`：`prop_native_app_specs_settings_safe_key_npm_names_pnpm_shim_and_brew_env`；`native_app/tests.rs` | 已修 |
 | A6–A11 | 内置 Agent 目录拒绝越界与碰撞；`resolve` 与项目边界 | `prop.rs`：`prop_builtin_agent_catalog_rejects_traversal_and_collisions`；`mise_node.rs` | 已修 |
-| B9.1–B9.3 | 折行推进、无字节丢失、列宽不越界、能力包列对齐不重复根目录 | `prop.rs` + `presentation.rs`：`prop_presentation_wrapping_*`、`prop_aligned_members_*` | 已修 |
+| B9.1–B9.3 | 折行推进、无字节丢失、首字素可容纳时不越宽、能力包列对齐不重复根目录 | `prop.rs` + `presentation.rs`：`prop_soft_wrap_is_lossless_and_stops_at_the_requested_page`、`prop_aligned_members_hoists_root_and_aligns_within_budget` | 已修 |
 | B11.1–B11.3 | 帮助默认英文且子命令完整本地化为简体中文、七领域扁平对齐、零未使用死词条 | `unit/help.rs`：`every_command_including_builtin_help_is_localized_in_chinese_and_defaults_to_english`、`root_index_is_flat_seven_domains_aligned_by_display_width`；`unit/i18n.rs` | 已修 |
 | B12.1 | `path_chain` 拒绝越过缺失中间目录的 `..` 与符号链接 | `prop.rs`：`prop_dispatch_path_chain_blocks_traversal_past_missing_ancestors_and_symlinks` | 已修 |
-| A30–A33 | 选择器模糊筛选保留已标记项；`fuzzy_score` 保持前缀命中 ⊆ 模糊命中 | `unit/picker.rs`：`prop_picker_filter_preserves_marked_indices_across_key_sequences`；`unit/util.rs` | 已修 |
+| A30–A33 | 选择器模糊筛选保留已标记项；`fuzzy_score` 保持前缀命中 ⊆ 模糊命中 | `unit/picker.rs`：`prop_picker_filter_preserves_marked_indices_across_key_sequences`；`prop.rs` · `prop_util_fuzzy_score_prefix_subset_and_subsequence` | 已修 |
 | A26 | Claude 全局 `pin` 须通过干净 `chezmoi diff` 门禁，并仅在仍受管且新漂移时提示 `re-add` | `mise_node.rs`：`a26_claude_global_pin_enforces_clean_chezmoi_diff_and_scoped_readd_hint` | 已修 |
-| CE-A1、CE-A2 | `CODEX_HOME`/`GROK_HOME`、私有 `~/.codex/skills` 与符号链接技能只读发现；移除脆弱写计划 | `prop.rs`：`prop_skill_invocation_frontmatter_and_discovery`；`cap_skills.rs` | 已修 |
+| CE-A1、CE-A2 | `CODEX_HOME`/`GROK_HOME`、私有 `~/.codex/skills` 与符号链接技能只读发现；移除脆弱写计划 | `prop.rs`：`prop_skill_invocation_frontmatter_and_six_agent_configs`；`cap_skills.rs` | 已修 |
 | CE-B1、CE-B2 | 只读查询拦截 `modify_*`、`.chezmoitemplates`、`encrypted_*`、`textconv` 与 `diff.command` | `config.rs`：`ce_b1_*`、`control_templates_hooks_and_diff_command_stop_before_native_query` | 已修 |
 | CE-B3、CE-B8、CE-B9 | 裸文件名不泄漏根外符号链接；`status` 传 `--exclude=none`；`pick` 失败返回非零退出码 | `config.rs`：`ce_b3_*`、`ce_b9_*`、`single_file_apply_*` | 已修 |
 | CE-C1–CE-C4 | 拒绝链接至系统文件的全局 `mise` 配置；`--manager` 不被改投；TOML 1.0 全钩子拦截；缺失 `enabledPlugins` 判为未启用 | `mise_node.rs`：`ce_c1_*`、`ce_c3_*`；`native_apps.rs`：`ce_c2_*`；`plugins_markets.rs`：`ce_c4_*` | 已修 |

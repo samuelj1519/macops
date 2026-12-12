@@ -40,7 +40,7 @@
 3. **写安全红线全部保留**：单文件 `chezmoi apply`、对象键唯一、无参数注入、写前预览与原生终端交接、不默认 `--no-tty` / `--yes` / `--force`、不碰 `~/.local/state/macops`、Claude 不扫 `~/.agents`、不读 `~/.cursor`、`unuse`/`uninstall` 分离、统一退出码。
 4. **范围收窄**：`skill/invocation.rs` 保持纯只读宿主配置路径与矩阵展示并合入 `mo skill show`（编辑走 `mo config edit` + 单文件 `apply`），见[宿主技能配置路径](../design/skills-and-plugins.md#宿主技能配置路径)；CLI 移除 `recommend`，由 [mo 专用 Skill](../../../skills/mo/SKILL.md) 承担。
 5. **界面与交互**：扁平七领域 CLI（`app`、`agent`、`skill`、`pack`、`plugin`、`market`、`config`）加 `lang [en|zh]`，支持高频短别名（`ls`/`add`/`update`/`rm`）；仅管理单一官方 `~/.claude`；`/` 模糊匹配；主菜单循环（子入口 Esc 返回，根层 `q` 退出）；动作坞「预览即焦点」；能力包成员顶部提炼根目录 + 下方列对齐；写成功且已核验自动返回浏览；`--json` 与 `--format tsv`；`NO_COLOR` 非空生效。
-6. **运行时国际化与双语文档**：运行时通过 `crates/app/src/i18n.rs` 加载内嵌 `crates/app/locales/{en,zh-CN}.toml`，默认英文，支持通过 `--lang`、`MO_LANG`、`~/.config/macops/config.toml` 及 `mo lang <en|zh>` 切换 `zh-CN`，由 `crates/app/tests/unit/i18n.rs` 保证双语键集合与占位符严格一致。文档默认提供英文版并在 `docs/zh-CN/` 维护一一对应的简体中文镜像。
+6. **运行时国际化与双语文档**：`crates/app/build.rs` 将 `crates/app/locales/{en,zh-CN}.toml` 编译为有序词表，运行时由 `crates/app/src/i18n.rs` 查找，默认英文，支持通过 `--lang`、`MO_LANG`、`~/.config/macops/config.toml` 及 `mo lang <en|zh>` 切换 `zh-CN`，由 `crates/app/tests/unit/i18n.rs` 保证双语键集合与占位符严格一致。文档默认提供英文版并在 `docs/zh-CN/` 维护一一对应的简体中文镜像。
 7. **防膨胀治理**：按[防膨胀预算](#防膨胀预算)控制规模；TLA+ 模型冻结，教训见[模型冻结与漂移教训](invariants-and-proofs.md#模型冻结与漂移教训)；每个缺陷与安全红线由真属性测试或契约测试保护，见[缺陷与属性测试映射](invariants-and-proofs.md#缺陷与属性测试映射)。
 
 ## 实施顺序
@@ -59,7 +59,7 @@
 
 | 项目 | 上限 | 执行方式 |
 | --- | --- | --- |
-| 生产代码 `crates/app/src` | ≤ 13,000 行（含 i18n 与 7 个领域模块） | 由 `tools/check_health.py`（`dn health run`）自动检查 |
+| 生产代码 `crates/app/src` + `crates/app/build.rs` | ≤ 13,000 行（含 i18n 与 7 个领域模块） | 由 `tools/check_health.py`（`dn health run`）自动检查 |
 | 单个源码文件 | ≤ 600 行 | 由 `tools/check_health.py` 强制门禁，超出须拆分 |
 | TLA+ 模型 | 冻结 | 不新增模型，不扩展现有模型 |
 | `docs/` Markdown（不含冻结的 `docs/development/models/`） | 每种语言 < 120 KB | 英文与 `docs/zh-CN/` 分别计预算；只写现行约定，不保留逐步历史 |

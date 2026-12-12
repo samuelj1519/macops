@@ -37,9 +37,9 @@
 | `just native` | 运行标记为 `#[ignore = "native"]` 的本机真实宿主与 PTY 验收测试。 |
 | `just release` | 以 `--locked` 构建启用体积优化的 release 二进制。 |
 
-定向运行单个测试目标或用例直接使用 Cargo 原生命令（例如 `cargo test --workspace --locked --lib -- prop_` 或 `cargo test --workspace --locked --test cli -- help_`）。GitHub Actions 的 `audit` 作业还会核对所有工作区成员继承 `[lints] workspace = true`。
+定向运行单个测试目标或用例直接使用 Cargo 原生命令（例如 `cargo test --workspace --all-targets --locked --offline -- prop_` 或 `cargo test --workspace --locked --test cli -- help_`）。GitHub Actions 的 `audit` 作业还会核对所有工作区成员继承 `[lints] workspace = true`。
 
-运行时国际化覆盖 `crates/app/src/i18n.rs` 与内嵌词表 `crates/app/locales/{en,zh-CN}.toml`（默认英文，通过 `--lang`、`MO_LANG`、`~/.config/macops/config.toml` 或 `mo lang <en|zh>` 切换 `zh-CN`）。`crates/app/tests/unit/i18n.rs` 校验英文与简体中文词表键集合和占位符完全一致、语言解析优先级正确，且源码中引用的所有静态键均存在于 `en.toml`。
+构建时校验两份 TOML，并嵌入排序后的词表。运行时国际化覆盖 `crates/app/src/i18n.rs` 与内嵌词表 `crates/app/locales/{en,zh-CN}.toml`（默认英文，通过 `--lang`、`MO_LANG`、`~/.config/macops/config.toml` 或 `mo lang <en|zh>` 切换 `zh-CN`）。`crates/app/tests/unit/i18n.rs` 校验英文与简体中文词表键集合和占位符完全一致、语言解析优先级正确，且源码中引用的所有静态键均存在于 `en.toml`。
 
 常规测试完全确定、离线，不依赖某台机器上的工具版本。`native` 测试动态探测本机的 `chezmoi`、`mise`、`brew` 和终端能力；缺少前置条件时记 `not_run`。运行日志和构建输出放到 Git 排除的 `artifacts/` 或 `target/`，`artifacts/` 只在审查期间保留。
 
