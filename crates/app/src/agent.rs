@@ -3,7 +3,7 @@ use crate::catalog::{self, BuiltinAgent};
 use crate::cli::{self, AgentCommand as AC, ObjectArgs, PluginHost};
 use crate::i18n::{t, tf1};
 use crate::mise::claude::{self as claude_install, Action as CAct, ID};
-use crate::mise::{self, agents as inst};
+use crate::mise::{self, agents as inst, agents::Choice};
 use crate::plugin::{self, Context, claude as claude_plugin, market::Action as MAct};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::{operation as op, presentation::tty};
@@ -22,9 +22,10 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         Some(AC::Show(s)) => show_named(s.name.as_deref(), &s.selector, is_tty, ctx),
         Some(AC::Upgrade(w) | AC::Uninstall(w) | AC::Pin(w)) => {
             let ver = !matches!(cmd, Some(AC::Upgrade(_)));
-            let sel = match inst::recognize(&w.args.resolve(), ver) {
-                Ok(s) => s,
-                Err(r) => return app::stop_code(3, &r),
+            let sel = match inst::recognize(w.args.resolve(), ver, false, true) {
+                Ok(Choice::Target(s)) => s,
+                Ok(_) => return app::stop(t("mise_agents.err.not_managed")),
+                Err((code, r)) => return app::stop_code(code, &r),
             };
             let id = sel.id.as_deref();
             let man = id.and_then(inst::managed);
@@ -51,88 +52,45 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
         }
     }
 }
+pub(crate) fn show_user(u: &catalog::UserAgent, tty: bool, ctx: Context<'_>) -> IoCode {
+    show_tool(
+        (&u.name, &u.executable, u.mise_id.as_deref(), None),
+        std::slice::from_ref(u),
+        tty,
+        ctx,
+    )
+}
 fn show_named(name: Opt<'_>, sel: &ObjectArgs, is_tty: bool, ctx: Context<'_>) -> IoCode {
-    let ((mgr, _, sc), tok) = (sel.parts(), sel.id.as_deref().or(name));
-    let show_u = |u: &catalog::UserAgent| {
-        let bad = mgr.is_some_and(|m| m != "mise" || u.mise_id.is_none())
-            || sc.is_some_and(|s| s != "global");
-        if bad {
-            return app::stop(t("agent.err.agent_scope"));
-        }
-        let info = (
-            u.name.as_str(),
-            u.executable.as_str(),
-            u.mise_id.as_deref(),
-            None,
-        );
-        show_tool(info, std::slice::from_ref(u), is_tty, ctx)
-    };
-    let users = catalog::builtin().map_or_default(|b| catalog::user(b).0);
-    if let Some(t_id) = tok
-        && let Some(u) = users.iter().find(|a| a.mise_id.as_deref() == Some(t_id))
-    {
-        return show_u(u);
+    let (mgr, _, sc) = sel.parts();
+    if mgr.is_some_and(|m| m != "mise") {
+        return app::stop(t("agent.err.agent_scope"));
     }
-    let find_b = |id: &str| {
-        catalog::builtin()
-            .ok()?
-            .agents
-            .iter()
-            .find(|s| inst::hit_builtin(s, id))
+    let args = match inst::recognize(sel.with_target(name), false, false, false) {
+        Ok(Choice::Target(s)) => s,
+        Ok(Choice::Registered(u)) => return show_user(&u, is_tty, ctx),
+        Ok(Choice::Cancel) => return Ok(ExitCode::SUCCESS),
+        Err((code, r)) => return app::stop_code(code, &r),
     };
-    let spec = match tok {
-        Some(t_id) => match inst::recognize(&sel.with_target(Some(t_id)), false) {
-            Ok(s) => s.id.as_deref().and_then(find_b).or_else(|| find_b(t_id)),
-            Err(r) => return app::stop_code(3, &r),
-        },
-        None => inst::managed(ID),
-    };
-    if let Some(s) = spec {
-        if s.id == ID {
-            let dir = match claude_plugin::config_dir(sc.filter(|x| *x != "global")) {
-                Ok(d) => d,
-                Err(r) => return app::stop(&r),
-            };
-            if mgr.is_some_and(|x| x != "mise") {
-                return app::stop(t("agent.err.claude_scope"));
-            }
-            return if is_tty {
-                show_application(s, true, ctx)
-            } else {
-                detail(&dir).map(|()| ExitCode::SUCCESS)
-            };
-        }
-        return if mgr.is_none_or(|x| x == "mise") && sc.is_none_or(|s| s == "global") {
-            show_application(s, is_tty, ctx)
+    let id = args.id.as_deref().unwrap_or(ID);
+    let spec = catalog::builtin()
+        .ok()
+        .and_then(|b| b.agents.iter().find(|s| s.id == id));
+    if let Some(s) = spec.filter(|s| s.id == ID) {
+        let dir = match claude_plugin::config_dir(sc.filter(|x| *x != "global")) {
+            Ok(d) => d,
+            Err(r) => return app::stop(&r),
+        };
+        return if is_tty {
+            show_application(s, true, ctx)
         } else {
-            app::stop(t("agent.err.agent_scope"))
+            detail(&dir).map(|()| ExitCode::SUCCESS)
         };
     }
-    if let Some(t_id) = tok {
-        let hit = |a: &&catalog::UserAgent| {
-            (a.executable.eq_ignore_ascii_case(t_id) || a.name.eq_ignore_ascii_case(t_id))
-                && mgr.is_none_or(|m| m == "mise" && a.mise_id.is_some())
-                && sc.is_none_or(|s| s == "global")
-        };
-        let hits: Vec<_> = users.iter().filter(hit).collect();
-        match hits.as_slice() {
-            [u] => return show_u(u),
-            [] => {}
-            _ => {
-                let ms: Vec<_> = hits
-                    .iter()
-                    .map(|u| format!("{} · {}", u.name, u.executable))
-                    .collect();
-                let m = tf1(
-                    "mise_agents.err.ambiguous_target",
-                    "matches",
-                    &ms.join("\n"),
-                );
-                return app::stop_code(3, &m);
-            }
-        }
+    match spec {
+        Some(s) if sc.is_none_or(|s| s == "global") => show_application(s, is_tty, ctx),
+        Some(_) => app::stop(t("agent.err.agent_scope")),
+        _ => app::stop(t("agent.err.claude_scope")),
     }
-    app::stop(t("agent.err.claude_scope"))
 }
 fn tool_cells(tool: &Tool<'_>) -> [String; 4] {
     let (vs, ln) = (tool.3, tool.4.as_ref());

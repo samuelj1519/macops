@@ -1031,3 +1031,247 @@ exit 0
         .unwrap();
     assert_eq!(miss_mise.status.code(), Some(6), "{}", text(&miss_mise));
 }
+
+fn register_codex_alias(env: &TestEnv) {
+    env.write("xdg/config/mo/agents.json", r#"{"schema_version":1,"agents":[{"name":"My Tool","executable":"one","mise_id":"codex"}]}"#);
+}
+
+#[test]
+fn registered_id_cannot_fall_back_to_builtin_even_when_missing() {
+    let env = TestEnv::new("apps-registered-id");
+    let (data, writes) = seed_fake_mise_node_and_codex(&env);
+    register_codex_alias(&env);
+    let (_, _, marker, base) = seed_brew_and_node_stubs(&env);
+    env.write_exec("node/bin/pnpm", "#!/bin/sh\nexit 77\n");
+    let path = format!("{}:{base}", env.bin.display());
+    let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+    let installed = data.join("installs/aqua-openai-codex/0.20.0/bin/codex");
+    let user = data.join("installs/codex/1.0.0");
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+ *" ls "*) if [ -d "{0}" ]; then
+    printf '%s\n' '{{"codex":[{{"version":"1.0.0","install_path":"{0}","installed":true}}]}}'
+  else echo '{{}}'; fi ;;
+ *) echo "$*" >>"{1}" ;;
+esac
+"#,
+            user.display(),
+            writes.display()
+        ),
+    );
+    for state in ["absent", "PATH", "installed"] {
+        if state == "PATH" {
+            env.write_exec("bin/one", "#!/bin/sh\nexit 98\n");
+        }
+        if state == "installed" {
+            env.write_exec(
+                "xdg/data/mise/installs/codex/1.0.0/bin/one",
+                "#!/bin/sh\nexit 98\n",
+            );
+        }
+        for area in ["app", "agent"] {
+            for (verb, id) in [("upgrade", "codex"), ("uninstall", "codex@0.20.0")] {
+                for preview in [true, false] {
+                    let mut args = vec![area, verb, "--id", id];
+                    if preview {
+                        args.push("--preview");
+                    }
+                    let out = run(&args);
+                    assert_eq!(
+                        out.status.code(),
+                        Some(if area == "app" { 4 } else { 1 }),
+                        "{state} {args:?} {}",
+                        text(&out)
+                    );
+                    assert!(!writes.exists() && installed.exists());
+                }
+            }
+            let out = run(&[area, "show", "--id", "codex", "--json"]);
+            assert_eq!(
+                out.status.success(),
+                state != "absent",
+                "{state} {area} {}",
+                text(&out)
+            );
+            assert!(text(&out).contains("My Tool"), "{}", text(&out));
+            assert!(!stdout(&out).contains("aqua:openai/codex"));
+            let exact = run(&[
+                area,
+                "uninstall",
+                "--id",
+                "aqua:openai/codex@0.20.0",
+                "--preview",
+            ]);
+            assert!(
+                exact.status.success()
+                    && stdout(&exact).contains("uninstall aqua:openai/codex@0.20.0"),
+                "{}",
+                text(&exact)
+            );
+        }
+    }
+    assert!(!writes.exists() && !marker.exists());
+}
+
+#[test]
+fn exact_npm_and_registered_mise_id_are_ambiguous_for_all_app_actions() {
+    let env = TestEnv::new("apps-exact-id");
+    let (_, npm, marker, base) = seed_brew_and_node_stubs(&env);
+    let (_, writes) = seed_fake_mise_node_and_codex(&env);
+    seed_npm_pkg(&npm, "codex", "1.2.3");
+    env.write_exec("node/bin/pnpm", "#!/bin/sh\nexit 77\n");
+    let path = format!("{}:{base}", env.bin.display());
+    let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+    let ok = run(&["app", "upgrade", "--id", "codex", "--preview"]);
+    assert!(
+        ok.status.success() && stdout(&ok).contains("update -g --prefix"),
+        "{}",
+        text(&ok)
+    );
+    let show = run(&["app", "show", "--id", "codex", "--json"]);
+    assert!(
+        show.status.success() && stdout(&show).contains("npm"),
+        "{}",
+        text(&show)
+    );
+    register_codex_alias(&env);
+    env.write_exec("bin/one", "#!/bin/sh\nexit 98\n");
+    for verb in ["show", "upgrade", "uninstall"] {
+        let out = run(&["app", verb, "--id", "codex"]);
+        assert_eq!(out.status.code(), Some(3), "{verb} {}", text(&out));
+        for expect in ["--manager npm --id codex", "--manager mise --id codex"] {
+            assert!(stderr(&out).contains(expect), "{}", text(&out));
+        }
+        assert!(!marker.exists() && !writes.exists());
+    }
+    let selected = run(&["app", "upgrade", "--id", "codex", "--manager", "npm"]);
+    assert_eq!(selected.status.code(), Some(77), "{}", text(&selected));
+    assert_eq!(fs::read_to_string(marker).unwrap(), "node\n");
+    assert!(
+        stdout(&selected).contains("update -g --prefix") && stdout(&selected).contains("codex")
+    );
+    assert!(!writes.exists());
+}
+
+#[test]
+fn linked_agent_counts_once_and_prevents_cross_manager_fallback() {
+    let env = TestEnv::new("apps-agent-link");
+    let (brew, _, marker, base) = seed_brew_and_node_stubs(&env);
+    let (data, writes) = seed_fake_mise_node_and_codex(&env);
+    let root = data.join("installs/aqua-openai-codex");
+    let ext = env.root.join("ext");
+    fs::rename(root.join("0.20.0"), &ext).unwrap();
+    symlink(&ext, root.join("0.20.0")).unwrap();
+    for name in ["0", "0.20", "latest"] {
+        symlink("./0.20.0", root.join(name)).unwrap();
+    }
+    seed_formula(&brew, "homebrew/core", "codex", "0.20.0");
+    let path = format!("{}:{base}", env.bin.display());
+    let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+    let a = run(&["agent", "show", "--id", "codex", "--json"]);
+    assert!(a.status.success(), "{}", text(&a));
+    let detail: serde_json::Value = serde_json::from_slice(&a.stdout).unwrap();
+    let installs = detail["installs"].as_array().unwrap();
+    assert_eq!(installs.len(), 1);
+    assert_eq!(installs[0]["version"], "0.20.0");
+    let list = run(&["app", "ls", "--manager", "mise", "--json"]);
+    assert_eq!(
+        stdout(&list).matches("aqua:openai/codex@").count(),
+        1,
+        "{}",
+        text(&list)
+    );
+    let rm = run(&["app", "uninstall", "--id", "codex"]);
+    assert_eq!(rm.status.code(), Some(3), "{}", text(&rm));
+    assert!(stderr(&rm).contains("--id aqua:openai/codex@0.20.0"));
+    fs::rename(&ext, env.root.join("moved")).unwrap();
+    let stale = run(&["app", "uninstall", "--id", "codex"]);
+    assert_eq!(stale.status.code(), Some(4), "{}", text(&stale));
+    assert!(!marker.exists() && !writes.exists());
+}
+
+#[test]
+fn exact_agent_version_filters_before_selection_and_actions_roundtrip() {
+    let env = TestEnv::new("apps-agent-version");
+    let (data, writes) = seed_fake_mise_node_and_codex(&env);
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.21.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/npm-deepseek-ai-dsh/0.10.0/bin/dsh",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let id = "aqua:openai/codex@0.21.0";
+    let bare = env.run(&["app", "uninstall", "--id", "codex@0.21.0", "--preview"]);
+    assert!(
+        bare.status.success() && stdout(&bare).contains(id),
+        "{}",
+        text(&bare)
+    );
+    let amb = env.run(&["app", "uninstall", "--id", "codex"]);
+    assert_eq!(amb.status.code(), Some(3), "{}", text(&amb));
+    let show = env.run(&[
+        "app",
+        "show",
+        "--manager",
+        "mise",
+        "--scope",
+        "global",
+        "--id",
+        id,
+        "--json",
+    ]);
+    let detail: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    for (verb, expected) in [("upgrade", "aqua:openai/codex"), ("uninstall", id)] {
+        let key = &detail["action_targets"][verb];
+        assert_eq!(key["id"], expected, "{detail}");
+        let pv = env.run(&[
+            "app",
+            verb,
+            "--manager",
+            key["manager"].as_str().unwrap(),
+            "--scope",
+            key["scope"].as_str().unwrap(),
+            "--id",
+            key["id"].as_str().unwrap(),
+            "--preview",
+        ]);
+        assert!(
+            pv.status.success() && stdout(&pv).contains(expected),
+            "{}",
+            text(&pv)
+        );
+    }
+    let dsh = env.run(&[
+        "app",
+        "uninstall",
+        "--id",
+        "npm:@deepseek-ai/dsh@0.10.0",
+        "--preview",
+    ]);
+    assert!(
+        dsh.status.success() && stdout(&dsh).contains("npm:@deepseek-ai/dsh@0.10.0"),
+        "{}",
+        text(&dsh)
+    );
+    let versioned = env.run(&["app", "upgrade", "--id", id]);
+    assert!(!versioned.status.success() && !writes.exists());
+    let out = env.run(&["app", "uninstall", "--id", "codex@0.21.0"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let called = fs::read_to_string(writes).unwrap();
+    assert!(
+        called
+            .trim()
+            .ends_with("--no-config uninstall aqua:openai/codex@0.21.0"),
+        "{called}"
+    );
+    assert_eq!(called.lines().count(), 1);
+    assert!(
+        data.join("installs/aqua-openai-codex/0.20.0/bin/codex")
+            .is_file()
+    );
+}

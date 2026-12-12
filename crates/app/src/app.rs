@@ -2,7 +2,9 @@
 use crate::cli::{self, AppCommand as AC, ObjectArgs};
 use crate::i18n::{pick, t, tf1, tf2};
 pub(crate) use crate::mise::claude::{adapt, claude_err};
-use crate::mise::{self, Class, Install, MiseError, Request, World, claude as cl_i, claude::ID};
+use crate::mise::{
+    self, Class, Install, MiseError, Request, World, agents::Choice, claude as cl_i, claude::ID,
+};
 use crate::native_app::{self, Action, Inventory, Snapshot, execution::Launch};
 use crate::object::{ObjectKey, Selector};
 use crate::plugin::{Context, claude as cl_p};
@@ -128,6 +130,11 @@ impl Item {
         let mut out = vec![format!("{n} {v}")];
         out.extend(picker::field_notes(&fs));
         out.extend(ex);
+        if let Self::Agent(s, key, _) = self {
+            let up = ObjectKey::new("mise", &s.id, "global");
+            out.push(format!("mo app upgrade {}", up.flags()));
+            out.push(format!("mo app uninstall {}", key.flags()));
+        }
         out
     }
 }
@@ -156,8 +163,10 @@ pub(crate) fn run(cmd: Option<&AC>, caller: Opt<'_>, project: Opt<'_>) -> IoCode
     }
     let owned = if mode > 0 && raw.manager.as_deref().is_none_or(|m| m == "mise") {
         let pin = matches!(cmd, Some(AC::Pin(_)));
-        match mise::agents::resolve_app_target(&raw, mode == 2, pin, is_write) {
-            Ok(s) => s,
+        match mise::agents::recognize(raw, mode == 2 || !is_write, !pin, is_write) {
+            Ok(Choice::Target(s)) => s,
+            Ok(Choice::Registered(u)) => return agent::show_user(&u, tty, ctx),
+            Ok(Choice::Cancel) => return Ok(ExitCode::SUCCESS),
             Err((c, r)) => return stop_code(c, &r),
         }
     } else {
@@ -230,7 +239,9 @@ fn route_agent(
             })
         }
         Verb::Uninstall if is_m => {
-            mise::agents::managed(id?.rsplit_once('@')?.0)?;
+            if man.is_none() {
+                mise::agents::managed(id?.rsplit_once('@')?.0)?;
+            }
             Some(mise::agents::deliver(s, true, pv))
         }
         _ => None,
@@ -340,11 +351,6 @@ fn query_notices(v: &View) -> Vec<(String, String)> {
         .collect()
 }
 fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCode {
-    if let Item::Agent(sp, key, _) = item {
-        let rm = verb == Verb::Uninstall;
-        let sel = ObjectArgs::of("mise", if rm { &key.id } else { &sp.id }, "global");
-        return mise::agents::deliver(&sel, rm, prev);
-    }
     if let Item::Nat(snap, idx) = item {
         let act = match verb {
             Verb::Upgrade(latest) => Action::Upgrade { latest },
@@ -386,21 +392,12 @@ fn exec_item(v: &View, verb: Verb, item: &Item, prev: bool, pause: bool) -> IoCo
     let chk = || ses.recheck(&plan).map_err(|e| cl_i::reason(&e));
     let rd = || {
         let rm = ses.read_removed(&plan).map_err(|e| cl_i::reason(&e))?;
-        let un = verb == Verb::Unuse;
-        let k = if un {
-            pick(
-                rm,
-                "app.verify.request_remains",
-                "app.verify.request_removed",
-            )
+        let (kept, gone) = if verb == Verb::Unuse {
+            ("app.verify.request_remains", "app.verify.request_removed")
         } else {
-            pick(
-                rm,
-                "app.verify.install_remains",
-                "app.verify.install_removed",
-            )
+            ("app.verify.install_remains", "app.verify.install_removed")
         };
-        Ok((rm, k.into()))
+        Ok((rm, pick(rm, kept, gone).into()))
     };
     let (code, ver) = oper.run_plan(prev, chk, Some(&rd))?;
     if pause {
@@ -478,7 +475,11 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, fl: Fl3, ctx: Context<'_>) 
         if cli::output_format() == OutputFormat::Json {
             let ([n, m, ver, st, sc, id], _) = item.fields();
             let a: Vec<_> = acts.iter().map(|(vb, _)| vb.title()).collect();
-            let doc = serde_json::json!({"name":n,"manager":m,"id":id,"version":ver,"status":st,"scope":item.key().scope,"scope_label":sc,"actions":a});
+            let mut doc = serde_json::json!({"name":n,"manager":m,"id":id,"version":ver,"status":st,"scope":item.key().scope,"scope_label":sc,"actions":a});
+            if let Item::Agent(s, key, _) = &item {
+                let up = ObjectKey::new("mise", &s.id, "global");
+                doc["action_targets"] = serde_json::json!({"upgrade":up,"uninstall":key});
+            }
             return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
         }
         let ls: Vec<_> = item

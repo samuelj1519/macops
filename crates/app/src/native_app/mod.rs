@@ -333,7 +333,9 @@ fn scan_manager(m: Manager) -> Inventory {
     let (mut inv, srcs) = (Inventory::default(), candidates(m));
     let mut add = |text, listed| inv.notices.push(Notice(m, text, true, listed));
     if srcs.is_empty() {
-        add(t("native_app.err.no_native_bin").into(), false);
+        // An absent manager cannot contribute another target. A failed scan can.
+        let missing = t("native_app.err.no_native_bin").into();
+        inv.notices.push(Notice(m, missing, false, false));
         return inv;
     }
     let ws = match Workspace::open() {

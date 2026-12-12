@@ -18,193 +18,158 @@ pub(crate) fn managed(id: &str) -> Option<&'static BuiltinAgent> {
         .iter()
         .find(|s| s.id == id && s.mise_directory.is_some())
 }
-fn strip_ver(tok: &str, ver: bool) -> &str {
-    ver.then(|| tok.rsplit_once('@').map(|(b, _)| b))
-        .flatten()
-        .unwrap_or(tok)
-}
 pub(crate) fn hit_builtin(s: &BuiltinAgent, t: &str) -> bool {
     s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
 }
-fn hit_user_id(u: &UserAgent, tok: &str, base: &str) -> bool {
-    u.mise_id.as_deref().is_some_and(|m| m == tok || m == base)
-}
-fn find_builtin_rec(
-    agents: &[BuiltinAgent],
-    sel: &ObjectArgs,
-    tok: &str,
-    ver_ok: bool,
-) -> Result<Option<ObjectArgs>, String> {
-    let split = || {
-        tok.rsplit_once('@')
-            .filter(|(n, v)| ver_ok && !v.is_empty() && agents.iter().any(|s| hit_builtin(s, n)))
-    };
-    let (name, ver) = if agents.iter().any(|s| hit_builtin(s, tok)) {
-        (tok, None)
-    } else if let Some((n, v)) = split() {
-        (n, Some(v))
-    } else {
-        (tok, None)
-    };
-    let hits: Vec<_> = agents.iter().filter(|s| hit_builtin(s, name)).collect();
-    let [spec] = hits.as_slice() else {
-        if hits.is_empty() {
-            return Ok(None);
-        }
-        let xs: Vec<_> = hits
-            .iter()
-            .map(|s| format!("{} · {}", s.name, s.id))
-            .collect();
-        let ms = xs.join("\n");
-        return Err(tf1("mise_agents.err.ambiguous_target", "matches", &ms));
-    };
-    let mut out = sel.clone();
-    out.id = Some(ver.map_or_else(|| spec.id.clone(), |v| format!("{}@{v}", spec.id)));
-    if spec.mise_directory.is_some() {
-        out.manager.get_or_insert_with(|| "mise".into());
-        out.scope.get_or_insert_with(|| "global".into());
-    }
-    Ok(Some(out))
-}
-pub(crate) fn recognize(sel: &ObjectArgs, versioned: bool) -> Result<ObjectArgs, String> {
-    let ok_m = sel.manager.as_deref().is_none_or(|m| m == "mise");
-    let Some(tok) = sel.id.as_deref().filter(|_| ok_m) else {
-        return Ok(sel.clone());
-    };
-    let builtin = catalog::builtin().map_err(str::to_owned)?;
-    let (users, base) = (catalog::user(builtin).0, strip_ver(tok, versioned));
-    if users.iter().any(|u| hit_user_id(u, tok, base)) {
-        return Ok(sel.clone());
-    }
-    Ok(find_builtin_rec(&builtin.agents, sel, tok, versioned)?.unwrap_or_else(|| sel.clone()))
-}
-fn base_id(rid: &str) -> &str {
-    managed(rid).map_or_else(|| rid.rsplit_once('@').map_or(rid, |(b, _)| b), |_| rid)
-}
-fn collect_mise_keys(
-    users: &[UserAgent],
-    u_hits: &[&UserAgent],
-    rec: Option<&ObjectArgs>,
-    (ver, wr): (bool, bool),
-) -> Result<(Vec<ObjectKey>, bool, bool), (u8, String)> {
-    let (mut keys, mut has_u, mut has_b) = (Vec::new(), false, false);
-    let mut add_u = |u: &UserAgent| {
-        has_u = true;
-        keys.push(ObjectKey::new(
-            "mise",
-            u.mise_id.as_deref().unwrap_or(&u.executable),
-            "global",
-        ));
-    };
+type Failure = (u8, String);
+fn add_versions(
+    keys: &mut Vec<ObjectKey>,
+    sp: &BuiltinAgent,
+    suffix: &str,
+    uninstall: bool,
+) -> Result<(), Failure> {
+    let bad = |e| (4, claude::reason(&e));
     let s = match super::open(None) {
         Ok(s) => s,
-        Err(e) if wr && !matches!(e, super::MiseError::NotFound) => {
-            return Err((4, claude::reason(&e)));
-        }
-        Err(_) => {
-            u_hits
-                .iter()
-                .filter(|u| launcher(&u.executable).is_some())
-                .for_each(|u| add_u(u));
-            return Ok((keys, has_u, has_b));
-        }
+        Err(super::MiseError::NotFound) => return Ok(()),
+        Err(e) => return Err(bad(e)),
     };
-    if !u_hits.is_empty() {
-        let (uinv, uerrs) = s.agent_inventory(users);
-        if wr && !uerrs.is_empty() {
-            return Err((4, uerrs.join(" / ")));
-        }
-        let seen = |u: &UserAgent| {
-            u.mise_id
-                .as_deref()
-                .and_then(|k| uinv.get(k))
-                .is_some_and(|v| !v.is_empty())
-                || launcher(&u.executable).is_some()
-        };
-        u_hits.iter().filter(|u| seen(u)).for_each(|u| add_u(u));
-    }
-    if let Some(rid) = rec.and_then(|r| r.id.as_deref())
-        && let base = base_id(rid)
-        && let Some(spec) = managed(base)
-    {
-        let inst = s.agent_checked(spec).map_err(|e| (4, claude::reason(&e)))?;
-        let cl = base == claude::ID && s.claude().map_err(|e| (4, claude::reason(&e)))?.is_some();
-        if !inst.is_empty() || cl {
-            has_b = true;
-            if ver && !inst.is_empty() {
-                keys.extend(
-                    inst.iter()
-                        .map(|r| ObjectKey::new("mise", &format!("{base}@{}", r.0), "global")),
-                );
-            } else {
-                keys.push(ObjectKey::new("mise", rid, "global"));
+    let rows = s.agent_checked(sp).map_err(bad)?;
+    let key = |id: &str| ObjectKey::new("mise", id, "global");
+    if uninstall {
+        for (v, _) in rows {
+            if suffix.is_empty() || suffix[1..] == v {
+                keys.push(key(&format!("{}@{v}", sp.id)));
             }
         }
+    } else if !rows.is_empty() || sp.id == claude::ID && s.claude().map_err(bad)?.is_some() {
+        keys.push(key(&sp.id));
     }
-    Ok((keys, has_u, has_b))
+    Ok(())
 }
-pub(crate) fn resolve_app_target(
-    raw: &ObjectArgs,
-    ver: bool,
-    force_mise: bool,
-    wr: bool,
-) -> Result<ObjectArgs, (u8, String)> {
-    if force_mise || raw.manager.as_deref() == Some("mise") {
-        return recognize(raw, ver).map_err(|e| (3, e));
+pub(crate) enum Choice {
+    Target(ObjectArgs),
+    Registered(UserAgent),
+    Cancel,
+}
+fn choose(keys: &[ObjectKey]) -> Result<Option<usize>, Failure> {
+    use crate::terminal::{picker, presentation};
+    if !presentation::tty() {
+        let items = keys
+            .iter()
+            .map(ObjectKey::flags)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err((3, tf1("app.err.ambiguous", "items", &items)));
     }
-    let Some(tok) = raw.id.as_deref().filter(|_| raw.manager.is_none()) else {
-        return Ok(raw.clone());
+    let rows: Vec<_> = keys
+        .iter()
+        .map(|k| vec![k.manager.clone(), k.id.clone(), k.scope.clone()])
+        .collect();
+    let hdr = ["app.col.manager", "app.col.id", "app.col.scope"].map(t);
+    picker::choose_row(&hdr, &rows, t("app.title.multi_objects")).map_err(|e| (1, e.to_string()))
+}
+pub(crate) fn recognize(
+    mut raw: ObjectArgs,
+    versioned: bool,
+    app: bool,
+    write: bool,
+) -> Result<Choice, Failure> {
+    let Some(tok) = raw.id.as_deref() else {
+        return Ok(Choice::Target(raw));
     };
-    let builtin = catalog::builtin().map_err(|e| (4, e.to_owned()))?;
-    let (users, base) = (catalog::user(builtin).0, strip_ver(tok, ver));
-    let u_match = |u: &&UserAgent| {
-        hit_user_id(u, tok, base)
-            || u.executable.eq_ignore_ascii_case(tok)
-            || u.name.eq_ignore_ascii_case(tok)
-    };
-    let u_hits: Vec<_> = users.iter().filter(u_match).collect();
-    let rec = find_builtin_rec(&builtin.agents, raw, tok, ver).map_err(|e| (3, e))?;
-    if u_hits.is_empty() && rec.is_none() {
-        return Ok(raw.clone());
-    }
-    if u_hits.is_empty()
-        && let Some(r) = &rec
-        && r.id
-            .as_deref()
-            .is_some_and(|rid| tok == base_id(rid) || tok == rid)
+    if raw.manager.as_deref().is_some_and(|m| m != "mise")
+        || app && raw.scope.as_deref().is_some_and(|s| s != "global")
     {
-        return Ok(r.clone());
+        return Ok(Choice::Target(raw));
     }
-    let inv = crate::native_app::Inventory::scan(None);
-    let nat = inv.rows(Some(tok), raw.scope.as_deref());
-    if nat.iter().any(|(s, i)| s.records[*i].key.id == tok) {
-        return Ok(raw.clone());
-    }
-    let (mut keys, has_u, has_b) = if raw.scope.as_deref().is_none_or(|s| s == "global") {
-        collect_mise_keys(&users, &u_hits, rec.as_ref(), (ver, wr))?
-    } else {
-        (Vec::new(), false, false)
+    let builtin = catalog::builtin().map_err(|e| (4, e.to_owned()))?;
+    let users = catalog::user(builtin).0;
+    // A full native ID may itself contain '@'. Never split a known ID.
+    let exact = |k: &str| {
+        builtin.agents.iter().any(|b| b.id == k)
+            || users.iter().any(|u| u.mise_id.as_deref() == Some(k))
     };
-    keys.extend(nat.iter().map(|(s, i)| s.records[*i].key.clone()));
-    if keys.len() > 1 {
-        let fmt = |k: &ObjectKey| format!("{}  {}  {}  {}", k.manager, k.id, k.scope, k.flags());
-        let joined = keys.iter().map(fmt).collect::<Vec<_>>().join("\n");
-        return Err((3, tf1("app.err.ambiguous", "items", &joined)));
+    let (base, suffix) = tok
+        .rsplit_once('@')
+        .filter(|(_, v)| versioned && !v.is_empty() && !exact(tok))
+        .map_or((tok, ""), |(b, _)| (b, &tok[b.len()..]));
+    let precise = exact(base);
+    let mut hits = users.into_iter().filter(|u| {
+        u.mise_id.as_deref() == Some(base)
+            || !precise
+                && (u.name.eq_ignore_ascii_case(base) || u.executable.eq_ignore_ascii_case(base))
+    });
+    let user = hits.next();
+    let spec = builtin
+        .agents
+        .iter()
+        .find(|b| b.id == base || !precise && hit_builtin(b, base));
+    if let Some(u) = user.as_ref()
+        && let Some(other) = hits.next()
+    {
+        let ms = format!(
+            "{} · {}\n{} · {}",
+            u.name, u.executable, other.name, other.executable
+        );
+        return Err((3, tf1("mise_agents.err.ambiguous_target", "matches", &ms)));
     }
-    if has_u && !has_b && nat.is_empty() {
-        return if wr {
-            Err((4, t("mise_agents.err.not_managed").into()))
-        } else {
-            Ok(raw.clone())
-        };
+    if spec.is_none() && user.is_none() {
+        return Ok(Choice::Target(raw));
     }
-    if !nat.is_empty() {
-        return Ok(raw.clone());
+    let managed_id = spec.filter(|s| s.mise_directory.is_some());
+    if app && raw.manager.is_none() && managed_id.is_none_or(|s| s.id != base) {
+        let inv = crate::native_app::Inventory::scan(None);
+        let mut keys: Vec<_> = inv
+            .rows(Some(tok), raw.scope.as_deref())
+            .into_iter()
+            .map(|(s, i)| s.records[i].key.clone())
+            .collect();
+        let n = keys.len();
+        let selected =
+            |k: &ObjectKey| Ok(Choice::Target(ObjectArgs::of(&k.manager, &k.id, &k.scope)));
+        if precise || !keys.iter().any(|k| k.id == tok) {
+            if let Some(u) = &user {
+                let id = u.mise_id.as_deref().unwrap_or(&u.executable);
+                keys.push(ObjectKey::new("mise", id, "global"));
+            }
+            if let Some(sp) = managed_id {
+                add_versions(&mut keys, sp, suffix, versioned && write)?;
+            }
+        }
+        if keys.len() > 1 {
+            let Some(i) = choose(&keys)? else {
+                return Ok(Choice::Cancel);
+            };
+            if user.is_none() || i != n {
+                return selected(&keys[i]);
+            }
+        } else if write && inv.notices.iter().any(|n| n.2) {
+            return Err((4, t("app.err.query_incomplete").into()));
+        } else if n == 1 {
+            return selected(&keys[0]);
+        }
     }
-    if wr && inv.notices.iter().any(|n| n.2) {
-        return Err((4, t("app.err.query_incomplete").into()));
+    if let Some(u) = user {
+        if write {
+            let code = if app { 4 } else { 1 };
+            return Err((code, t("mise_agents.err.not_managed").into()));
+        }
+        if raw.manager.is_some() && u.mise_id.is_none()
+            || raw.scope.as_deref().is_some_and(|s| s != "global")
+        {
+            return Err((1, t("agent.err.agent_scope").into()));
+        }
+        return Ok(Choice::Registered(u));
     }
-    Ok(rec.unwrap_or_else(|| raw.clone()))
+    if let Some(sp) = spec {
+        raw.id = Some(format!("{}{suffix}", sp.id));
+        if managed_id.is_some() {
+            raw.manager = Some("mise".into());
+            raw.scope.get_or_insert_with(|| "global".into());
+        }
+    }
+    Ok(Choice::Target(raw))
 }
 pub(crate) type StandaloneRow = (&'static BuiltinAgent, ObjectKey, String);
 pub(crate) fn standalone_list(ses: Option<&Session>) -> (Vec<StandaloneRow>, Option<String>) {
@@ -256,11 +221,32 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
         return Ok(None);
     }
     let rerr = |at: &Path, e: &io::Error| err(super::read_file_msg(at, e));
-    if p.symlink_metadata().map_err(|e| rerr(p, &e))?.is_symlink()
-        || p.canonicalize().map_err(|e| rerr(p, &e))? != p
-    {
-        return Ok(None);
-    }
+    let linked = p.symlink_metadata().map_err(|e| rerr(p, &e))?.is_symlink();
+    let target;
+    let p = if linked {
+        let link = p.read_link().map_err(|e| rerr(p, &e))?;
+        // mise creates sibling aliases (22 -> ./22.1.0), including after unlink.
+        if link
+            .parent()
+            .is_some_and(|d| d == Path::new("") || d == Path::new("."))
+            && link
+                .to_str()
+                .is_some_and(|v| valid_version(v.trim_start_matches("./")))
+        {
+            return Ok(None);
+        }
+        target = p.canonicalize().map_err(|e| rerr(p, &e))?;
+        if target.parent() == p.parent() {
+            return Ok(None);
+        }
+        target.as_path()
+    } else {
+        verified(
+            p.canonicalize().map_err(|e| rerr(p, &e))? == p,
+            t("mise_agents.err.target_unverified"),
+        )?;
+        p
+    };
     for d in [p.join("bin"), p.to_path_buf(), p.join("node_modules/.bin")] {
         let cand = d.join(exe);
         let c = match cand.symlink_metadata().and_then(|_| cand.canonicalize()) {
@@ -273,6 +259,7 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
         }
         return Err(unverified(t("mise_claude.err.not_regular_exec")));
     }
+    verified(!linked, t("mise_agents.err.target_unverified"))?;
     Ok(None)
 }
 impl Session {
@@ -289,7 +276,6 @@ impl Session {
         let mut rows = Vec::new();
         for e in entries {
             let p = e.path();
-            p.symlink_metadata().map_err(|err| rerr(&p, &err))?;
             if let Ok(v) = e.file_name().into_string()
                 && let Some(r) = scan_one(&p, v, &spec.executable)?
             {
@@ -362,8 +348,8 @@ pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::R
         return app::stop(t("mise_agents.err.need_manager_scope"));
     }
     let (tool, ver) = match (uninstall, id.rsplit_once('@')) {
-        (true, Some((t_id, v))) => (t_id, Some(v)),
-        (true, None) => return app::stop(t("mise_agents.err.uninstall_need_ver")),
+        (true, Some((t_id, v))) if managed(id).is_none() => (t_id, Some(v)),
+        (true, _) => return app::stop(t("mise_agents.err.uninstall_need_ver")),
         (false, _) => (id, None),
     };
     let Some(spec) = managed(tool) else {
