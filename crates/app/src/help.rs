@@ -71,14 +71,7 @@ fn localize_cmd(mut cmd: Command, parents: &[String], root: bool) -> Command {
         }
         a
     });
-    let subs: Vec<_> = cmd
-        .get_subcommands()
-        .map(|s| s.get_name().to_owned())
-        .collect();
-    for s in subs {
-        cmd = cmd.mut_subcommand(s, |sub| localize_cmd(sub, &path, false));
-    }
-    cmd
+    cmd.mut_subcommands(|sub| localize_cmd(sub, &path, false))
 }
 fn flag(id: &'static str, s: char, act: ArgAction, h: &'static str) -> Arg {
     Arg::new(id)
@@ -98,23 +91,14 @@ fn base(cmd: Command, col: bool, tpl: String) -> Command {
 fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Command {
     let (root, mut path) = (parents.is_empty(), parents.to_vec());
     path.push(if root { "mo" } else { command.get_name() }.into());
-    let prev = inherited
-        || command
-            .get_arguments()
-            .any(|a| a.get_long() == Some("preview") && a.is_global_set());
+    let prev = inherited || global_preview(&command);
     let block = if root {
         index_block(&command, col)
     } else {
         let mut b = String::from(t("help.usage_hdr"));
-        for (u, _, _) in entries(&command, &path, prev) {
-            let _ = writeln!(b, "  {u}");
-        }
+        write_usage(&mut b, &command, &path, prev);
         b
     };
-    let subs: Vec<String> = command
-        .get_subcommands()
-        .map(|s| s.get_name().into())
-        .collect();
     let (no_pos, opt) = (
         command.get_positionals().next().is_none(),
         t("help.options"),
@@ -143,10 +127,7 @@ fn stamp(command: Command, parents: &[String], inherited: bool, col: bool) -> Co
     if no_pos {
         cmd = cmd.disable_help_subcommand(false);
     }
-    for n in subs {
-        cmd = cmd.mut_subcommand(n, |s| stamp(s, &path, prev, col));
-    }
-    cmd
+    cmd.mut_subcommands(|s| stamp(s, &path, prev, col))
 }
 fn fix_help(mut cmd: Command, col: bool, inside: bool) -> Command {
     let is_h = cmd.get_name() == "help";
@@ -199,29 +180,20 @@ pub(crate) fn index_block(cmd: &Command, col: bool) -> String {
     }
     b
 }
-fn entries(cmd: &Command, path: &[String], inherited: bool) -> Vec<(String, String, &'static str)> {
+fn global_preview(cmd: &Command) -> bool {
+    cmd.get_arguments()
+        .any(|a| a.get_long() == Some("preview") && a.is_global_set())
+}
+fn write_usage(out: &mut String, cmd: &Command, path: &[String], prev: bool) {
     let subs = kids(cmd);
     if subs.is_empty() {
-        let ab = cmd
-            .get_about()
-            .map_or_else(String::new, ToString::to_string);
-        return vec![(
-            usage_line(path, cmd, inherited),
-            ab,
-            note(path).unwrap_or(""),
-        )];
+        let _ = writeln!(out, "  {}", usage_line(path, cmd, prev));
     }
-    let prev = inherited
-        || cmd
-            .get_arguments()
-            .any(|a| a.get_long() == Some("preview") && a.is_global_set());
-    let mut out = Vec::new();
-    for c in subs {
-        let mut p = path.to_vec();
-        p.push(c.get_name().into());
-        out.extend(entries(c, &p, prev));
+    for sub in subs {
+        let mut next = path.to_vec();
+        next.push(sub.get_name().into());
+        write_usage(out, sub, &next, prev || global_preview(sub));
     }
-    out
 }
 fn note(path: &[String]) -> Option<&'static str> {
     let ps: Vec<_> = path.iter().map(String::as_str).collect();
