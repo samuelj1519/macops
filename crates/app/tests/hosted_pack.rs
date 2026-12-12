@@ -672,3 +672,46 @@ fn run_menu(fixture: &Fixture, scenario: &str) -> io::Result<()> {
     assert!(output.status.success(), "{}", outcome(&output));
     Ok(())
 }
+
+#[test]
+fn valid_host_timestamps_exercise_uniqueness_before_and_after_refresh() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.tracked_claude()?;
+    let lock = format!("{CLAUDE}/{LOCK}");
+    let conflict = r#"{"version":3,"skills":{"demo":{"source":"owner/pack","installMode":"copy","updatedAt":"2099-01-01T00:00:00.000Z"},"Demo":{"source":"other/pack","installMode":"copy","updatedAt":"2099-01-01T00:00:00.000Z"}}}"#;
+    f.put(&lock, conflict)?;
+    let op = ["upgrade", PACK, "--host", "claude"];
+    let pre = f.run(&op)?;
+    assert_eq!(pre.status.code(), Some(1), "{}", outcome(&pre));
+    assert!(
+        outcome(&pre).contains("Cannot uniquely identify skill · demo"),
+        "{}",
+        outcome(&pre)
+    );
+    assert_eq!(f.calls()?, "");
+    assert_eq!(fs::read_to_string(f.home().join(&lock))?, conflict);
+    f.put(&lock, INITIAL)?;
+    fs::write(
+        f.0.join("bin/npx"),
+        format!(
+            "#!/bin/sh\necho call >> \"$HOME/native.log\"\nprintf '%s' '{conflict}' > \"$HOME/{lock}\"\n"
+        ),
+    )?;
+    let post = f.run(&op)?;
+    assert_eq!(post.status.code(), Some(5), "{}", outcome(&post));
+    assert_eq!(
+        outcome(&post)
+            .matches("Cannot uniquely identify skill · demo")
+            .count(),
+        2,
+        "{}",
+        outcome(&post)
+    );
+    assert_eq!(f.calls()?, "call\n");
+    assert_eq!(fs::read_to_string(f.home().join(&lock))?, conflict);
+    assert_eq!(
+        fs::read_to_string(f.home().join(".claude/skills/demo/SKILL.md"))?,
+        "original\n"
+    );
+    Ok(())
+}
