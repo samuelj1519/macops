@@ -2379,7 +2379,7 @@ m, s = pty.openpty()
 env = {"HOME": home, "PATH": path, "TERM": "xterm-256color", "NO_COLOR": "1"}
 p = subprocess.Popen([mo, "pack", "upgrade", "owner/pack", "--scope", "user", "--manager", "skills"], cwd=home, stdin=s, stdout=s, stderr=s, env=env)
 os.close(s)
-buf, mutated, sent = bytearray(), False, False
+buf, mutated = bytearray(), False
 end = time.monotonic() + 8
 while time.monotonic() < end and p.poll() is None:
     if select.select([m], [], [], 0.1)[0]:
@@ -2388,7 +2388,7 @@ while time.monotonic() < end and p.poll() is None:
             if not c: break
             buf.extend(c)
         except OSError: break
-    if not mutated and b"owner/pack" in buf:
+    if not mutated and b"owner/pack" in buf and b"Enter confirm" in buf:
         if case == "member-collision":
             open(lock, "w").write(json.dumps({"version":3,"skills":{"demo":{"source":"owner/pack"},"Demo":{"source":"other/pack"}}}))
         elif case == "new-peer-collision":
@@ -2400,11 +2400,14 @@ while time.monotonic() < end and p.poll() is None:
             open(lock, "w").write(json.dumps({"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":"other/other"}}}))
         mutated = True
         os.write(m, b"\r")
-        sent = True
-    elif sent:
-        try: os.write(m, b"\r")
-        except OSError: pass
-rc = p.wait(timeout=3); os.close(m); sys.stdout.buffer.write(buf); sys.exit(rc)
+try:
+    rc = p.wait(timeout=3)
+finally:
+    if p.poll() is None: p.kill(); p.wait()
+    os.close(m)
+    sys.stdout.buffer.write(buf)
+assert mutated
+sys.exit(rc)
 "#;
         let path = format!("{}:/usr/bin:/bin", fixture.0.join("bin").display());
         let out = Command::new("python3")
@@ -2542,5 +2545,460 @@ fn round4_p1_11_p2_19_skill_install_collision_disk_manager_claude_proj_and_docto
     ])?;
     assert_eq!(doc.status.code(), Some(5), "{}", text(&doc));
     assert!(text(&doc).contains("Unverified"), "{}", text(&doc));
+    Ok(())
+}
+
+#[test]
+fn shared_install_checks_request_and_actual_write_set() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let home = f.home();
+    let op = [
+        "pack",
+        "install",
+        "owner/pack",
+        "--scope",
+        "user",
+        "--manager",
+        "skills",
+    ];
+    let go = |args: &[&str]| f.mo(&[&op[..], args].concat());
+    let dup = go(&["--member", "demo", "--member", "Demo"])?;
+    assert_eq!(dup.status.code(), Some(4), "{}", text(&dup));
+    assert!(text(&dup).contains("Vercel native name may match another skill"));
+    let outside = home.join("outside");
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("SKILL.md"), "unchanged")?;
+    f.skill("demo")?;
+    symlink(&outside, home.join(".agents/skills/other"))?;
+    let both = r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":"owner/pack"}}}"#;
+    f.lock(both)?;
+    for args in [&["--member", "other"][..], &["--all-members"]] {
+        let out = go(args)?;
+        assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    }
+    assert!(!home.join("npx.log").exists());
+    f.script("npx", "#!/bin/sh\necho \"$*\" >> \"$HOME/npx.log\"\n")?;
+    let one = go(&["--member", "demo"])?;
+    assert_eq!(one.status.code(), Some(0), "{}", text(&one));
+    assert_eq!(fs::read_to_string(outside.join("SKILL.md"))?, "unchanged");
+    fs::remove_file(home.join(".agents/skills/other"))?;
+    f.skill("other")?;
+    let all = go(&["--all-members"])?;
+    assert_eq!(all.status.code(), Some(0), "{}", text(&all));
+    let log = fs::read_to_string(home.join("npx.log"))?;
+    let calls: Vec<_> = log.lines().collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].ends_with("skills add owner/pack --agent codex --global --skill demo"));
+    assert!(calls[1].ends_with("skills add owner/pack --agent codex --global --skill *"));
+    Ok(())
+}
+
+#[test]
+fn single_vercel_member_ignores_unrelated_pack_collisions() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.skill("demo")?;
+    f.skill("other")?;
+    f.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":"owner/pack"},"Other":{"source":"another/pack"}}}"#)?;
+    f.script("npx", "#!/bin/sh\necho \"$*\" >> \"$HOME/npx.log\"\n")?;
+    for (args, rc) in [
+        (
+            &[
+                "skill",
+                "install",
+                "demo",
+                "--source",
+                "owner/pack",
+                "--scope",
+                "user",
+            ][..],
+            0,
+        ),
+        (
+            &["skill", "upgrade", "demo", "--scope", "user", "--preview"],
+            0,
+        ),
+        (
+            &[
+                "pack",
+                "upgrade",
+                "owner/pack",
+                "--scope",
+                "user",
+                "--preview",
+            ],
+            4,
+        ),
+        (
+            &[
+                "skill",
+                "install",
+                "other",
+                "--source",
+                "owner/pack",
+                "--scope",
+                "user",
+            ],
+            4,
+        ),
+    ] {
+        let out = f.mo(args)?;
+        assert_eq!(out.status.code(), Some(rc), "{args:?} {}", text(&out));
+    }
+    assert_eq!(
+        fs::read_to_string(f.home().join("npx.log"))?
+            .lines()
+            .count(),
+        1
+    );
+    f.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{}}}"#)?;
+    let args = [
+        "skill",
+        "upgrade",
+        "demo",
+        "--scope",
+        "user",
+        "--manager",
+        "skills",
+        "--preview",
+    ];
+    let out = f.mo(&args)?;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    f.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"},"Demo":{}}}"#)?;
+    let out = f.mo(&args)?;
+    assert!(!out.status.success(), "{}", text(&out));
+    Ok(())
+}
+
+#[test]
+fn shared_install_requires_each_requested_member_in_the_selected_source() -> io::Result<()> {
+    for (mode, rc) in [
+        ("complete", 0),
+        ("no-lock", 5),
+        ("missing-record", 5),
+        ("missing-file", 5),
+        ("wrong-source", 5),
+    ] {
+        let f = Fixture::new()?;
+        for n in ["demo", "peer", "neighbor"] {
+            f.skill(n)?;
+        }
+        let mut lock = serde_json::json!({"version":3,"skills":{"demo":{"source":"owner/pack"},"peer":{"source":"owner/pack"},"neighbor":{"source":"owner/pack"}}});
+        match mode {
+            "missing-record" => {
+                lock["skills"].as_object_mut().unwrap().remove("peer");
+            }
+            "missing-file" => fs::remove_file(f.home().join(".agents/skills/peer/SKILL.md"))?,
+            "wrong-source" => lock["skills"]["peer"]["source"] = "other/repo".into(),
+            _ => {}
+        }
+        let write = if mode == "no-lock" {
+            String::new()
+        } else {
+            format!("printf '%s' '{lock}' > \"$HOME/.agents/.skill-lock.json\"")
+        };
+        f.script(
+            "npx",
+            &format!("#!/bin/sh\necho \"$*\" >> \"$HOME/npx.log\"\n{write}\n"),
+        )?;
+        let out = f.mo(&[
+            "pack",
+            "install",
+            "owner/pack",
+            "--scope",
+            "user",
+            "--member",
+            "demo",
+            "--member",
+            "peer",
+        ])?;
+        assert_eq!(out.status.code(), Some(rc), "{mode} {}", text(&out));
+        let calls = fs::read_to_string(f.home().join("npx.log"))?;
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.trim_end().ends_with("--skill demo peer"));
+        if rc == 5 {
+            assert!(
+                text(&out).contains("readback unverified") && !text(&out).contains("Verified ")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_invalid_project_never_cleans_only_the_home() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let d = f.home().join(".agents/skills/stale");
+    symlink("missing", &d)?;
+    for p in ["missing", "not-a-repo"] {
+        if p == "not-a-repo" {
+            fs::create_dir(f.home().join(p))?;
+        }
+        let out = f.mo(&["--project-dir", p, "skill", "doctor", "--fix"])?;
+        assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+        assert!(!text(&out).contains("No dangling") && !out.stderr.is_empty());
+        assert_eq!(d.read_link().ok().as_deref(), Some(Path::new("missing")));
+    }
+    Ok(())
+}
+
+#[test]
+fn wrong_host_field_types_are_not_default_values() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.skill("demo")?;
+    for dir in [".codex", ".grok", ".zcode/cli"] {
+        fs::create_dir_all(f.home().join(dir))?;
+    }
+    let show = || f.mo(&["skill", "show", "demo", "--scope", "user", "--json"]);
+    let manifest = f.home().join(".agents/skills/demo/SKILL.md");
+    let invalid_mapping =
+        serde_json::json!({"skills":{manifest.to_string_lossy():{"enable":"off"}}}).to_string();
+    for (cx, gr, zc) in [
+        (
+            "[[skills.config]]\nname='demo'\nenabled='false'",
+            "[skills]\ndisabled='demo'",
+            r#"{"skills":[]}"#,
+        ),
+        (
+            "[skills]\nconfig=1",
+            "[skills]\ndisabled=['other',1]",
+            r#"{"skills":{"enabled":"false"}}"#,
+        ),
+        ("skills=true", "skills=[]", "[]"),
+        (
+            "[[skills.config]]\nname=42",
+            "[skills]\ndisabled=false",
+            &invalid_mapping,
+        ),
+    ] {
+        fs::write(f.home().join(".codex/config.toml"), cx)?;
+        fs::write(f.home().join(".grok/config.toml"), gr)?;
+        fs::write(f.home().join(".zcode/cli/config.json"), zc)?;
+        let result = show()?;
+        assert!(result.status.success(), "{}", text(&result));
+        let doc: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        for state in [
+            "Codex · TOML unverified",
+            "Grok · TOML unverified",
+            "ZCode · JSON unverified",
+            "Kimi · auto + manual",
+        ] {
+            assert!(doc.to_string().contains(state), "{state}: {doc}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn project_upgrade_rechecks_selected_worktree_after_picker() -> io::Result<()> {
+    let driver = r#"
+import os,pty,select,shutil,subprocess,sys,time
+mo,home,path,case=sys.argv[1:]
+root=os.path.join(home,'proj')
+sub=os.path.join(root,'sub')
+os.makedirs(os.path.join(root,'.agents/skills/demo'))
+os.makedirs(sub)
+def init(repo):
+    for name in ['refs','objects']: os.makedirs(os.path.join(repo,'.git',name))
+    open(os.path.join(repo,'.git/HEAD'),'w').write('ref: refs/heads/main\n')
+init(root)
+single=case=='single'
+if single:
+    os.mkdir(home+'/other')
+    open(home+'/other/SKILL.md','w').write('---\nname: other\n---\n')
+    os.symlink(home+'/other',root+'/.agents/skills/other')
+open(root+'/skills-lock.json','w').write('{"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":"owner/pack"}}}')
+open(os.path.join(root,'.agents/skills/demo/SKILL.md'),'w').write('---\nname: demo\n---\n')
+m,s=pty.openpty()
+env=dict(HOME=home,PATH=path,TERM='xterm-256color',NO_COLOR='1')
+cmd=['skill','upgrade','demo'] if single else ['pack','upgrade','owner/pack']
+p=subprocess.Popen([mo,'--project-dir',sub,*cmd,'--scope','project','--manager','skills'],cwd=home,stdin=s,stdout=s,stderr=s,env=env)
+os.close(s)
+seen=False
+buf=bytearray()
+end=time.monotonic()+7
+try:
+    while time.monotonic()<end and p.poll() is None:
+        if select.select([m],[],[],0.2)[0]:
+            try: data=os.read(m,8192)
+            except OSError: break
+            if not data: break
+            buf.extend(data)
+        if not seen and (b'demo' if single else b'owner/pack') in buf:
+            if case=='lost': os.rename(root+'/.git',root+'/.old')
+            elif case=='replace':
+                os.rename(root,root+'-old')
+                shutil.copytree(root+'-old',root)
+            elif case=='nested': init(sub)
+            else: open(root+'/unrelated','w').write('local edit')
+            seen=True
+            os.write(m,b'\r')
+    assert seen
+    rc=p.wait(timeout=3)
+finally:
+    if p.poll() is None: p.kill();p.wait()
+    os.close(m)
+sys.stdout.buffer.write(buf)
+sys.exit(rc)
+"#;
+    for case in ["edit", "single", "lost", "replace", "nested"] {
+        let f = Fixture::new()?;
+        f.script(
+            "npx",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/npx.log\"\n",
+        )?;
+        let path = format!("{}:/usr/bin:/bin", f.0.join("bin").display());
+        let out = Command::new("python3")
+            .args(["-c", driver, env!("CARGO_BIN_EXE_macops")])
+            .arg(f.home())
+            .args([&path, case])
+            .output()?;
+        let log = f.home().join("npx.log");
+        if matches!(case, "edit" | "single") {
+            assert_eq!(out.status.code(), Some(0), "{case}: {}", text(&out));
+            let writes = fs::read_to_string(log)?;
+            assert_eq!(writes.lines().count(), 1);
+            let member = if case == "single" { "demo " } else { "" };
+            assert!(
+                writes.contains(&format!(
+                    "-C {}/proj skills update {member}--project --source owner/pack",
+                    f.home().display()
+                )),
+                "{writes}"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(4), "{case}: {}", text(&out));
+            assert!(!log.exists(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gh_upgrade_checks_member_paths_after_final_list() -> io::Result<()> {
+    for (at, what) in [(0, "demo"), (1, "demo"), (3, "demo"), (3, "root")] {
+        let f = Fixture::new()?;
+        f.skill("demo")?;
+        f.script("gh",&format!(r#"#!/bin/sh
+set -eu
+root="$HOME/.agents/skills"
+case "$2" in
+list)
+    echo list >> "$HOME/lists"
+    printf '[{{"skillName":"demo","sourceURL":"https://github.com/owner/pack","path":"%s/demo"}}]' "$root"
+    if [ "$(wc -l < "$HOME/lists")" -eq {at} ]; then
+        dir="$root/demo"
+        if [ "{what}" = root ]; then dir="$root"; fi
+        mv "$dir" "$HOME/away"
+        ln -s "$HOME/away" "$dir"
+    fi
+    ;;
+update) echo "$*" >> "$HOME/writes"; exit 23 ;;
+*) exit 91 ;;
+esac
+"#))?;
+        let out = f.mo(&[
+            "skill",
+            "upgrade",
+            "demo",
+            "--manager",
+            "gh-skill",
+            "--scope",
+            "user",
+        ])?;
+        let log = f.home().join("writes");
+        if at == 0 {
+            assert_eq!(out.status.code(), Some(23), "{}", text(&out));
+            assert_eq!(
+                fs::read_to_string(log)?,
+                format!(
+                    "skill update demo --dir {}/.agents/skills\n",
+                    f.home().display()
+                )
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(4), "{at} {what}: {}", text(&out));
+            assert!(!log.exists());
+            assert!(f.home().join("away").is_dir());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gh_install_proves_member_source_and_destination() -> io::Result<()> {
+    for (mode, rc) in [
+        ("exact", 0),
+        ("missing", 5),
+        ("peer", 5),
+        ("duplicate", 5),
+        ("other-dir", 5),
+    ] {
+        let f = Fixture::new()?;
+        let h = f.home();
+        let source = h.join("src");
+        for (dir, name) in [("unlike-name", "demo"), ("peer", "peer")] {
+            let p = source.join("skills").join(dir);
+            fs::create_dir_all(&p)?;
+            fs::write(
+                p.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test\n---\n"),
+            )?;
+        }
+        f.skill("manual")?;
+        let sk = h.join(".agents/skills");
+        let manual =
+            serde_json::json!({"skillName":"manual","sourceURL":"","path":sk.join("manual")});
+        let origin = match mode {
+            "missing" => PathBuf::new(),
+            "peer" => source.join("skills/peer"),
+            _ => source.join("skills/unlike-name"),
+        };
+        let p = if mode == "other-dir" { "other" } else { "demo" };
+        let mut rows = vec![
+            manual,
+            serde_json::json!({"skillName":"demo","sourceURL":origin,"path":sk.join(p)}),
+        ];
+        if mode == "duplicate" {
+            rows.push(
+                serde_json::json!({"skillName":"demo","sourceURL":"","path":sk.join("demo")}),
+            );
+        }
+        fs::write(h.join("after.json"), serde_json::to_vec(&rows)?)?;
+        f.script("gh",&format!(r#"#!/bin/sh
+set -eu
+case "$2" in
+list)
+    if [ -f "$HOME/writes" ]; then echo read >> "$HOME/reads"; cat "$HOME/after.json"; else echo '[]'; fi ;;
+install)
+    if [ "$4" = --dir ]; then printf 'demo\tDesc\npeer\tOther\n'; exit 0; fi
+    echo "$*" >> "$HOME/writes"
+    mkdir -p "$HOME/.agents/skills/{p}"
+    cp "$HOME/src/skills/unlike-name/SKILL.md" "$HOME/.agents/skills/{p}/SKILL.md" ;;
+*) exit 91 ;;
+esac
+"#))?;
+        let out = f.mo(&[
+            "skill",
+            "install",
+            "demo",
+            "--source",
+            source.to_str().unwrap(),
+            "--scope",
+            "user",
+            "--manager",
+            "gh-skill",
+        ])?;
+        assert_eq!(out.status.code(), Some(rc), "{mode}: {}", text(&out));
+        assert_eq!(fs::read_to_string(h.join("writes"))?.lines().count(), 1);
+        assert_eq!(
+            fs::read_to_string(h.join("reads"))?.lines().count(),
+            if rc == 0 { 1 } else { 2 }
+        );
+        assert_eq!(text(&out).contains("Confirmed 1/1"), rc == 0);
+        assert_eq!(
+            fs::read_to_string(sk.join("manual/SKILL.md"))?,
+            "---\nname: manual\n---\n"
+        );
+    }
     Ok(())
 }

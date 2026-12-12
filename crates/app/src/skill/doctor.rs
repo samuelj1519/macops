@@ -38,14 +38,19 @@ pub(super) fn symlink_status(p: &Path) -> Option<Result<LinkId, io::Error>> {
 fn scan_dangling(ctx: Ctx<'_>) -> Res<Scan> {
     let (home, mut found, mut unv) = (dispatch::home()?, Vec::new(), Vec::new());
     let mut bases = vec![home.path.clone()];
-    if let Ok(cwd) = dispatch::cwd(ctx.0, ctx.1) {
-        match dispatch::worktree(&cwd.path, &home.path) {
+    match dispatch::cwd(ctx.0, ctx.1) {
+        Ok(cwd) => match dispatch::worktree(&cwd.path, &home.path) {
             Ok(wt) => bases.push(wt.root.path),
             Err(e) if ctx.1.is_some() || dispatch::has_git_marker(&cwd.path, &home.path) => {
                 unv.push((cwd.path, e));
             }
             Err(_) => {}
-        }
+        },
+        Err(e) if ctx.1.is_some() => unv.push((ctx.1.unwrap_or_default().into(), e)),
+        Err(_) => {}
+    }
+    if ctx.1.is_some() && !unv.is_empty() {
+        return Ok((found, unv, None));
     }
     let mut cz_err: Option<String> = None;
     let managed = match chezmoi::managed_symlinks() {

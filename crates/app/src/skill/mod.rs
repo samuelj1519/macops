@@ -27,6 +27,7 @@ type Res<T = ()> = Result<T, String>;
 type Io = io::Result<ExitCode>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scope(
+    // Execution root, skill directory, original caller for rediscovery, selected worktree.
     pub(super) Identity,
     pub(super) PathBuf,
     pub(super) Identity,
@@ -41,14 +42,14 @@ impl Scope {
         if matches!(val, "user" | "global") || Path::new(val) == user {
             return Ok(Self(home.clone(), user, home, None));
         }
-        let wt = dispatch::worktree(&dispatch::cwd(ctx.0, ctx.1)?.path, &home.path)?;
+        let start = dispatch::cwd(ctx.0, ctx.1)?;
+        let wt = dispatch::worktree(&start.path, &home.path)?;
         let root = wt.root.path.join(".agents/skills");
         ok_or(
             val == "project" || Path::new(val) == root,
             t("skill.err_scope_choices"),
         )?;
-        let base = wt.root.clone();
-        Ok(Self(base.clone(), root, base, Some(wt)))
+        Ok(Self(wt.root.clone(), root, start, Some(wt)))
     }
 }
 // 0: name, 1: manager, 2: source, 3: version, 4: path, 5: root
@@ -225,7 +226,7 @@ pub(super) fn launch(mgr: &str, sc: &Scope, prog: Option<&Identity>) -> Res<Laun
         Some(p) => p.path.clone(),
         None => dispatch::executable(bin, &["shims"])?.path,
     };
-    let mut env = environment(&sc.2.path)?;
+    let mut env = environment(&sc.0.path)?;
     for k in KEYS.split(' ').take([2, 6][usize::from(mgr == GH)]) {
         if let Some(v) = env::var_os(k) {
             env.insert(k.into(), v);
@@ -248,7 +249,7 @@ pub(super) fn query(ln: &Launch, sc: &Scope, args: &[String], gh: bool) -> Res<S
     for k in vars.split(' ') {
         cmd.env.insert(k.into(), "1".into());
     }
-    dispatch::query(&cmd, &sc.2.path, args)
+    dispatch::query(&cmd, &sc.0.path, args)
 }
 pub(super) fn skill_md_ok(p: &Path) -> Res<bool> {
     let mf = p.join("SKILL.md");
@@ -259,10 +260,13 @@ pub(super) fn skill_md_ok(p: &Path) -> Res<bool> {
     }
 }
 pub(super) fn gh_inventory(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
-    match sc.1.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{} · {e}", sc.1.display())),
-        Ok(_) => {}
+    let mut rows = gh_rows(ln, sc)?;
+    rows.retain(|r| !r.2.is_empty());
+    Ok(rows)
+}
+fn gh_rows(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
+    if !util::present(&sc.1)? {
+        return Ok(Vec::new());
     }
     let dir = sc.1.to_string_lossy();
     let flds = "skillName,sourceURL,scope,version,pinned,path";
@@ -275,11 +279,10 @@ pub(super) fn gh_inventory(ln: &Launch, sc: &Scope) -> Res<Vec<Skill>> {
         .ok_or_else(|| t("skill.err_catalog_not_array"))?
     {
         let n = util::need(jstr(r, "skillName"), "skill.err_catalog_unverified")?;
-        let s = r.get("sourceURL").and_then(serde_json::Value::as_str);
-        let s = util::need(s, "skill.err_catalog_unverified")?;
-        if s.is_empty() {
-            continue;
-        }
+        let s = util::need(
+            r.get("sourceURL").and_then(serde_json::Value::as_str),
+            "skill.err_catalog_unverified",
+        )?;
         let mut p = PathBuf::from(util::need(jstr(r, "path"), "skill.err_catalog_unverified")?);
         if p.file_name().is_some_and(|f| f == "SKILL.md") {
             p.pop();
@@ -326,7 +329,7 @@ fn inventory(scs: &[Scope], home: &Path, sel: Option<&str>) -> (Vec<Skill>, Vec<
         });
         let (mut native, mut missing, mut notices) = (Vec::new(), Vec::new(), Vec::new());
         for sc in scs {
-            match pack::observed(sc, VERCEL) {
+            match pack::vercel_rows(sc, pack::Selection::Read(None)) {
                 Ok(v) => native.extend(v),
                 Err(e) => notices.push((VERCEL, e)),
             }
@@ -531,17 +534,16 @@ pub(crate) fn dest(name: &str, mgr: &str) -> String {
     }
 }
 pub(super) fn mutation_paths(sc: &Scope, names: &[String], mgr: &str) -> Res {
+    if let Some(wt) = &sc.3 {
+        let cur = dispatch::worktree(&sc.2.path, &dispatch::home()?.path)?;
+        ok_or(&cur == wt, t("cap_skills.err_changed_after_preview"))?;
+    }
     dispatch::path_chain(&sc.0.path, &sc.1)?;
     if sc.1.exists() {
         Identity::directory(&sc.1)?;
     }
     for n in names {
-        let leaf = if mgr == VERCEL {
-            dest(n, mgr)
-        } else {
-            n.clone()
-        };
-        dispatch::path_chain(&sc.0.path, &sc.1.join(leaf).join("SKILL.md"))?;
+        dispatch::path_chain(&sc.0.path, &sc.1.join(n).join("SKILL.md"))?;
     }
     if mgr == VERCEL {
         let (a, lock) = pack::vercel_lock_path(sc)?;

@@ -1,7 +1,7 @@
 //! GitHub CLI (`gh skill`) single-member and pack installation.
 use super::vercel::{read_head, same_source, skill_name};
 use super::{
-    GH, Io, Member, Res, Scope, Skill, catalog, dest, gh_inventory, launch, mutation_paths, query,
+    GH, Io, Member, Res, Scope, Skill, catalog, dest, gh_rows, launch, mutation_paths, query,
 };
 use crate::dispatch::{self, Identity, Operation};
 use crate::i18n::{t, tf1, tf2};
@@ -21,22 +21,13 @@ fn resolve_gh(
     let ((src, loc), cat) = (s, catalog(ln, sc, GH, s.0)?);
     let mut sel = if all { cat.clone() } else { Vec::new() };
     for req in reqs.iter().filter(|_| !all) {
-        let ex = req.matches('/').count() >= 2
-            || req.split('/').any(|p| p == "skills")
-            || req.ends_with("/SKILL.md");
-        let name = if ex {
+        let name = if is_path(req) {
             ok_t(
                 req.split('/').all(dispatch::scalar),
                 "skill.err_member_exact",
             )?;
             if let Some(d) = loc {
-                let mut p = d.join(req);
-                if !req.ends_with("/SKILL.md") {
-                    p.push("SKILL.md");
-                }
-                dispatch::path_chain(d, &p)?;
-                let hd = read_head(&p).ok().and_then(|t| skill_name(&t));
-                need(hd, "skill.err_member_file_unverified")?
+                local_member(d, &d.join(req.trim_end_matches("/SKILL.md")))?
             } else {
                 let args = ["skill", "preview", src, req].map(str::to_owned);
                 let pv = query(ln, sc, &args, true)?;
@@ -70,20 +61,46 @@ fn resolve_gh(
     mutation_paths(sc, &ns, GH)?;
     Ok(sel)
 }
-fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Option<Skill>>> {
-    let (rows, mut out) = (gh_inventory(ln, sc)?, Vec::with_capacity(ms.len()));
-    for (_, mn) in ms {
-        let d = dest(mn, GH);
-        let mut it = rows.iter().filter(|r| {
-            (r.0 == *mn || r.4.file_name().is_some_and(|n| n == d.as_str()))
-                && same_source(&r.2, src)
-        });
-        let found = it.next().cloned();
-        let msg = tf1("skill.err_source_readback_ambiguous", "name", mn);
-        ok_or(it.next().is_none(), &msg)?;
-        out.push(found);
+fn is_path(req: &str) -> bool {
+    req.matches('/').count() >= 2
+        || req.split('/').any(|p| p == "skills")
+        || req.ends_with("/SKILL.md")
+}
+fn local_member(root: &Path, dir: &Path) -> Res<String> {
+    let file = dir.join("SKILL.md");
+    dispatch::path_chain(root, &file)?;
+    need(
+        skill_name(&read_head(&file)?),
+        "skill.err_member_file_unverified",
+    )
+}
+fn member_origin(src: &str, actual: &str, (sel, name): &Member) -> bool {
+    if !same_source(actual, src) {
+        return false;
     }
-    Ok(out)
+    let id = sel.trim_end_matches("/SKILL.md");
+    if !Path::new(src).is_absolute() {
+        let target = actual.split_once("/tree/").map(|(_, path)| Path::new(path));
+        return target.map_or(!is_path(sel), |p| p.ends_with(id));
+    }
+    let dir = Path::new(actual.strip_prefix("file://").unwrap_or(actual));
+    (!is_path(sel) || Path::new(src).join(id) == dir)
+        && local_member(Path::new(src), dir).as_ref() == Ok(name)
+}
+fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Option<Skill>>> {
+    let rows = gh_rows(ln, sc)?;
+    let read = |member: &Member| {
+        let n = &member.1;
+        let path = sc.1.join(n);
+        let mut it = rows.iter().filter(|r| r.0 == *n || r.4 == path);
+        let found = it.next();
+        let msg = tf1("skill.err_source_readback_ambiguous", "name", n);
+        ok_or(it.next().is_none(), &msg)?;
+        Ok(found
+            .filter(|r| r.0 == *n && r.4 == path && member_origin(src, &r.2, member))
+            .cloned())
+    };
+    ms.iter().map(read).collect()
 }
 pub(super) fn install_gh(
     src: &str,
@@ -104,27 +121,26 @@ pub(super) fn install_gh(
     let mut args = ["skill", "install", src, pick].map(str::to_owned).to_vec();
     args.extend(local.is_some().then(|| "--from-local".into()));
     args.extend(["--dir".into(), disp(&sc.1)]);
-    let before = if sc.1.exists() {
-        observed_gh(&ln, sc, src, &ms).ok()
-    } else {
-        Some(vec![None; ms.len()])
-    };
+    let before = observed_gh(&ln, sc, src, &ms).ok();
     let key = ObjectKey::new(GH, src, &sc.1.to_string_lossy());
     let sels: Vec<_> = ms.iter().map(|(s, _)| s.as_str()).collect();
     let tag = crate::i18n::pick(all, "skill.tag_member", "skill.tag_pack");
     let imp = format!("{tag} · {}", sels.join(", "));
     let hd = (t("skill.op_install_skill"), &key, imp.as_str());
-    let op = Operation::new(hd, (&ln, &sc.2.path, &args), (sc.3.is_some(), &[]));
+    let op = Operation::new(hd, (&ln, &sc.0.path, &args), (sc.3.is_some(), &[]));
     let verify = || {
         let same = resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms;
         ok_t(same, "skill.err_preview_changed")
     };
     let read = || {
         let cur = observed_gh(&ln, sc, src, &ms)?;
-        let done = cur.iter().filter(|s| s.is_some()).count().to_string();
+        ok_t(
+            cur.iter().all(Option::is_some),
+            "cap_skills.err_readback_incomplete",
+        )?;
         let tot = ms.len().to_string();
         let chg = before.as_ref().is_some_and(|p| *p != cur);
-        let msg = tf2("skill.confirmed_ratio", "done", &done, "total", &tot);
+        let msg = tf2("skill.confirmed_ratio", "done", &tot, "total", &tot);
         Ok((chg, msg))
     };
     Ok(op.run(pv, verify, read, |ok| match (ok, &local) {

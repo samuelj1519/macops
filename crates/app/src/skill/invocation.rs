@@ -112,10 +112,20 @@ fn same(cfg: &str, mf: &Path, canon: &Path) -> bool {
     let p = Path::new(cfg);
     p == mf || p == canon || p.canonicalize().is_ok_and(|r| r == canon)
 }
-fn tarr<'a>(v: Option<&'a Toml>, k: &str) -> &'a [Toml] {
-    v.and_then(|s| s.get(k))
-        .and_then(Toml::as_array)
-        .map_or(&[], Vec::as_slice)
+#[derive(serde::Deserialize)]
+struct CodexRule {
+    path: Option<String>,
+    name: Option<String>,
+    enabled: Option<bool>,
+}
+fn rules<T: serde::de::DeserializeOwned>(doc: &Toml, key: &str) -> Option<Vec<T>> {
+    let Some(sk) = doc.get("skills") else {
+        return Some(Vec::new());
+    };
+    match sk.as_table()?.get(key) {
+        None => Some(Vec::new()),
+        Some(v) => v.clone().try_into().ok(),
+    }
 }
 fn observe(
     ag: A,
@@ -142,36 +152,45 @@ fn observe(
             else {
                 return ("?", t("skill_inv.state_toml_unverified"), cfg);
             };
-            let sk = doc.get("skills");
             if ag == A::Codex {
-                let hit = tarr(sk, "config").iter().rev().find(|i| {
-                    let by_p = i
-                        .get("path")
-                        .and_then(Toml::as_str)
-                        .is_some_and(|p| same(p, &mf, &canon));
-                    i.get("name").and_then(Toml::as_str) == Some(&row.0) || by_p
+                let Some(rules) = rules::<CodexRule>(&doc, "config") else {
+                    return ("?", t("skill_inv.state_toml_unverified"), cfg);
+                };
+                let hit = rules.iter().rev().find(|r| {
+                    r.name.as_ref() == Some(&row.0)
+                        || r.path.as_deref().is_some_and(|p| same(p, &mf, &canon))
                 });
-                match hit.and_then(|x| x.get("enabled")).and_then(Toml::as_bool) {
+                match hit.and_then(|x| x.enabled) {
                     Some(true) => enabled,
                     Some(false) => disabled,
                     None => uncfg,
                 }
             } else {
+                let Some(rules) = rules::<String>(&doc, "disabled") else {
+                    return ("?", t("skill_inv.state_toml_unverified"), cfg);
+                };
                 let norm = |s: &str| s.replace([' ', '_'], "-").to_ascii_lowercase();
-                let dis = tarr(sk, "disabled")
-                    .iter()
-                    .filter_map(Toml::as_str)
-                    .any(|n| norm(n) == norm(&row.0));
-                if dis { disabled } else { fm_state(ag, fm) }
+                if rules.iter().any(|n| norm(n) == norm(&row.0)) {
+                    disabled
+                } else {
+                    fm_state(ag, fm)
+                }
             }
         }
         (A::Zcode, Some(raw)) => {
-            let Ok(doc) = raw.and_then(|t| util::parse_json_strict(&t)) else {
-                return ("?", t("skill_inv.state_json_unverified"), cfg);
+            let invalid = ("?", t("skill_inv.state_json_unverified"), cfg.clone());
+            let Ok(Json::Object(doc)) = raw.and_then(|t| util::parse_json_strict(&t)) else {
+                return invalid;
             };
-            let Some(sk) = doc.get("skills").and_then(Json::as_object) else {
+            let Some(v) = doc.get("skills") else {
                 return (uncfg.0, uncfg.1, cfg);
             };
+            let Some(sk) = v.as_object() else {
+                return invalid;
+            };
+            if sk.get("enabled").is_some_and(|v| !v.is_boolean()) {
+                return invalid;
+            }
             if sk.get("enabled") == Some(&Json::Bool(false)) {
                 (
                     t("skill_inv.glyph_global_off"),
@@ -186,6 +205,7 @@ fn observe(
                     match v.get("enable").and_then(Json::as_bool) {
                         Some(false) => return (disabled.0, disabled.1, cfg),
                         Some(true) => cur = enabled,
+                        None if !v.is_object() || v.get("enable").is_some() => return invalid,
                         None => {}
                     }
                 }

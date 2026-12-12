@@ -1,8 +1,8 @@
 //! Skill pack listing, detail output, and interactive TTY browser (`mo pack`).
-use super::pack::{change, check_vercel_unique, observed, pack_groups, vercel_lock_path};
-use super::vercel::{Npx, VERCEL_PACKAGE, exact_pack_source, native_value, read_head};
+use super::pack::{Selection, change, pack_groups, vercel_lock_path, vercel_rows};
+use super::vercel::{Npx, VERCEL_PACKAGE, native_value, read_head};
 use super::vercel::{skill_name, source_id, vercel_lock_at, vercel_name};
-use super::{Ctx, GH, Io, Res, Scope, Skill, VERCEL, invocation, mutation_paths, open_skill};
+use super::{Ctx, GH, Io, Res, Scope, Skill, VERCEL, invocation, open_skill};
 use crate::cli::{self, ObjectArgs};
 use crate::i18n::{t, tf, tf1};
 use crate::terminal::picker::{self, ActionItem, Flow};
@@ -23,17 +23,13 @@ pub(super) fn vercel_update(
     )?;
     let (row, proj) = (&rows[0], sc.3.is_some());
     let src = [row.2.as_str(), id][usize::from(pack && !Path::new(id).is_absolute())];
-    let chk_up = |cur: &[Skill]| -> Res {
-        check_vercel_unique(sc, rows, Some(src))?;
-        let mut ns: Vec<_> = rows.iter().map(|r| r.0.clone()).collect();
-        for r in cur {
-            if exact_pack_source(&r.2, src) && !ns.contains(&r.0) {
-                ns.push(r.0.clone());
-            }
-        }
-        mutation_paths(sc, &ns, VERCEL)
+    let names: Vec<_> = rows.iter().map(|r| r.0.clone()).collect();
+    let check = || {
+        let cur = vercel_rows(sc, Selection::Write(&names, pack.then_some(src)))?;
+        let ok = rows.iter().all(|r| cur.contains(r));
+        ok_t(ok, "cap_skills.err_install_record_changed")
     };
-    if let Err(e) = chk_up(rows) {
+    if let Err(e) = check() {
         return Ok(app::stop_code(4, &e));
     }
     let sl = crate::i18n::pick(proj, "cap_skills.scope_user", "cap_skills.scope_project");
@@ -47,7 +43,7 @@ pub(super) fn vercel_update(
     ok_t(native_value(src), "cap_skills.err_invalid_source")?;
     args.extend([flag.into(), "--source".into(), src.into()]);
     if !pv && !tty() {
-        let q = util::shell_arg(&sc.2.path.to_string_lossy());
+        let q = util::shell_arg(&sc.0.path.to_string_lossy());
         let cwd = if proj {
             format!("cd -- {q} && ")
         } else {
@@ -70,8 +66,8 @@ pub(super) fn vercel_update(
             return Ok(Ok(ExitCode::SUCCESS));
         }
     }
-    let npx = Npx::open(&sc.2.path)?;
-    let key = ObjectKey::new(VERCEL, target, &format!("{sl} · {}", sc.2.path.display()));
+    let npx = Npx::open(&sc.0.path)?;
+    let key = ObjectKey::new(VERCEL, target, &format!("{sl} · {}", sc.0.path.display()));
     let hd = (
         t("cap_skills.native_op_title"),
         &key,
@@ -79,41 +75,8 @@ pub(super) fn vercel_update(
     );
     Ok(npx.op(hd, &args, true).run_native(pv, || {
         npx.check()?;
-        let cur = observed(sc, VERCEL)?;
-        chk_up(&cur)?;
-        let ok = rows.iter().all(|r| cur.contains(r));
-        ok_t(ok, "cap_skills.err_install_record_changed")
+        check()
     }))
-}
-pub(super) fn check_vercel_collisions(
-    sc: &Scope,
-    src: Option<&str>,
-    names: &[String],
-    req: bool,
-) -> Res {
-    let (base, lock) = vercel_lock_path(sc)?;
-    let recs = vercel_lock_at(&base, &lock)?;
-    let mut targets: Vec<_> = names.iter().map(|n| vercel_name(n)).collect();
-    if let Some(s) = src {
-        for (k, v) in &recs {
-            if util::jstr(v, "source").is_some_and(|vs| exact_pack_source(vs, s)) {
-                targets.push(vercel_name(k));
-            }
-        }
-    }
-    for name in targets {
-        let n = recs.keys().filter(|k| vercel_name(k) == name).count();
-        let bad = if req {
-            vercel_name(&name) != name || n != 1
-        } else {
-            n > 1
-        };
-        ok_or(
-            !bad,
-            &tf1("cap_skills.err_vercel_name_collision", "name", &name),
-        )?;
-    }
-    Ok(())
 }
 pub(super) fn scan_disk_blocking(
     sc: &Scope,

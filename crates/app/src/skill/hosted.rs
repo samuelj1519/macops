@@ -190,7 +190,8 @@ impl Host {
                 still_kept.set(kept);
                 return Ok((chg, msg));
             }
-            if !after.2.is_empty() || (act == Act::Refresh && after.1.is_empty()) {
+            let lost = before.1.keys().any(|n| !after.1.contains_key(n));
+            if !after.2.is_empty() || (act == Act::Refresh && lost) {
                 return Err(t("hosted_pack.err_unverified_members").into());
             }
             Self::check_unique(&after)?;

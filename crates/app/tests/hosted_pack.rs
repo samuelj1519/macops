@@ -682,13 +682,13 @@ fn valid_host_timestamps_exercise_uniqueness_before_and_after_refresh() -> io::R
     f.put(&lock, conflict)?;
     let op = ["upgrade", PACK, "--host", "claude"];
     let pre = f.run(&op)?;
+    assert_eq!(f.calls()?, "");
     assert_eq!(pre.status.code(), Some(1), "{}", outcome(&pre));
     assert!(
         outcome(&pre).contains("Cannot uniquely identify skill · demo"),
         "{}",
         outcome(&pre)
     );
-    assert_eq!(f.calls()?, "");
     assert_eq!(fs::read_to_string(f.home().join(&lock))?, conflict);
     f.put(&lock, INITIAL)?;
     fs::write(
@@ -713,5 +713,53 @@ fn valid_host_timestamps_exercise_uniqueness_before_and_after_refresh() -> io::R
         fs::read_to_string(f.home().join(".claude/skills/demo/SKILL.md"))?,
         "original\n"
     );
+    Ok(())
+}
+
+#[test]
+fn refresh_preserves_each_previously_owned_member_and_accepts_additions() -> io::Result<()> {
+    for (mutation, rc) in [
+        ("pass", 0),
+        ("del s['demo']", 5),
+        ("s['demo']['source']='owner/other'", 5),
+        ("os.remove('skills/demo/SKILL.md')", 5),
+        ("s['new']=s.pop('demo')", 5),
+        ("s['new']=s['demo']", 0),
+    ] {
+        let f = Fixture::new()?;
+        f.tracked_claude()?;
+        let mut before: serde_json::Value = serde_json::from_str(INITIAL)?;
+        before["skills"]["peer"] = before["skills"]["demo"].clone();
+        f.put(&format!("{CLAUDE}/{LOCK}"), &before.to_string())?;
+        f.put(".claude/skills/peer/SKILL.md", "peer")?;
+        fs::write(
+            f.0.join("bin/npx"),
+            format!(
+                r"#!/usr/bin/python3
+import json, os
+os.chdir(os.path.expanduser('~/.claude'))
+open('../native.log','a').write('call\n')
+p='{LOCK}'
+doc=json.load(open(p))
+s=doc['skills']
+{mutation}
+if 'new' in s:
+    os.mkdir('skills/new')
+    open('skills/new/SKILL.md','w').write('new')
+json.dump(doc,open(p,'w'))
+"
+            ),
+        )?;
+        let out = f.run(&["upgrade", PACK, "--host", "claude"])?;
+        assert_eq!(out.status.code(), Some(rc), "{mutation}: {}", outcome(&out));
+        assert_eq!(f.calls()?, "call\n");
+        assert_eq!(
+            fs::read_to_string(f.home().join(".claude/skills/peer/SKILL.md"))?,
+            "peer"
+        );
+        if rc == 5 {
+            assert!(outcome(&out).contains("readback unverified"));
+        }
+    }
     Ok(())
 }
