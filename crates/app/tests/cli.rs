@@ -463,3 +463,17 @@ os.close(slave); os.close(master)
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
 }
+
+#[test]
+fn lang_replaces_only_the_top_level_toml_value() {
+    let env = TestEnv::new("lang-roundtrip");
+    let before = "note = '''\nlang = \"en\"\n'''\n\"lang\" = 'en' # chosen\n[other]\nlang = 'en'\n";
+    let path = env.write("xdg/config/macops/config.toml", before);
+    let result = env.run(&["lang", "zh"]);
+    assert!(result.status.success(), "{}", text(&result));
+    let content = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        content,
+        before.replace("'en' # chosen", "\"zh-CN\" # chosen")
+    );
+}

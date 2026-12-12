@@ -278,51 +278,24 @@ fn check_config_chain() -> Result<(PathBuf, PathBuf), String> {
     Ok((target, par))
 }
 fn build_config_content(path: &Path, lang: Lang) -> Result<String, String> {
-    let entry = format!("lang = \"{}\"", lang.code());
-    if !path.exists() {
-        return Ok(format!("{entry}\n"));
+    #[derive(serde::Deserialize)]
+    struct Preferences {
+        lang: Option<toml::Spanned<String>>,
     }
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let pe = |e: toml::de::Error| tf1("lang.err.parse", "err", &e.to_string());
-    let _: toml::Table = toml::from_str(&raw).map_err(pe)?;
-    let is_lang = |s: &str| {
-        let Some((lhs, _)) = s.split_once('=') else {
-            return false;
-        };
-        let lhs = lhs.trim();
-        !lhs.is_empty()
-            && toml::from_str::<toml::Table>(&format!("{lhs} = 0"))
-                .is_ok_and(|t| t.len() == 1 && t.contains_key("lang"))
+    let mut candidate = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
     };
-    let (mut out, mut replaced, mut in_section, mut skip_delim) = (Vec::new(), false, false, None);
-    for line in raw.lines() {
-        if let Some(d) = skip_delim {
-            if line.contains(d) {
-                skip_delim = None;
-            }
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            in_section = true;
-        }
-        if !in_section && !replaced && is_lang(trimmed) {
-            let rhs = trimmed.split_once('=').map_or("", |(_, r)| r.trim_start());
-            skip_delim = ["\"\"\"", "'''"]
-                .into_iter()
-                .find(|&d| rhs.strip_prefix(d).is_some_and(|r| !r.contains(d)));
-            out.push(entry.clone());
-            replaced = true;
-        } else {
-            out.push(line.to_owned());
-        }
+    let pe = |e: toml::de::Error| tf1("lang.err.parse", "err", &e.to_string());
+    let prefs: Preferences = toml::from_str(&candidate).map_err(pe)?;
+    let value = format!("\"{}\"", lang.code());
+    if let Some(old) = prefs.lang {
+        candidate.replace_range(old.span(), &value);
+    } else {
+        candidate.insert_str(0, &format!("lang = {value}\n"));
     }
-    if !replaced {
-        out.insert(0, entry);
-    }
-    let candidate = format!("{}\n", out.join("\n"));
-    let parsed: toml::Table = toml::from_str(&candidate).map_err(pe)?;
-    if parsed.get("lang").and_then(toml::Value::as_str) != Some(lang.code()) {
+    if parse_config_lang(&candidate) != Some(lang) {
         return Err(tf1("lang.err.parse", "err", "lang verification failed"));
     }
     Ok(candidate)
