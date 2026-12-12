@@ -444,3 +444,32 @@ fn operation_readback_retries_once_and_non_tty_sigint_waits_and_reads_back()
     assert_eq!(fail_reads.get(), 2);
     Ok(())
 }
+
+#[test]
+fn prop_readback_preserves_native_failure_and_only_retries_unknowns() {
+    let key = ObjectKey::new("example", "id", "/fixture");
+    let mut rng = crate::prop_tests::property::Rng::from_salt(883);
+    for status in [0, 6, 130, 1 + u8::try_from(rng.range(255)).unwrap()] {
+        for first in [None, Some(false), Some(true)] {
+            for second in [None, Some(false), Some(true)] {
+                let calls = Cell::new(0);
+                let read = || {
+                    let i = calls.replace(calls.get() + 1);
+                    [first, second][i]
+                        .map(|c| (c, "observed".into()))
+                        .ok_or_else(|| "unknown".into())
+                };
+                let (code, observed) =
+                    super::readback(&key, ExitCode::from(status), status == 0, &read).unwrap();
+                let fact = first.or(second);
+                let expected = match (status, fact) {
+                    (0, None) => 5,
+                    _ => status,
+                };
+                assert_eq!(code, ExitCode::from(expected));
+                assert_eq!(observed, fact.map(|v| v && status == 0));
+                assert_eq!(calls.get(), if first.is_some() { 1 } else { 2 });
+            }
+        }
+    }
+}

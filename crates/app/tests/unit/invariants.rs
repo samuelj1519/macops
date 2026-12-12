@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! Exhaustive finite-state formal verifier (BFS + backward termination + deadlock + negative controls).
 //!
-//! Verifies all system-level workflow invariants in milliseconds on every `cargo test` run,
+//! Checks the finite workflow abstractions below on every `cargo test` run,
 //! complementing the TLA+ specifications under `docs/development/models/`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -10,8 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Checks:
 /// 1. Safety invariant `inv` holds on EVERY reachable state.
 /// 2. Deadlock freedom: every non-terminal state has at least one outgoing transition.
-/// 3. Termination (`<>Terminal` under weak fairness): no non-terminal strongly connected
-///    component can trap execution without an exit toward a terminal state.
+/// 3. All paths terminate. A cycle fails even when each node has an exit.
 struct ModelReport {
     states: usize,
     transitions: usize,
@@ -26,7 +25,9 @@ fn verify_model<S: Ord + Clone + std::fmt::Debug>(
 ) -> ModelReport {
     let mut visited: BTreeSet<S> = BTreeSet::new();
     let mut queue: VecDeque<S> = VecDeque::new();
-    let mut adj: BTreeMap<S, Vec<S>> = BTreeMap::new();
+    let mut predecessors: BTreeMap<S, Vec<S>> = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    let mut done = VecDeque::new();
     let mut transitions = 0_usize;
 
     for s in initial {
@@ -43,8 +44,12 @@ fn verify_model<S: Ord + Clone + std::fmt::Debug>(
                 violation: Some(format!("invariant violated in {state:?}: {reason}")),
             };
         }
+        if is_terminal(&state) {
+            done.push_back(state);
+            continue;
+        }
         let nexts = step(&state);
-        if !is_terminal(&state) && nexts.is_empty() {
+        if nexts.is_empty() {
             return ModelReport {
                 states: visited.len(),
                 transitions,
@@ -52,53 +57,67 @@ fn verify_model<S: Ord + Clone + std::fmt::Debug>(
             };
         }
         transitions += nexts.len();
-        for next in &nexts {
+        pending.insert(state.clone(), nexts.len());
+        for next in nexts {
             if visited.insert(next.clone()) {
                 queue.push_back(next.clone());
             }
+            predecessors.entry(next).or_default().push(state.clone());
         }
-        adj.insert(state, nexts);
     }
 
-    // Termination proof: backward reachability from all terminal states.
-    let mut rev: BTreeMap<S, Vec<S>> = BTreeMap::new();
-    for (u, vs) in &adj {
-        for v in vs {
-            rev.entry(v.clone()).or_default().push(u.clone());
-        }
-    }
-    let mut can_terminate: BTreeSet<S> = BTreeSet::new();
-    let mut back_q: VecDeque<S> = VecDeque::new();
-    for s in &visited {
-        if is_terminal(s) && can_terminate.insert(s.clone()) {
-            back_q.push_back(s.clone());
-        }
-    }
-    while let Some(v) = back_q.pop_front() {
-        if let Some(preds) = rev.get(&v) {
-            for u in preds {
-                if can_terminate.insert(u.clone()) {
-                    back_q.push_back(u.clone());
+    // A state gets a finite rank only after ALL successors have a smaller rank.
+    while let Some(state) = done.pop_front() {
+        for parent in predecessors.remove(&state).unwrap_or_default() {
+            if let Some(count) = pending.get_mut(&parent) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.remove(&parent);
+                    done.push_back(parent);
                 }
             }
         }
     }
-    for s in &visited {
-        if !can_terminate.contains(s) {
-            return ModelReport {
-                states: visited.len(),
-                transitions,
-                violation: Some(format!(
-                    "non-terminating state (no path to Terminal): {s:?}"
-                )),
-            };
-        }
-    }
-
+    let violation = pending
+        .first_key_value()
+        .map(|(s, _)| format!("non-terminating path reachable from {s:?}"));
     ModelReport {
         states: visited.len(),
         transitions,
-        violation: None,
+        violation,
+    }
+}
+
+#[test]
+fn termination_rejects_cycles_even_if_an_exit_is_reachable() {
+    // Independent bounded oracle. Among 3 nodes, 3 consecutive nonterminal
+    // transitions repeat a node. Check every graph and terminal subset.
+    for graph in 0..512_u16 {
+        for terminals in 0..8_u8 {
+            let stop = |i: &u8| terminals & (1 << i) != 0;
+            let edges = |i: &u8| {
+                (0..3_u8)
+                    .filter(|j| graph & (1 << (3 * i + j)) != 0)
+                    .collect::<Vec<_>>()
+            };
+            let report = verify_model(vec![0], edges, stop, |_| Ok(()));
+            let mut frontier = vec![0];
+            for _ in 0..3 {
+                frontier = frontier
+                    .iter()
+                    .filter(|v| !stop(v))
+                    .flat_map(|i| {
+                        let next = edges(i);
+                        if next.is_empty() { vec![*i] } else { next }
+                    })
+                    .collect();
+            }
+            assert_eq!(
+                report.violation.is_none(),
+                frontier.iter().all(stop),
+                "edges={graph} terminal={terminals}"
+            );
+        }
     }
 }
 
