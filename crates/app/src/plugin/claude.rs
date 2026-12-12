@@ -56,15 +56,21 @@ impl Plugin {
             candidate,
         }
     }
-    pub(crate) fn label(&self, dir: &Path) -> String {
-        let on = crate::i18n::pick(
-            self.enabled,
-            "claude_plugin.state.disabled",
-            "claude_plugin.state.enabled",
-        );
-        let st = [on, t("claude_plugin.state.candidate")][usize::from(self.candidate)];
-        format!("{} · {} · {} · {st}", label(dir), self.id, self.scope)
+    pub(super) fn label(&self, profile: &str) -> String {
+        let st = if self.candidate {
+            t("claude_plugin.state.candidate")
+        } else {
+            state(self.enabled)
+        };
+        format!("{profile} · {} · {} · {st}", self.id, self.scope)
     }
+}
+fn state(on: bool) -> &'static str {
+    crate::i18n::pick(
+        on,
+        "claude_plugin.state.disabled",
+        "claude_plugin.state.enabled",
+    )
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -102,20 +108,16 @@ impl Target {
             (c, claude_install::reason(&e))
         };
         let s = mise::open(None).map_err(&me)?;
-        let (prog, read_from) = match s.claude() {
-            Ok(Some(i)) if i.4.is_some() => (i.4.ok_or_else(|| (6, String::new()))?, None),
-            Ok(_) if !fb => return Err((6, t("claude_plugin.err.no_global_claude").into())),
-            r => match s.installed_claude_program() {
-                Ok(p) => {
-                    let path = fb.then(|| p.path.clone());
-                    (p, path)
-                }
-                Err(pe) => {
-                    return Err(r
-                        .err()
-                        .map_or_else(|| (6, claude_install::reason(&pe)), &me));
-                }
-            },
+        let (prog, read_from) = match s.claude().map(|i| i.and_then(|item| item.4)) {
+            Ok(Some(p)) => (p, None),
+            Ok(None) if !fb => return Err((6, t("claude_plugin.err.no_global_claude").into())),
+            r => {
+                let p = s
+                    .installed_claude_program()
+                    .map_err(|e| r.err().map_or_else(|| (6, claude_install::reason(&e)), me))?;
+                let path = fb.then(|| p.path.clone());
+                (p, path)
+            }
         };
         let range = Identity::directory(dir).map_err(e4)?;
         let mut env = environment(&cwd.path).map_err(e4)?;
@@ -135,25 +137,26 @@ impl Target {
         let raw = dispatch::query(&self.2, &self.1.path, &a)?;
         util::parse_json_strict(&raw).map_err(|_| t("claude_plugin.err.invalid_json").into())
     }
+    fn cli_list(&self, args: &[&str]) -> Res<Vec<Value>> {
+        match self.cli_json(args)? {
+            Value::Array(rows) => Ok(rows),
+            _ => Err(t("claude_plugin.err.list_not_array").into()),
+        }
+    }
     fn installed(&self, layer: &str) -> Res<Vec<Value>> {
         check_paths(&self.0.path, &self.1.path, layer)?;
         if let Some(r) = read_installed(&self.0.path)? {
             return Ok(r);
         }
-        let doc = self.cli_json(&["plugin", "list", "--json"])?;
-        reconcile(
-            &self.0.path,
-            need(doc.as_array().cloned(), "claude_plugin.err.list_not_array")?,
-            true,
-        )
+        let rows = self.cli_list(&["plugin", "list", "--json"])?;
+        reconcile(&self.0.path, rows, true)
     }
     fn markets(&self) -> Res<Vec<Value>> {
         check_paths(&self.0.path, &self.1.path, "user")?;
         if let Some(r) = read_markets(&self.0.path)? {
             return Ok(r);
         }
-        let doc = self.cli_json(&["plugin", "marketplace", "list", "--json"])?;
-        let rows = need(doc.as_array().cloned(), "claude_plugin.err.list_not_array")?;
+        let rows = self.cli_list(&["plugin", "marketplace", "list", "--json"])?;
         Ok(read_markets(&self.0.path)?.unwrap_or(rows))
     }
     pub(super) fn selected(&self, layer: &str, id: &str) -> CRes<Option<Value>> {
@@ -231,64 +234,75 @@ pub(super) fn check_paths(range: &Path, cwd: &Path, layer: &str) -> Res {
     }
     Ok(())
 }
-fn read_enabled(base: &Path, path: &Path) -> Res<BTreeMap<String, Option<bool>>> {
-    let Some(doc) = read_json(base, path, 0)? else {
-        return Ok(BTreeMap::new());
+fn read_enabled(base: &Path, path: &Path) -> Res<Map<String, Value>> {
+    let Some(mut doc) = read_json(base, path, 0)? else {
+        return Ok(Map::new());
     };
-    ok_t(doc.is_object(), "claude_plugin.err.ambiguous_state")?;
-    let Some(raw) = doc.get("enabledPlugins") else {
-        return Ok(BTreeMap::new());
-    };
-    let map = need(raw.as_object(), "claude_plugin.err.ambiguous_state")?;
-    Ok(map.iter().map(|(k, v)| (k.clone(), v.as_bool())).collect())
+    let key = "claude_plugin.err.ambiguous_state";
+    match need(doc.as_object_mut(), key)?.remove("enabledPlugins") {
+        Some(Value::Object(map)) => Ok(map),
+        None => Ok(Map::new()),
+        _ => Err(t(key).into()),
+    }
 }
 pub(super) fn read_installed(range: &Path) -> Res<Option<Vec<Value>>> {
-    let Some(doc) = read_json(range, &range.join("plugins/installed_plugins.json"), 0)? else {
+    let Some(mut doc) = read_json(range, &range.join("plugins/installed_plugins.json"), 0)? else {
         return Ok(None);
     };
-    let ps = doc.get("plugins").and_then(Value::as_object);
-    let ps = need(ps, "claude_plugin.err.missing_plugins")?;
+    let ps = doc.get_mut("plugins").and_then(Value::as_object_mut);
     let mut rows = Vec::new();
-    for (id, entries) in ps {
-        let Some(arr) = entries.as_array() else {
+    for (id, entries) in need(ps, "claude_plugin.err.missing_plugins")? {
+        let Value::Array(arr) = entries.take() else {
             rows.push(serde_json::json!({"id": id}));
             continue;
         };
-        for entry in arr {
-            let mut obj = entry.as_object().cloned().unwrap_or_default();
-            obj.insert("id".into(), Value::String(id.clone()));
-            rows.push(Value::Object(obj));
+        for mut entry in arr {
+            if !entry.is_object() {
+                entry = Value::Object(Map::new());
+            }
+            entry["id"] = Value::String(id.clone());
+            rows.push(entry);
         }
     }
     reconcile(range, rows, false).map(Some)
 }
 fn reconcile(range: &Path, mut rows: Vec<Value>, cli: bool) -> Res<Vec<Value>> {
     let user = read_enabled(range, &settings_path(range))?;
-    for row in &mut rows {
-        let Some(id) = jstr(row, "id") else { continue };
-        let declared = match jstr(row, "scope") {
-            Some("user") => user.get(id).copied(),
-            Some(sc @ ("project" | "local")) => {
-                let sf = if sc == "project" {
-                    ".claude/settings.json"
-                } else {
-                    ".claude/settings.local.json"
-                };
-                let settings = jstr(row, "projectPath").and_then(|p| {
-                    let dir = Path::new(p).is_absolute().then(|| canon_or(p.into()))?;
-                    read_enabled(&dir, &dir.join(sf)).ok()
-                });
-                settings.map_or(Some(None), |s| s.get(id).copied())
-            }
-            _ if cli => None,
-            _ => Some(None),
-        };
+    let merge = |row: &mut Value, settings: Option<&Map<String, Value>>| {
+        let Some(id) = jstr(row, "id") else { return };
+        let declared = settings.map_or(Some(None), |s| s.get(id).map(Value::as_bool));
         let enabled = if cli {
             jbool(row, "enabled").filter(|b| declared.is_none_or(|d| d == Some(*b)))
         } else {
             declared.unwrap_or(Some(false))
         };
         row["enabled"] = Value::from(enabled);
+    };
+    // Observe each project/layer once per inventory. No settings survive a recheck.
+    let mut groups = BTreeMap::new();
+    for row in &mut rows {
+        match jstr(row, "scope") {
+            Some("user") => merge(row, Some(&user)),
+            Some(sc @ ("project" | "local")) => {
+                let dir = Path::new(jstr(row, "projectPath").unwrap_or_default());
+                if dir.is_absolute() && jstr(row, "id").is_some() {
+                    let key = (dir.to_owned(), sc == "local");
+                    groups.entry(key).or_insert_with(Vec::new).push(row);
+                } else {
+                    merge(row, None);
+                }
+            }
+            _ if cli => {}
+            _ => merge(row, None),
+        }
+    }
+    for ((dir, local), group) in groups {
+        let dir = canon_or(dir);
+        let sf = [".claude/settings.json", ".claude/settings.local.json"][usize::from(local)];
+        let settings = read_enabled(&dir, &dir.join(sf)).ok();
+        for row in group {
+            merge(row, settings.as_ref());
+        }
     }
     Ok(rows)
 }
@@ -313,11 +327,11 @@ pub(super) fn read_markets(range: &Path) -> Res<Option<Vec<Value>>> {
     Ok(Some(rows))
 }
 fn market_row(r: &Value) -> Res<Mkt> {
-    let name = need(jstr(r, "name"), "claude_plugin.err.market_missing_name")?.into();
+    let name = need(jstr(r, "name"), "claude_plugin.err.market_missing_name")?;
     let def = || t("claude_plugin.market.native_source");
-    let kind = jstr(r, "source").unwrap_or_else(def).into();
+    let kind = jstr(r, "source").unwrap_or_else(def);
     let ks = ["repo", "url", "path", "package"];
-    let source = ks.into_iter().find_map(|k| jstr(r, k)).map(str::to_owned);
+    let source = ks.into_iter().find_map(|k| jstr(r, k));
     let loc = jstr(r, "installLocation").map(PathBuf::from);
     let root = loc.filter(|p| p.is_absolute()).map(canon_or);
     Ok(Mkt::new(name, kind, source, root))
@@ -343,11 +357,11 @@ fn finish_list(
     avail: Vec<String>,
     ro: Option<PathBuf>,
 ) -> Res<PluginList> {
-    let (mut rows, bad_ids, warns) = parse_lenient(raw, filter);
+    let (mut rows, mut seen, warns) = parse_lenient(raw, filter);
     if let Some((layer, _)) = filter {
+        seen.extend(rows.iter().map(|r| r.id.clone()));
         for id in avail {
-            let dup = rows.iter().any(|r| r.id == id) || bad_ids.contains(&id);
-            if valid_id(&id) && !id.ends_with("@builtin") && !dup {
+            if valid_id(&id) && !id.ends_with("@builtin") && seen.insert(id.clone()) {
                 rows.push(Plugin::new(id, layer, false, true));
             }
         }
@@ -362,21 +376,14 @@ fn finish_list(
     }
     Ok((rows, ro))
 }
-pub(crate) fn list(dir: &Path, ctx: Context<'_>) -> Res<PluginList> {
-    let (cwd, dir_id) = (dispatch::cwd(ctx.0, ctx.1)?, Identity::directory(dir)?);
-    check_paths(&dir_id.path, &cwd.path, "user")?;
-    let (raw, ro) = if let Some(r) = read_installed(&dir_id.path)? {
-        (r, None)
-    } else {
-        let t = Target::open(&dir_id.path, cwd, true).map_err(|(_, e)| e)?;
-        (t.installed("user")?, t.3)
-    };
-    finish_list(&raw, None, Vec::new(), ro)
-}
-pub(crate) fn scoped_list(dir: &Path, ctx: Context<'_>, layer: &str) -> Res<PluginList> {
+pub(super) fn list(dir: &Path, ctx: Context<'_>, scope: Option<&str>) -> Res<PluginList> {
+    let layer = scope.unwrap_or("user");
     let ((cwd, _), dir_id) = (layer_cwd(layer, ctx)?, Identity::directory(dir)?);
     check_paths(&dir_id.path, &cwd.path, layer)?;
     let (inst, avail, ro) = if let Some(inst) = read_installed(&dir_id.path)? {
+        if scope.is_none() {
+            return finish_list(&inst, None, Vec::new(), None);
+        }
         let mut ids = Vec::new();
         for m in read_markets(&dir_id.path)?.unwrap_or_default() {
             let (Some(mn), Some(loc)) = (jstr(&m, "name"), jstr(&m, "installLocation")) else {
@@ -395,6 +402,9 @@ pub(crate) fn scoped_list(dir: &Path, ctx: Context<'_>, layer: &str) -> Res<Plug
         (inst, ids, None)
     } else {
         let target = Target::open(&dir_id.path, cwd.clone(), true).map_err(|(_, e)| e)?;
+        if scope.is_none() {
+            return finish_list(&target.installed(layer)?, None, Vec::new(), target.3);
+        }
         let d = target.cli_json(&["plugin", "list", "--json", "--available"])?;
         let inst = need(
             jarr(&d, "installed"),
@@ -427,7 +437,7 @@ pub(crate) fn marketplace(dir: &Path, act: MarketAction<'_>, pv: bool, ctx: Cont
     let run = || -> CRes<Io> {
         if matches!(act, MarketAction::List) {
             let rows = list_markets(dir).map_err(|e| (1, e))?;
-            return Ok(market::list_markets(DEFAULT_NAME, dir, &rows));
+            return Ok(market::list_markets(DEFAULT_NAME, dir, rows));
         }
         let dir_id = Identity::directory(dir).map_err(e4)?;
         let scratch = Workspace::open().map_err(e4)?;
@@ -472,9 +482,9 @@ fn check_market(target: &Target, mname: &str) -> CRes<(PathBuf, [Value; 8])> {
 }
 fn check_enabled(base: &Path, sf: &Path, id: &str, row: Option<&Value>) -> Res<Option<bool>> {
     let current = row.and_then(|r| jbool(r, "enabled"));
-    if let Some(declared) = read_enabled(base, sf)?.get(id) {
+    if let Some(declared) = read_enabled(base, sf)?.get(id).map(Value::as_bool) {
         ok_t(
-            declared.is_some() && (row.is_none() || current == *declared),
+            declared.is_some() && (row.is_none() || current == declared),
             "claude_plugin.err.ambiguous_state",
         )?;
     }
@@ -485,13 +495,7 @@ fn read_facts(row: Option<&Value>, on: Option<bool>) -> String {
         return t("claude_plugin.facts.not_installed").into();
     };
     let unk = t("claude_plugin.unverified");
-    let s = on.map_or(unk, |b| {
-        crate::i18n::pick(
-            b,
-            "claude_plugin.state.disabled",
-            "claude_plugin.state.enabled",
-        )
-    });
+    let s = on.map_or(unk, state);
     let ver = jstr(r, "version").unwrap_or(unk);
     crate::i18n::tf2("claude_plugin.facts.installed", "state", s, "version", ver)
 }

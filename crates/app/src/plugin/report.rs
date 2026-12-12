@@ -86,13 +86,13 @@ pub(crate) fn print_detail(dir: &Path, layer: &str, id: &str, ctx: Context<'_>) 
     r.5.iter().try_for_each(|ev| dispatch::print(ev))
 }
 pub(crate) fn detail_report(dir: &Path, lay: &str, id: &str, ctx: Context<'_>) -> PluginReport {
-    let prj = project_root(ctx).ok();
+    let prj = || project_root(ctx).ok();
     let (plug, mkt) = plugin_facts(dir, ctx, lay, id);
     let mp = detail_market_path(&mkt, dir);
     let sf_p = match lay {
         "user" => Some(settings_path(dir)),
-        "project" => prj.as_ref().map(|p| p.join(".claude/settings.json")),
-        _ => prj.as_ref().map(|p| p.join(".claude/settings.local.json")),
+        "project" => prj().map(|p| p.join(".claude/settings.json")),
+        _ => prj().map(|p| p.join(".claude/settings.local.json")),
     };
     let enabled = match &plug {
         Ok(Some(row)) => jbool(row, "enabled"),

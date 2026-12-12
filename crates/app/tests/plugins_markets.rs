@@ -1786,9 +1786,7 @@ fn codex_install_rechecks_paths_after_last_plugin_query() {
     }
 }
 
-#[test]
-fn codex_dock_keeps_selected_source_through_enter() {
-    let py = r#"
+const CODEX_DOCK: &str = r#"
 import fcntl, os, pathlib, pty, select, struct, subprocess, sys, termios, time
 mo, home, path, mode = sys.argv[1:]
 m, s = pty.openpty()
@@ -1824,6 +1822,10 @@ finally:
         p.wait()
     os.close(m)
 "#;
+
+#[test]
+fn codex_dock_keeps_selected_source_through_enter() {
+    let py = CODEX_DOCK;
     for mode in ["stable", "cancel", "swap"] {
         let env = codex_query_fixture("stable");
         let out = Command::new("python3")
@@ -2146,4 +2148,557 @@ fn claude_market_identity_includes_source_and_ignores_plugin_timestamp() -> std:
         }
     }
     Ok(())
+}
+
+#[path = "common/property.rs"]
+pub mod property;
+use property::{Rng, check_prop};
+use serde_json::{Value, json};
+
+fn plugin_json(out: &std::process::Output) -> Result<Value, String> {
+    if !out.status.success() {
+        return Err(text(out));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("{e}: {}", text(out)))
+}
+
+fn plugin_dispatch(
+    out: &std::process::Output,
+    log: &std::path::Path,
+    code: i32,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let writes = fs::read_to_string(log).ok();
+    if out.status.code() != Some(code) || writes.as_deref() != expected {
+        return Err(format!(
+            "expected {code} {expected:?}, got {writes:?}: {}",
+            text(out)
+        ));
+    }
+    Ok(())
+}
+
+const CODEX_INVENTORY: &str = r#"#!/bin/sh
+set -eu
+cd "$HOME"
+case "$2" in
+  marketplace) echo m >> queries; [ ! -f fail ] || exit 21; cat markets ;;
+  list) echo p >> queries; cat plugins ;;
+  *) echo "$*" >> writes; exit 12 ;;
+esac
+"#;
+
+fn codex_markets(name: &str, root: &std::path::Path, peers: &[usize], reverse: bool) -> Vec<Value> {
+    let local = json!({"name":name, "root":root, "marketplaceSource":{"sourceType":"local"}});
+    let mut markets = vec![local.clone()];
+    for (i, kind) in peers.iter().enumerate() {
+        markets.push(match kind {
+            0 => json!({"name":format!("{name}-{i}"), "marketplaceSource":{"sourceType":"git"}}),
+            1 => json!({"name":name,"marketplaceSource":{"sourceType":"git"}}),
+            2 => local.clone(),
+            _ => json!({}),
+        });
+    }
+    if reverse {
+        markets.reverse();
+    }
+    markets
+}
+
+#[test]
+fn prop_codex_market_evidence_precedes_local_filter_and_writes() {
+    let mut scenarios = (0..8).cycle();
+    check_prop(
+        "Codex read visibility and write authority",
+        0xc0de,
+        16,
+        |r: &mut Rng| {
+            let case = scenarios.next().unwrap_or_default();
+            let mut peers = vec![0; r.range(4)];
+            if case > 1 {
+                peers.push(1 + r.range(2));
+            }
+            if case > 4 {
+                peers.insert(r.range(peers.len() + 1), 3);
+            }
+            ((r.range(1024), r.bool()), (case == 1, peers))
+        },
+        |((n, installed), (partial, peers))| {
+            let env = TestEnv::new("cx-mkt-prop");
+            let root = env.home.join("checkout");
+            let name = format!("m{n}");
+            let id = format!("demo_{n}@{name}");
+            env.write("home/checkout/.codex-plugin/marketplace.json", "{}");
+            env.write(
+                "home/.codex/config.toml",
+                &format!(
+                    "[marketplaces.{name}]\nsource='{}'\n[plugins.'{id}']\nenabled=true\n",
+                    root.display()
+                ),
+            );
+            let markets = codex_markets(&name, &root, peers, n % 2 == 0);
+            let row = json!({"pluginId":id, "marketplaceName":name,
+                "source":{"source":"local","path":root}, "enabled":false,"installed":installed});
+            let state = if *installed {
+                json!({"installed":[row]})
+            } else {
+                json!({"installed":[], "available":[row]})
+            };
+            env.write("home/markets", &json!({"marketplaces":markets}).to_string());
+            env.write("home/plugins", &state.to_string());
+            if *partial {
+                env.write("home/fail", "");
+            }
+            env.write_exec("bin/codex", CODEX_INVENTORY);
+            let show = |key: &str| env.run(&["plugin", "show", key, "--host", "codex", "--json"]);
+            let invalid = show(&format!("{id}@{n}"));
+            if invalid.status.success() || env.home.join("queries").exists() {
+                return Err(format!("invalid ID started a lookup: {}", text(&invalid)));
+            }
+            let conflict = peers.iter().any(|kind| matches!(kind, 1 | 2));
+            let malformed = peers.contains(&3);
+            let fallback = *partial;
+            let out = show(&id);
+            if conflict {
+                if out.status.success()
+                    || !out.stdout.is_empty()
+                    || !stderr(&out).contains("not unique")
+                {
+                    return Err(format!("masked collision: {}", text(&out)));
+                }
+            } else {
+                let doc = plugin_json(&out)?;
+                if doc["id"] != id || doc["installed"] != *installed || doc["source"] != json!(root)
+                {
+                    return Err(format!("wrong source or stale state: {doc}"));
+                }
+            }
+            if ((malformed || fallback) && stderr(&out).is_empty())
+                || env.home.join("writes").exists()
+            {
+                return Err(format!("partial or read-only detail: {}", text(&out)));
+            }
+            let (action, verb) = if *installed {
+                ("uninstall", "remove")
+            } else {
+                ("install", "add")
+            };
+            let out = env.run(&["plugin", action, &id, "--host", "codex"]);
+            let code = if malformed || fallback {
+                4
+            } else if conflict {
+                3
+            } else {
+                12
+            };
+            let expected = (code == 12).then(|| format!("plugin {verb} {id}\n"));
+            plugin_dispatch(&out, &env.home.join("writes"), code, expected.as_deref())
+        },
+    );
+}
+
+fn claude_worktree() -> Result<(TestEnv, PathBuf, PathBuf), String> {
+    let env = TestEnv::new("cl-scope-prop");
+    let (_, _, _, log) = seed_fake_mise_claude(&env);
+    seed_official_claude_plugins(&env, "{}", false);
+    env.write("work/.git/HEAD", "ref: refs/heads/main\n");
+    env.write("work/.git/objects/marker", "");
+    env.write("work/.git/refs/marker", "");
+    let alias = env.root.join("same-work");
+    std::os::unix::fs::symlink(&env.work, &alias).map_err(|e| e.to_string())?;
+    Ok((env, log, alias))
+}
+
+fn write_layers(
+    env: &TestEnv,
+    local: bool,
+    records: &Value,
+    candidates: &[Value],
+    settings: Value,
+    opposite: Value,
+) {
+    env.write(
+        "home/.claude/plugins/installed_plugins.json",
+        &json!({"plugins":records}).to_string(),
+    );
+    env.write(
+        "home/.claude/plugins/marketplaces/fixture/.claude-plugin/marketplace.json",
+        &json!({"plugins":candidates}).to_string(),
+    );
+    let settings = if local {
+        [opposite, settings]
+    } else {
+        [settings, opposite]
+    };
+    for (file, data) in ["settings.json", "settings.local.json"]
+        .into_iter()
+        .zip(settings)
+    {
+        let file = format!("work/.claude/{file}");
+        env.write(&file, &json!({"enabledPlugins":data}).to_string());
+    }
+}
+
+#[test]
+fn prop_claude_layer_inventory_and_authority() {
+    let mut scenarios = (0..6).cycle();
+    check_prop(
+        "Claude project identity, layer and candidate set",
+        0xc1a0,
+        12,
+        |r| {
+            let states: Vec<_> = (0..r.range(7)).map(|_| r.bool()).collect();
+            (
+                (r.bool(), scenarios.next().unwrap_or_default()),
+                (r.bool(), states),
+            )
+        },
+        |((local, kind), (on, peers))| {
+            let (env, log, alias) = claude_worktree()?;
+            let (layer, other) = if *local {
+                ("local", "project")
+            } else {
+                ("project", "local")
+            };
+            let mut records = json!({});
+            let mut settings = json!({});
+            let mut opposite = json!({});
+            let mut candidates = Vec::new();
+            let mut expected = Vec::new();
+            let values = [*on, !*on].into_iter().chain(peers.iter().copied());
+            for (i, enabled) in values.enumerate() {
+                let leaf = format!("p{i}");
+                let key = format!("{leaf}@fixture");
+                let mut rows = vec![
+                    json!({"scope":layer,"projectPath":env.home}),
+                    json!({"scope":other,"projectPath":env.work}),
+                    json!({"scope":"user"}),
+                ];
+                let selected = json!({"scope":layer,"projectPath":alias});
+                let status = if enabled { "Enabled" } else { "Disabled" };
+                settings[&key] = json!(enabled);
+                opposite[&key] = json!(!enabled);
+                candidates.extend(vec![json!({"name": leaf}); 2]);
+                let mut include = |st: &str| {
+                    expected.push(json!({"Plugin":key,"Scope":layer,"Status":st,"Host":"claude"}));
+                };
+                match if i == 0 { *kind } else { 0 } {
+                    1 => rows.push(json!({"scope":"usre"})),
+                    2 => rows.push(json!({"scope":layer})),
+                    3 => {
+                        rows.push(selected);
+                        settings[&key] = json!("false");
+                    }
+                    4 => {
+                        rows.extend([selected, json!({"scope":layer,"projectPath":env.work})]);
+                        include(status);
+                        include(status);
+                    }
+                    5 => include("Available"),
+                    _ => {
+                        rows.push(selected);
+                        include(status);
+                    }
+                }
+                records[&key] = json!(rows);
+            }
+            write_layers(&env, *local, &records, &candidates, settings, opposite);
+            let list = env.run(&[
+                "plugin", "ls", "--host", "claude", "--layer", layer, "--json",
+            ]);
+            expected.sort_by_key(|p| p["Status"] == "Available");
+            if plugin_json(&list)? != json!(expected) {
+                return Err(format!("expected {expected:?}, got {}", text(&list)));
+            }
+            let id = "p0@fixture";
+            let show = env.run(&["plugin", "show", id, "--layer", layer, "--json"]);
+            let doc = plugin_json(&show)?;
+            let (state, action, code) = match kind {
+                0 => (json!(on), if *on { "disable" } else { "enable" }, 99),
+                4 => (Value::Null, "uninstall", 3),
+                5 => (json!(false), "install", 99),
+                _ => (Value::Null, "install", 4),
+            };
+            if doc["enabled"] != state || log.exists() {
+                return Err(format!("expected {state}, got {doc}"));
+            }
+            let out = env.run(&["plugin", action, id, "--layer", layer]);
+            let expected = (code == 99).then(|| format!("plugin {action} --scope {layer} {id}\n"));
+            plugin_dispatch(&out, &log, code, expected.as_deref())
+        },
+    );
+}
+
+#[test]
+fn prop_codex_dock_pins_both_market_and_plugin() {
+    let mut modes = 0..8;
+    check_prop(
+        "Codex focus survives only unchanged source or cancellation",
+        0xc0d8,
+        8,
+        |r| {
+            let mode = modes.next().unwrap_or_default();
+            (
+                (r.range(500), mode & 1 != 0),
+                (mode & 2 != 0, mode >= 4 && r.bool()),
+            )
+        },
+        |((n, market_changed), (plugin_changed, cancel))| {
+            let env = codex_query_fixture("stable");
+            let first = env.home.join("first");
+            let next = env.home.join(format!("next-{n}"));
+            let replacement = next.join("plugins/demo");
+            fs::create_dir_all(&replacement).map_err(|e| e.to_string())?;
+            let original = first.join("plugins/demo");
+            for (key, market, source) in [
+                ("first", &first, &original),
+                (
+                    "next",
+                    if *market_changed { &next } else { &first },
+                    if *plugin_changed {
+                        &replacement
+                    } else {
+                        &original
+                    },
+                ),
+            ] {
+                let m =
+                    json!({"name":"side","root":market,"marketplaceSource":{"sourceType":"local"}});
+                let p = json!({"pluginId":"demo@side","marketplaceName":"side","installed":false,
+                    "enabled":false,"source":{"source":"local","path":source}});
+                env.write(
+                    &format!("home/{key}.market"),
+                    &json!({"marketplaces":[m]}).to_string(),
+                );
+                env.write(
+                    &format!("home/{key}.list"),
+                    &json!({"installed":[],"available":[p]}).to_string(),
+                );
+            }
+            env.write_exec(
+                "bin/codex",
+                r#"#!/bin/sh
+set -eu
+cd "$HOME"
+key=first
+if grep -q '/next' .codex/config.toml; then key=next; fi
+case "$2" in
+  marketplace) cat "$key.market" ;;
+  list) cat "$key.list" ;;
+  *) echo "$*" >> writes; exit 12 ;;
+esac
+"#,
+            );
+            let mode = if *cancel { "cancel" } else { "swap" };
+            let out = Command::new("python3")
+                .args(["-c", CODEX_DOCK, env!("CARGO_BIN_EXE_macops")])
+                .arg(&env.home)
+                .args([&format!("{}:/usr/bin:/bin", env.bin.display()), mode])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let authorized = !cancel && !market_changed && !plugin_changed;
+            let expected = authorized.then_some("plugin add demo@side\n");
+            plugin_dispatch(&out, &env.home.join("writes"), 0, expected)
+        },
+    );
+}
+
+#[test]
+fn prop_claude_cli_settings_and_market_identity() {
+    let mut cases = (0..6).cycle();
+    check_prop(
+        "Claude final market query and enabled state",
+        0xc1a1,
+        12,
+        |r| {
+            (
+                (r.range(99), r.bool()),
+                (cases.next().unwrap_or_default(), r.bool()),
+            )
+        },
+        |((n, initial), (kind, current))| {
+            let env = TestEnv::new("cl-query-prop");
+            let (data, _, _, _) = seed_fake_mise_claude(&env);
+            let id = format!("p{n}@fixture");
+            let settings = |v: Value| json!({"enabledPlugins":{&id:v}});
+            seed_official_claude_plugins(&env, &settings(json!(initial)).to_string(), false);
+            fs::remove_file(env.home.join(".claude/plugins/installed_plugins.json"))
+                .map_err(|e| e.to_string())?;
+            let plugin = |enabled: bool| json!([{"scope":"user","id":id,"enabled":enabled}]);
+            env.write("home/before", &plugin(*initial).to_string());
+            env.write("home/after", &plugin(*current).to_string());
+            let after = match kind {
+                1 => json!({}),
+                2 => settings(json!(!current)),
+                3 => settings(json!("false")),
+                _ => settings(json!(current)),
+            };
+            env.write("home/settings", &after.to_string());
+            let moved = matches!(*kind, 4 | 5);
+            if moved {
+                let path = env.home.join(".claude/plugins/marketplaces/fixture");
+                let mut src = json!({"source":"github","repo":"owner/fixture"});
+                src[if *kind == 4 { "repo" } else { "ref" }] = json!(format!("other/v{n}"));
+                let next = json!({"fixture":{"source":src,"installLocation":path}});
+                env.write("home/new-market", &next.to_string());
+            }
+            let exe = data.join("installs/aqua-anthropics-claude-code/2.1.332/claude");
+            fs::write(exe,r#"#!/bin/sh
+set -eu
+cd "$HOME"
+if [ "$2" = list ]; then
+  if [ -f seen ] && [ -f new-market ]; then cp new-market .claude/plugins/known_marketplaces.json; fi
+  touch seen
+  if [ -f writes ]; then cat after; else cat before; fi
+else
+  echo "$*" >> writes
+  cp settings .claude/settings.json
+fi
+"#).map_err(|e| e.to_string())?;
+            let verb = if *initial { "disable" } else { "enable" };
+            let out = env.run(&["plugin", verb, &id]);
+            let conflict = matches!(*kind, 2 | 3);
+            let code = if moved {
+                4
+            } else if conflict {
+                5
+            } else {
+                0
+            };
+            let expected = (!moved).then(|| format!("plugin {verb} --scope user {id}\n"));
+            let shown = env.run(&["plugin", "show", &id, "--json"]);
+            let state = if moved {
+                json!(initial)
+            } else if conflict {
+                Value::Null
+            } else {
+                json!(current)
+            };
+            if plugin_json(&shown)?["enabled"] != state {
+                return Err(format!("expected {state}, got {}", text(&shown)));
+            }
+            plugin_dispatch(&out, &env.home.join("writes"), code, expected.as_deref())
+        },
+    );
+}
+
+const CODEX_LAST_QUERY: &str = r#"#!/bin/sh
+set -eu
+cd "$HOME"
+if [ -f trigger ] && [ "$2" = "$(cat trigger)" ]; then
+    if [ -f seen ]; then
+        target=$(cat path)
+        mv "$target" before
+        if [ -f link ]; then ln -s "$HOME/other" "$target"; else touch "$target"; fi
+        mv trigger changed
+    fi
+    touch seen
+fi
+case "$2 $3" in
+  "marketplace list") if [ -f writes ]; then exit 21; fi; cat markets ;;
+  "list "*) cat rows ;;
+  *) echo "$*" >> writes; if [ "$3" = remove ]; then exit 0; fi; exit 12 ;;
+esac
+"#;
+
+#[test]
+fn prop_codex_last_query_and_partial_readback() {
+    let mut modes = (0..5).cycle();
+    check_prop(
+        "Codex final path type check precedes one write and strict readback",
+        0xc0d9,
+        10,
+        |r| {
+            (
+                (r.range(2048), r.bool()),
+                (modes.next().unwrap_or_default(), r.bool()),
+            )
+        },
+        |((n, first), (mode, link))| {
+            let env = TestEnv::new("cx-check-prop");
+            let id = format!("p{n}@side");
+            let source = env.home.join(format!("market-{n}"));
+            let cache = env.home.join(format!(".codex/plugins/cache/side/p{n}"));
+            let register = *mode < 2;
+            let remove = *mode == 4;
+            let path = if register { &source } else { &cache };
+            fs::create_dir_all(path).map_err(|e| e.to_string())?;
+            env.write("home/other/marker", "unchanged");
+            env.write("home/side/.codex-plugin/marketplace.json", "{}");
+            let side = env.home.join("side");
+            env.write(
+                "home/.codex/config.toml",
+                &format!("[marketplaces.side]\nsource='{}'", side.display()),
+            );
+            let row = json!({"pluginId":id, "marketplaceName":"side", "installed":false,
+                "enabled":false,"source":{"source":"local","path":side}});
+            env.write(
+                "home/rows",
+                &json!({"installed":[],"available":[row]}).to_string(),
+            );
+            let market =
+                json!({"name":"side","root":side,"marketplaceSource":{"sourceType":"local"}});
+            let git =
+                json!({"name":"old","marketplaceSource":{"sourceType":"git","source":"owner/old"}});
+            env.write(
+                "home/markets",
+                &json!({"marketplaces":[market,git]}).to_string(),
+            );
+            env.write("home/path", path.to_str().unwrap());
+            let drift = matches!(*mode, 1 | 3);
+            if drift {
+                env.write(
+                    "home/trigger",
+                    if register { "marketplace" } else { "list" },
+                );
+            }
+            if *first {
+                env.write("home/seen", "");
+            }
+            if *link {
+                env.write("home/link", "");
+            }
+            env.write_exec("bin/codex", CODEX_LAST_QUERY);
+            let (out, expected) = if register {
+                (
+                    env.run(&["market", "add", source.to_str().unwrap(), "--host", "codex"]),
+                    format!("plugin marketplace add {}\n", source.display()),
+                )
+            } else if remove {
+                (
+                    env.run(&["market", "remove", "old", "--host", "codex"]),
+                    "plugin marketplace remove old\n".into(),
+                )
+            } else {
+                (
+                    env.run(&["plugin", "install", &id, "--host", "codex"]),
+                    format!("plugin add {id}\n"),
+                )
+            };
+            if env.home.join("changed").exists() != drift
+                || fs::read_to_string(env.home.join("other/marker"))
+                    .as_deref()
+                    .ok()
+                    != Some("unchanged")
+            {
+                return Err(format!(
+                    "missed trigger or affected neighbor: {}",
+                    text(&out)
+                ));
+            }
+            let code = if drift {
+                4
+            } else if remove {
+                5
+            } else {
+                12
+            };
+            plugin_dispatch(
+                &out,
+                &env.home.join("writes"),
+                code,
+                (!drift).then_some(&expected),
+            )
+        },
+    );
 }

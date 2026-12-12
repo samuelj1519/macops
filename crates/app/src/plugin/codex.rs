@@ -8,12 +8,13 @@ use crate::i18n::{t, tf, tf1};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::{operation, presentation::tty};
-use crate::util::{self, canon_or, disp, jarr, jbool, jstr, need, ok_or, ok_t};
+use crate::util::{self, canon_or, disp, jarr, jbool, jstr, need, ok_t};
 use crate::{app, object::ObjectKey, output};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::{collections::BTreeSet, fs, io};
+use std::{fs, io};
 const PATH_ALIAS_NOTICE: &str = "WARNING: proceeding, even though we could not create PATH aliases: Operation not permitted (os error 1)";
 pub(crate) const MANAGER: &str = "codex-plugin";
 type Res<T = ()> = Result<T, String>;
@@ -49,9 +50,8 @@ pub(crate) fn market_installed_plugins(sc: &str, mn: &str) -> Res<(Vec<String>, 
     cx.plugins(mn)
         .map(|ps| (ps.into_iter().filter(|p| p.1).map(|p| p.0).collect(), None))
         .or_else(|e| {
-            let cs = cx.configured_plugins(&BTreeSet::new());
-            let hit = |((m, _), p): Row| (p.1 && m == mn).then_some(p.0);
-            let cfg: Vec<_> = cs.into_iter().filter_map(hit).collect();
+            let cs = cx.configured_plugins(|_, m| m == mn);
+            let cfg: Vec<_> = cs.into_iter().map(|(_, p)| p.0).collect();
             if cfg.is_empty() {
                 Err(e)
             } else {
@@ -77,7 +77,7 @@ pub(crate) fn marketplace(
         let cx = Codex::open(sc).map_err(e4)?;
         if matches!(act, MarketAction::List) {
             let ms = cx.raw_markets_best_effort().map_err(|e| (1, e))?;
-            return Ok(market::list_markets(MANAGER, &cx.0.path, &ms));
+            return Ok(market::list_markets(MANAGER, &cx.0.path, ms));
         }
         let valid = |m: &Mkt| match m.kind.as_str() {
             "git" => Ok(()),
@@ -88,7 +88,7 @@ pub(crate) fn marketplace(
         let launch = cx.3.as_ref().map_err(|e| (6, e.clone()))?;
         let tgt = (false, cx.0.path.as_path(), cx.2.as_path(), launch);
         let notes = t("codex_plugin.market.note");
-        market::exec(tgt, act, pv, ctx, notes, || cx.raw_markets_strict(), valid)
+        market::exec(tgt, act, pv, ctx, notes, || cx.raw_markets(true), valid)
     };
     run().unwrap_or_else(|e| stop_write(None, e))
 }
@@ -123,35 +123,40 @@ impl Codex {
         let err = String::from_utf8_lossy(&res.stderr);
         let keep = |l: &&str| !l.trim().is_empty() && *l != PATH_ALIAS_NOTICE;
         let sig: Vec<_> = err.lines().filter(keep).collect();
-        let clean = output::sanitize(&sig.join(" | "), false);
-        let msg = format!("{} · {} · {clean}", args.join(" "), res.status);
-        ok_or(res.status.success() && sig.is_empty(), &msg)?;
+        if !res.status.success() || !sig.is_empty() {
+            let clean = output::sanitize(&sig.join(" | "), false);
+            return Err(format!("{} · {} · {clean}", args.join(" "), res.status));
+        }
         let raw = String::from_utf8(res.stdout).map_err(|_| t("codex_plugin.err.non_utf8"))?;
         util::parse_json_strict(&raw).map_err(|_| t("codex_plugin.err.invalid_json").into())
     }
-    fn raw_markets_strict(&self) -> Res<Vec<Mkt>> {
+    fn raw_markets(&self, strict: bool) -> Res<Vec<Mkt>> {
         let doc = self.query(&["plugin", "marketplace", "list", "--json"])?;
-        let ms = need(
-            jarr(&doc, "marketplaces"),
-            "codex_plugin.err.markets_unverified",
-        )?;
+        let raw = jarr(&doc, "marketplaces");
         let mut out = Vec::new();
-        for r in ms {
-            let s = r.get("marketplaceSource");
-            let name = need(jstr(r, "name"), "codex_plugin.err.market_missing_name")?.into();
+        let missing = "codex_plugin.err.market_missing_name";
+        let rows = need(raw, "codex_plugin.err.markets_unverified")?;
+        for r in rows {
+            let Some(name) = jstr(r, "name") else {
+                continue;
+            };
+            let src = &r["marketplaceSource"];
             let def = || t("codex_plugin.market.native_default");
-            let kind = s
-                .and_then(|x| jstr(x, "sourceType"))
-                .unwrap_or_else(def)
-                .into();
-            let source = s.and_then(|x| jstr(x, "source")).map(str::to_owned);
-            let root = jstr(r, "root").map(|v| canon_or(PathBuf::from(v)));
-            out.push(Mkt::new(name, kind, source, root));
+            let kind = jstr(src, "sourceType").unwrap_or_else(def);
+            let root = jstr(r, "root").map(|v| canon_or(v.into()));
+            out.push(Mkt::new(name, kind, jstr(src, "source"), root));
+        }
+        if rows.len() != out.len() {
+            ok_t(!strict && !out.is_empty(), missing)?;
+            let _ = operation::warning(&format!("codex · {}", t(missing)));
+            let seen: BTreeSet<_> = out.iter().map(|m| m.name.clone()).collect();
+            let local = local_markets_at(&self.0.path);
+            out.extend(local.into_iter().filter(|m| !seen.contains(&m.name)));
         }
         Ok(out)
     }
     fn raw_markets_best_effort(&self) -> Res<Vec<Mkt>> {
-        self.raw_markets_strict().or_else(|e| {
+        self.raw_markets(false).or_else(|e| {
             let local = local_markets_at(&self.0.path);
             if local.is_empty() {
                 return Err(e);
@@ -169,8 +174,8 @@ impl Codex {
             "--available",
             "--json",
         ])?;
-        let ok_d = doc.is_object() && doc.get("installed").is_some();
-        ok_t(ok_d, "codex_plugin.err.installed_state_unverified")?;
+        let installed = "codex_plugin.err.installed_state_unverified";
+        ok_t(doc.get("installed").is_some(), installed)?;
         let mut out = Vec::new();
         for key in ["installed", "available"] {
             let Some(raw) = doc.get(key) else { continue };
@@ -180,21 +185,15 @@ impl Codex {
                     && id.split_once('@').map(|(_, n)| n) == Some(mname)
                     && jstr(r, "marketplaceName") == Some(mname);
                 ok_t(ok, "codex_plugin.err.id_market_mismatch")?;
-                let src = r
-                    .get("source")
-                    .filter(|s| jstr(s, "source") == Some("local"));
-                let src = need(src, "codex_plugin.err.non_local_source")?;
+                let src = &r["source"];
+                let local = jstr(src, "source") == Some("local");
+                ok_t(local, "codex_plugin.err.non_local_source")?;
                 let p = need(jstr(src, "path"), "codex_plugin.err.source_path_unverified")?;
                 let source = Path::new(p).canonicalize().map_err(|e| e.to_string())?;
                 ok_t(source.is_dir(), "codex_plugin.err.source_dir_missing")?;
-                let inst = need(
-                    jbool(r, "installed"),
-                    "codex_plugin.err.installed_state_unverified",
-                )?;
-                let en = need(
-                    jbool(r, "enabled"),
-                    "codex_plugin.err.enabled_state_unverified",
-                )?;
+                let inst = need(jbool(r, "installed"), installed)?;
+                let enabled = "codex_plugin.err.enabled_state_unverified";
+                let en = need(jbool(r, "enabled"), enabled)?;
                 let ver = jstr(r, "version").map(str::to_owned);
                 let def = jstr(r, "installPolicy") == Some("INSTALLED_BY_DEFAULT");
                 out.push(Plugin(id.into(), inst, en, ver, source, def));
@@ -205,7 +204,7 @@ impl Codex {
     fn by_id_strict(&self, id: &str) -> CRes<Row> {
         let split = id.split_once('@').filter(|_| valid_id(id));
         let (_, m) = need(split, "codex_plugin.err.expect_name_at_market").map_err(e4)?;
-        let all = self.raw_markets_strict().map_err(e4)?;
+        let all = self.raw_markets(true).map_err(e4)?;
         let raw_m = one_of_c(
             all.into_iter().filter(|x| x.name == m),
             "codex_plugin.err.market_missing_or_ambiguous",
@@ -220,23 +219,18 @@ impl Codex {
         )?;
         Ok((mkt, p))
     }
-    fn configured_plugins(&self, seen: &BTreeSet<String>) -> Vec<Row> {
+    fn configured_plugins(&self, include: impl Fn(&str, &str) -> bool) -> Vec<Row> {
         let doc = read_cfg(&self.0.path);
-        let Some(tbl) = doc.as_ref().and_then(|d| d.get("plugins")?.as_table()) else {
-            return Vec::new();
-        };
-        let mkts = doc.as_ref().and_then(|d| d.get("marketplaces")?.as_table());
+        let table = |key: &str| doc.as_ref()?.get(key)?.as_table();
+        let mkts = table("marketplaces");
         let mut out = Vec::new();
-        for (id, val) in tbl {
-            let ok_id = !seen.contains(id) && valid_id(id);
-            let Some((leaf, mn)) = id.split_once('@').filter(|_| ok_id) else {
+        for (id, val) in table("plugins").into_iter().flatten() {
+            let keep = |(_, m): &(&str, &str)| include(id, m) && valid_id(id);
+            let Some((_, mn)) = id.split_once('@').filter(keep) else {
                 continue;
             };
-            let en = val
-                .get("enabled")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
-            let base = self.0.path.join("plugins/cache").join(mn).join(leaf);
+            let en = val.get("enabled").and_then(toml::Value::as_bool) == Some(true);
+            let base = cache_path(self, mn, id);
             let rd = fs::read_dir(&base).into_iter().flatten().flatten();
             let dirs = rd.filter(|e| e.path().is_dir());
             let ver = dirs.filter_map(|e| e.file_name().into_string().ok()).max();
@@ -256,7 +250,8 @@ impl Codex {
             return Err(t("codex_plugin.err.expect_name_at_market").into());
         }
         let want = id.and_then(|s| s.split_once('@')).map(|(_, m)| m);
-        let (mut out, mut seen, mut errs) = (Vec::new(), BTreeSet::new(), Vec::new());
+        let matches = |key: &str| id.is_none_or(|i| i == key);
+        let (mut out, mut errs) = (Vec::new(), Vec::new());
         let mut ms = self.raw_markets_best_effort().unwrap_or_else(|e| {
             errs.push(e);
             Vec::new()
@@ -270,7 +265,7 @@ impl Codex {
             if group.len() != 1 {
                 let why = t("codex_plugin.err.market_missing_or_ambiguous");
                 errs.push(format!("{name} · {why}"));
-                ambiguous.insert(name);
+                ambiguous.insert(name.as_str());
                 continue;
             }
             let Some(root) = local_root(m.root.clone(), name, &m.kind) else {
@@ -279,15 +274,15 @@ impl Codex {
             match self.plugins(name) {
                 Err(e) => errs.push(format!("{name} · {e}")),
                 Ok(ps) => {
-                    for p in ps {
-                        seen.insert(p.0.clone());
+                    for p in ps.into_iter().filter(|p| matches(&p.0)) {
                         out.push(((name.clone(), root.clone()), p));
                     }
                 }
             }
         }
-        out.extend(self.configured_plugins(&seen));
-        out.retain(|((m, _), p)| !ambiguous.contains(m) && id.is_none_or(|w| p.0 == w));
+        let seen: BTreeSet<_> = out.iter().map(|(_, p)| p.0.as_str()).collect();
+        let include = |k: &str, m: &str| matches(k) && !seen.contains(k) && !ambiguous.contains(m);
+        out.extend(self.configured_plugins(include));
         if out.is_empty()
             && let Some(e) = errs.first()
         {
@@ -319,27 +314,18 @@ fn read_cfg(home: &Path) -> Option<toml::Value> {
 fn local_markets_at(home: &Path) -> Vec<Mkt> {
     let cfg = read_cfg(home);
     let tbl = cfg.as_ref().and_then(|c| c.get("marketplaces")?.as_table());
-    let mut out = Vec::new();
-    for (name, val) in tbl.into_iter().flatten() {
-        let Some(s) = val.get("source").and_then(toml::Value::as_str) else {
-            continue;
-        };
-        let Ok(d) = Path::new(s).canonicalize() else {
-            continue;
-        };
-        let ok = Path::new(s).is_absolute()
-            && (d.join(".agents/plugins/marketplace.json").is_file()
-                || d.join(".codex-plugin/marketplace.json").is_file());
-        if ok {
-            out.push(Mkt::new(
-                name.clone(),
-                "local".into(),
-                Some(s.into()),
-                Some(d),
-            ));
+    let checkout = |(name, val): (&String, &toml::Value)| {
+        let src = val.get("source")?.as_str()?;
+        let path = Path::new(src);
+        if !path.is_absolute() {
+            return None;
         }
-    }
-    out
+        let d = path.canonicalize().ok()?;
+        let ok = d.join(".agents/plugins/marketplace.json").is_file()
+            || d.join(".codex-plugin/marketplace.json").is_file();
+        ok.then(|| Mkt::new(name, "local", Some(src), Some(d)))
+    };
+    tbl.into_iter().flatten().filter_map(checkout).collect()
 }
 #[cfg(test)]
 pub(crate) fn local_checkouts(home: &Path) -> Vec<PathBuf> {
@@ -470,7 +456,7 @@ pub(crate) fn mutate(
         let cx = Codex::open(scope).map_err(e4)?;
         let launch = cx.3.as_ref().map_err(|e| (6, e.clone()))?;
 
-        let (leaf, market) =
+        let (_, market) =
             need(id.split_once('@'), "codex_plugin.err.missing_market").map_err(e4)?;
         let source = || {
             let doc = read_cfg(&cx.0.path)?;
@@ -485,7 +471,7 @@ pub(crate) fn mutate(
             ok_t(same, changed).map_err(e4)?;
         }
         ok_t(before.1 == remove, "codex_plugin.err.state_action_mismatch").map_err(e4)?;
-        let cache = cx.0.path.join("plugins/cache").join(market).join(leaf);
+        let cache = cache_path(&cx, market, id);
         let check_paths = || {
             cx.0.check()?;
             dispatch::check_leaf(&cx.0.path, &cx.0.path.join("config.toml"), false)?;
@@ -506,9 +492,13 @@ pub(crate) fn mutate(
             (launch, &cx.2, &args),
             (false, &["CODEX_HOME"]),
         );
-        let read = || {
-            let (now, obs) = cx.by_id_strict(id).map_err(|(_, e)| e)?;
+        let observe = || -> Res<Row> {
+            let row = cx.by_id_strict(id).map_err(|(_, e)| e)?;
             check_paths()?;
+            Ok(row)
+        };
+        let read = || {
+            let (now, obs) = observe()?;
             ok_t(
                 mkt == now && obs.4 == before.4,
                 "codex_plugin.err.market_or_source_invalid",
@@ -516,40 +506,53 @@ pub(crate) fn mutate(
             Ok((obs.1 != before.1, facts(&now, &obs, &cx)))
         };
         let check = || {
-            let (now, p) = cx.by_id_strict(id).map_err(|(_, e)| e)?;
-            check_paths()?;
+            let (now, p) = observe()?;
             ok_t(now == mkt && p == before, changed)
         };
         Ok(op.exec(pv, check, read))
     };
     run().unwrap_or_else(|e| stop_write(None, e))
 }
-pub(crate) fn corresponds(plugin: &Plugin, source: &Path, member: &str) -> bool {
-    let Ok(cfg) = util::read_json(&plugin.4.join(".codex-plugin/plugin.json"), 1 << 20) else {
-        return false;
+fn skill_root(plugin: &Plugin, source: &Path) -> Option<PathBuf> {
+    let cfg = util::read_json(&plugin.4.join(".codex-plugin/plugin.json"), 1 << 20).ok()?;
+    let root = plugin.4.join(jstr(&cfg, "skills")?).canonicalize().ok()?;
+    (root.starts_with(&plugin.4) && root.starts_with(source)).then_some(root)
+}
+fn matches_member<'a>(
+    roots: &BTreeMap<PathBuf, Vec<&'a Plugin>>,
+    source: &Path,
+    member: &str,
+) -> Option<&'a Plugin> {
+    let path = Path::new(member);
+    let dir = if path.ends_with("SKILL.md") {
+        path.parent()?
+    } else {
+        path
     };
-    let can = jstr(&cfg, "skills").and_then(|d| plugin.4.join(d).canonicalize().ok());
-    let Some(root) = can.filter(|r| r.starts_with(&plugin.4) && r.starts_with(source)) else {
-        return false;
-    };
-    let strip = |mut p: PathBuf| {
-        if p.file_name().is_some_and(|n| n == "SKILL.md") {
-            p.pop();
-        }
-        p
-    };
-    let mut sel = strip(source.join(member));
-    if !sel.is_dir() {
-        sel = strip(source.join("skills").join(member));
+    let mut selected = source.join(dir);
+    if !selected.is_dir() {
+        selected = source.join("skills").join(dir);
     }
-    let dest = sel
-        .file_name()
-        .and_then(|n| root.join(n).canonicalize().ok());
-    dest.is_some_and(|d| {
-        d.starts_with(&root)
-            && d.join("SKILL.md").is_file()
-            && sel.canonicalize().is_ok_and(|s| s == d)
-    })
+    let name = selected.file_name()?;
+    let actual = selected.canonicalize().ok()?;
+    if !actual.starts_with(source) || !actual.join("SKILL.md").is_file() {
+        return None;
+    }
+    let mut hits = actual.ancestors().filter_map(|root| {
+        let plugins = roots.get(root)?;
+        (root.join(name).canonicalize().ok()? == actual).then_some(plugins)
+    });
+    let [plugin] = hits.next()?.as_slice() else {
+        return None;
+    };
+    hits.next().is_none().then_some(*plugin)
+}
+#[cfg(test)]
+pub(crate) fn corresponds(plugin: &Plugin, source: &Path, member: &str) -> bool {
+    let Some(root) = skill_root(plugin, source) else {
+        return false;
+    };
+    matches_member(&BTreeMap::from([(root, vec![plugin])]), source, member).is_some()
 }
 pub(crate) fn hint(source: &Path, members: &[&str]) -> io::Result<()> {
     let has = source.join(".codex-plugin").is_dir()
@@ -563,13 +566,17 @@ pub(crate) fn hint(source: &Path, members: &[&str]) -> io::Result<()> {
     let (Ok(launch), Ok(rows)) = (&cx.3, cx.rows(None)) else {
         return Ok(());
     };
+    let mut roots = BTreeMap::new();
+    for (_, p) in &rows {
+        if let Some(root) = skill_root(p, source) {
+            roots.entry(root).or_insert_with(Vec::new).push(p);
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
     for m in members {
-        let hits: Vec<_> = rows
-            .iter()
-            .map(|(_, p)| p)
-            .filter(|p| corresponds(p, source, m))
-            .collect();
-        if let [p] = hits.as_slice()
+        if let Some(p) = matches_member(&roots, source, m)
             && p.5
             && !p.1
             && shown.insert(p.0.clone())

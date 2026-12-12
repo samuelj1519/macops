@@ -1,8 +1,8 @@
 //! Native marketplace registration, refresh, and removal for Claude Code and Codex.
-use super::{CRes, Context, claude, codex};
+use super::{CRes, Context, claude, codex, e4};
 use crate::cli::{self, PluginHost};
 use crate::dispatch::{self, Operation};
-use crate::i18n::{t, tf, tf1};
+use crate::i18n::{t, tf1, tf2};
 use crate::native_app::execution::Launch;
 use crate::terminal::{picker, presentation::tty};
 use crate::util::{self, disp, ok_or};
@@ -27,16 +27,11 @@ pub(crate) struct Market {
     pub(crate) root: Option<PathBuf>,
 }
 impl Market {
-    pub(crate) fn new(
-        name: String,
-        kind: String,
-        source: Option<String>,
-        root: Option<PathBuf>,
-    ) -> Self {
+    pub(super) fn new(name: &str, kind: &str, source: Option<&str>, root: Option<PathBuf>) -> Self {
         Self {
-            name,
-            kind,
-            source,
+            name: name.into(),
+            kind: kind.into(),
+            source: source.map(str::to_owned),
             root,
         }
     }
@@ -83,12 +78,10 @@ pub(crate) fn run(
     }
 }
 fn pick_c(rows: Vec<Market>, act: Action<'_>, id: &str) -> CRes<Option<Market>> {
-    let mut it = rows.into_iter().filter(|r| match act {
-        Action::Add(s) => r
-            .source
-            .as_deref()
-            .is_some_and(|v| source_key(v) == source_key(s)),
-        _ => r.name == id,
+    let key = matches!(act, Action::Add(_)).then(|| source_key(id));
+    let mut it = rows.into_iter().filter(|r| match &key {
+        Some(k) => r.source.as_deref().is_some_and(|v| source_key(v) == *k),
+        None => r.name == id,
     });
     let first = it.next();
     if it.next().is_some() {
@@ -96,35 +89,44 @@ fn pick_c(rows: Vec<Market>, act: Action<'_>, id: &str) -> CRes<Option<Market>> 
     }
     Ok(first)
 }
-pub(crate) fn list_markets(mgr: &str, scope: &Path, rows: &[Market]) -> Io {
-    let title = tf(
-        "marketplace.list_title",
-        &[("mgr", mgr), ("scope", &disp(scope))],
-    );
-    let ls: Vec<_> = rows.iter().map(line).collect();
-    if tty() {
+pub(super) const COLUMNS: [&str; 3] = [
+    "marketplace.col.market",
+    "marketplace.col.source",
+    "marketplace.col.location",
+];
+pub(super) fn render(
+    mgr: &str,
+    scope: &Path,
+    list: Vec<Market>,
+    both: bool,
+) -> (Vec<Vec<String>>, Vec<String>) {
+    if cli::output_format() == crate::terminal::operation::OutputFormat::Text || (!both && tty()) {
+        let title = tf2("marketplace.list_title", "mgr", mgr, "scope", &disp(scope));
+        let mut lines = vec![title];
+        lines.extend(list.iter().map(line));
+        return (Vec::new(), lines);
+    }
+    let mut rows = Vec::with_capacity(list.len());
+    for m in list {
+        let root = root_of(&m);
+        let mut row = vec![m.name, m.source.unwrap_or(m.kind), root];
+        if both {
+            row.insert(0, mgr.into());
+        }
+        rows.push(row);
+    }
+    (rows, Vec::new())
+}
+pub(super) fn list_markets(mgr: &str, scope: &Path, list: Vec<Market>) -> Io {
+    let (rows, lines) = render(mgr, scope, list, false);
+    if let Some((title, body)) = lines.split_first()
+        && tty()
+    {
         let empty = [t("marketplace.empty").into()];
-        picker::message(&title, if ls.is_empty() { &empty } else { &ls })?;
-        return Ok(ExitCode::SUCCESS);
+        picker::message(title, if body.is_empty() { &empty } else { body })?;
+    } else if !cli::output_format().emit_keys(&COLUMNS, &rows)? {
+        lines.iter().try_for_each(|l| dispatch::print(l))?;
     }
-    let one = |r: &Market| {
-        vec![
-            r.name.clone(),
-            r.source.clone().unwrap_or_else(|| r.kind.clone()),
-            root_of(r),
-        ]
-    };
-    let cells: Vec<_> = rows.iter().map(one).collect();
-    let cols = [
-        "marketplace.col.market",
-        "marketplace.col.source",
-        "marketplace.col.location",
-    ];
-    if cli::output_format().emit_keys(&cols, &cells)? {
-        return Ok(ExitCode::SUCCESS);
-    }
-    dispatch::print(&title)?;
-    ls.iter().try_for_each(|l| dispatch::print(l))?;
     Ok(ExitCode::SUCCESS)
 }
 fn remove_impact(
@@ -137,25 +139,23 @@ fn remove_impact(
     let affected = if is_claude {
         let suf = format!("@{mname}");
         let filt = |p: claude::Plugin| (!p.candidate && p.id.ends_with(&suf)).then_some(p.id);
-        claude::list(scope, ctx).map(|(ps, _)| (ps.into_iter().filter_map(filt).collect(), None))
+        claude::list(scope, ctx, None)
+            .map(|(ps, _)| (ps.into_iter().filter_map(filt).collect(), None))
     } else {
         codex::market_installed_plugins(&disp(scope), mname)
     };
-    let unv = |imp: &mut String, e: &str| {
-        let m = tf1("marketplace.remove_affected_unverified", "err", e);
-        *imp = format!("{imp} · {m}");
-    };
-    match affected {
-        Ok((ps, warn)) => {
-            if !ps.is_empty() {
-                let m = tf1("marketplace.remove_affected", "plugins", &ps.join(", "));
-                imp = format!("{imp} · {m}");
-            }
-            if let Some(e) = warn {
-                unv(&mut imp, &e);
-            }
-        }
-        Err(e) => unv(&mut imp, &e),
+    let (plugins, warn) = affected.unwrap_or_else(|e| (Vec::new(), Some(e)));
+    if !plugins.is_empty() {
+        let m = tf1(
+            "marketplace.remove_affected",
+            "plugins",
+            &plugins.join(", "),
+        );
+        imp = format!("{imp} · {m}");
+    }
+    if let Some(e) = warn {
+        let m = tf1("marketplace.remove_affected_unverified", "err", &e);
+        imp = format!("{imp} · {m}");
     }
     imp
 }
@@ -168,14 +168,10 @@ pub(crate) fn exec(
     inv: impl Fn() -> Res<Vec<Market>>,
     valid: impl Fn(&Market) -> Res,
 ) -> CRes<Io> {
-    let e4 = |e: String| (4u8, e);
     let (mgr, rv, env) = [
         (codex::MANAGER, "upgrade", ["CODEX_HOME"]),
         (claude::MANAGER, "update", ["CLAUDE_CONFIG_DIR"]),
     ][usize::from(is_claude)];
-    if matches!(act, Action::List) {
-        return Ok(list_markets(mgr, scope, &inv().map_err(e4)?));
-    }
     let mut local_pin: Option<(PathBuf, dispatch::Identity)> = None;
     let (title, verb, arg) = match act {
         Action::Add(s) => {
@@ -198,7 +194,7 @@ pub(crate) fn exec(
         }
         Action::Refresh(x) => (t("marketplace.action.refresh"), rv, x.into()),
         Action::Remove(x) => (t("marketplace.action.remove"), "remove", x.into()),
-        Action::List => ("", "", String::new()),
+        Action::List => return Ok(list_markets(mgr, scope, inv().map_err(e4)?)),
     };
     let mut args = ["plugin", "marketplace", verb, &arg]
         .map(str::to_owned)
@@ -206,10 +202,8 @@ pub(crate) fn exec(
     if is_claude && matches!(act, Action::Add(_) | Action::Remove(_)) {
         args.extend(["--scope".into(), "user".into()]);
     }
-    let act = matches!(act, Action::Add(_))
-        .then(|| Action::Add(&args[3]))
-        .unwrap_or(act);
-    let (id, orig) = (&args[3], pick_c(inv().map_err(e4)?, act, &args[3])?);
+    let id = &args[3];
+    let orig = pick_c(inv().map_err(e4)?, act, id)?;
     if !matches!(act, Action::Add(_)) {
         valid(util::need(orig.as_ref(), "marketplace.err.not_found").map_err(e4)?).map_err(e4)?;
     }
@@ -217,8 +211,7 @@ pub(crate) fn exec(
         .as_ref()
         .map_or_else(|| notes.into(), |m| format!("{notes} · {}", line(m)));
     if matches!(act, Action::Remove(_)) {
-        let mn = orig.as_ref().map_or(id.as_str(), |m| m.name.as_str());
-        imp = remove_impact(is_claude, scope, ctx, mn, imp);
+        imp = remove_impact(is_claude, scope, ctx, id, imp);
     }
     let key = ObjectKey::new(mgr, id, &disp(scope));
     let op = Operation::new((title, &key, &imp), (launch, cwd, &args), (true, &env));
