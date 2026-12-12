@@ -626,19 +626,51 @@ fn review_regressions_codex_read_only_show_no_binary_stderr_and_market_remove_pr
 
 #[test]
 fn round2_regression_codex_show_under_real_pty_is_read_only() {
+    let (pty_out, written) = codex_detail_double_enter("demo@fixture", true).unwrap();
+    assert!(pty_out.status.success(), "{}", text(&pty_out));
+    assert!(
+        stdout(&pty_out).contains("demo@fixture"),
+        "{}",
+        text(&pty_out)
+    );
+    assert!(!written, "plugin show under PTY must never write to codex");
+}
+#[test]
+fn prop_codex_detail_double_enter_never_writes() {
+    check_prop(
+        "Codex PTY detail",
+        0x7211,
+        6,
+        |r| (r.range(1024), r.bool()),
+        |(n, enabled)| {
+            let id = format!("sample-{n}@fixture");
+            let (out, written) =
+                codex_detail_double_enter(&id, *enabled).map_err(|e| e.to_string())?;
+            if !out.status.success() || !stdout(&out).contains(&id) || written {
+                return Err(text(&out));
+            }
+            Ok(())
+        },
+    );
+}
+
+fn codex_detail_double_enter(
+    id: &str,
+    enabled: bool,
+) -> std::io::Result<(std::process::Output, bool)> {
     let env = TestEnv::new("plug-r2-pty");
     let codex_home = env.home.join(".codex");
     let market_dir = env.root.join("codex-mkt");
     let write_log = env.root.join("codex-writes.log");
-    fs::create_dir_all(market_dir.join(".codex-plugin")).unwrap();
-    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(market_dir.join(".codex-plugin"))?;
+    fs::create_dir_all(&codex_home)?;
     let mkt_json = format!(
         r#"{{"marketplaces":[{{"name":"fixture","root":"{}","marketplaceSource":{{"sourceType":"local","source":"{}"}}}}]}}"#,
         market_dir.display(),
         market_dir.display()
     );
     let plug_json = format!(
-        r#"{{"installed":[{{"pluginId":"demo@fixture","marketplaceName":"fixture","installed":true,"enabled":true,"version":"1.0.0","source":{{"source":"local","path":"{}"}}}}],"available":[]}}"#,
+        r#"{{"installed":[{{"pluginId":"{id}","marketplaceName":"fixture","installed":true,"enabled":{enabled},"version":"1.0.0","source":{{"source":"local","path":"{}"}}}}],"available":[]}}"#,
         market_dir.display()
     );
     env.write_exec(
@@ -650,10 +682,10 @@ fn round2_regression_codex_show_under_real_pty_is_read_only() {
     );
     let py_pty = r#"
 import os, pty, select, subprocess, sys, time
-mo, codex_home, home, path = sys.argv[1:]
+mo, codex_home, home, path, plugin = sys.argv[1:]
 m, s = pty.openpty()
 env = {"HOME": home, "PATH": path, "CODEX_HOME": codex_home, "TERM": "xterm-256color", "NO_COLOR": "1"}
-p = subprocess.Popen([mo, "plugin", "show", "demo@fixture", "--host", "codex"], stdin=s, stdout=s, stderr=s, env=env)
+p = subprocess.Popen([mo, "plugin", "show", plugin, "--host", "codex"], stdin=s, stdout=s, stderr=s, env=env)
 os.close(s)
 os.write(m, b"\r\r")
 out = bytearray()
@@ -675,26 +707,13 @@ sys.stdout.buffer.write(out)
 sys.exit(rc)
 "#;
     let pty_out = Command::new("python3")
-        .args([
-            "-c",
-            py_pty,
-            env!("CARGO_BIN_EXE_macops"),
-            codex_home.to_str().unwrap(),
-            env.home.to_str().unwrap(),
-            &format!("{}:/usr/bin:/bin", env.bin.display()),
-        ])
-        .output()
-        .unwrap();
-    assert!(pty_out.status.success(), "{}", text(&pty_out));
-    assert!(
-        stdout(&pty_out).contains("demo@fixture"),
-        "{}",
-        text(&pty_out)
-    );
-    assert!(
-        !write_log.exists(),
-        "plugin show under PTY must never write to codex"
-    );
+        .args(["-c", py_pty, env!("CARGO_BIN_EXE_macops")])
+        .arg(&codex_home)
+        .arg(&env.home)
+        .arg(format!("{}:/usr/bin:/bin", env.bin.display()))
+        .arg(id)
+        .output()?;
+    Ok((pty_out, write_log.exists()))
 }
 
 #[test]
@@ -1313,20 +1332,85 @@ exit 0
 
 #[test]
 fn round4_p1_8_claude_project_layer_pinned_blocks_parent_fallback() {
+    let (env, out, parent) = project_action("sub", "project", true).unwrap();
+    let claude_log = env.root.join("claude-native.log");
+    assert!(
+        !claude_log.exists(),
+        "subrepo .git removal must block parent switch:\n{}",
+        text(&out)
+    );
+    assert!(
+        fs::read_to_string(parent.join(".claude/settings.json"))
+            .unwrap()
+            .contains("true")
+    );
+}
+
+#[test]
+fn prop_claude_project_dock_never_retargets_after_selection() {
+    for (moved, fallback) in [(true, false), (false, false), (false, true)] {
+        check_prop(
+            "Claude worktree at Enter",
+            0x7213,
+            3,
+            |r| (r.range(999), r.bool()),
+            |(n, local)| {
+                let layer = if fallback {
+                    "user"
+                } else if *local {
+                    "local"
+                } else {
+                    "project"
+                };
+                let name = format!("nested {n}");
+                let (env, out, parent) =
+                    project_action(&name, layer, moved).map_err(|e| e.to_string())?;
+                let parent_cfg = parent.join(".claude").join(layer_settings(layer));
+                let sub = parent.join(name);
+                if sub.join(".git").exists() == moved
+                    || !stdout(&out).contains("demo@mkt")
+                    || !fs::read_to_string(parent_cfg).unwrap().contains("true")
+                {
+                    return Err(text(&out));
+                }
+                let expected = format!("plugin disable --scope {layer} demo@mkt\n");
+                plugin_dispatch(
+                    &out,
+                    &env.root.join("claude-native.log"),
+                    0,
+                    (!moved && !fallback).then_some(expected.as_str()),
+                )
+            },
+        );
+    }
+}
+
+fn layer_settings(layer: &str) -> &'static str {
+    if layer == "local" {
+        "settings.local.json"
+    } else {
+        "settings.json"
+    }
+}
+
+fn project_action(
+    name: &str,
+    layer: &str,
+    moved: bool,
+) -> std::io::Result<(TestEnv, std::process::Output, PathBuf)> {
     let env = TestEnv::new("plug-r4-pin");
     let claude_dir = env.home.join(".claude");
     let parent = env.root.join("parent");
-    let sub = parent.join("sub");
+    let sub = parent.join(name);
     init_git_repo(&parent);
     init_git_repo(&sub);
-    let (data_dir, cfg_dir, _, claude_log) = seed_fake_mise_claude(&env);
+    let (data_dir, cfg_dir, _, _) = seed_fake_mise_claude(&env);
     let claude_mkt = claude_dir.join("plugins/marketplaces/mkt");
-    fs::create_dir_all(claude_mkt.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(claude_mkt.join(".claude-plugin"))?;
     fs::write(
         claude_mkt.join(".claude-plugin/marketplace.json"),
         r#"{"plugins":[{"name":"demo"}]}"#,
-    )
-    .unwrap();
+    )?;
     fs::write(
         claude_dir.join("plugins/known_marketplaces.json"),
         format!(
@@ -1334,32 +1418,35 @@ fn round4_p1_8_claude_project_layer_pinned_blocks_parent_fallback() {
             claude_mkt.display(),
             claude_mkt.display()
         ),
-    )
-    .unwrap();
+    )?;
+    let installed_layer = if layer == "user" {
+        fs::write(claude_dir.join("plugins/known_marketplaces.json"), "bad")?;
+        "project"
+    } else {
+        layer
+    };
     for r in [&claude_dir, &parent.join(".claude"), &sub.join(".claude")] {
-        fs::create_dir_all(r).unwrap();
+        fs::create_dir_all(r)?;
         fs::write(
-            r.join("settings.json"),
+            r.join(layer_settings(layer)),
             r#"{"enabledPlugins":{"demo@mkt":true}}"#,
-        )
-        .unwrap();
+        )?;
     }
     fs::write(
         claude_dir.join("plugins/installed_plugins.json"),
         format!(
-            r#"{{"plugins":{{"demo@mkt":[{{"scope":"project","projectPath":"{}","version":"1.0"}},{{"scope":"project","projectPath":"{}","version":"1.0"}}]}}}}"#,
+            r#"{{"plugins":{{"demo@mkt":[{{"scope":"{installed_layer}","projectPath":"{}","version":"1.0"}},{{"scope":"{installed_layer}","projectPath":"{}","version":"1.0"}}]}}}}"#,
             parent.display(),
             sub.display()
         ),
-    )
-    .unwrap();
+    )?;
     let path = format!("{}:/usr/bin:/bin", env.bin.display());
     let py = r#"
 import os, pty, select, shutil, subprocess, sys, time
-mo, sub, home, path, md, mc = sys.argv[1:]
+mo, sub, home, path, md, mc, layer, moved = sys.argv[1:]
 m, s = pty.openpty()
 env = {"HOME": home, "PATH": path, "MISE_DATA_DIR": md, "MISE_CONFIG_DIR": mc, "TERM": "xterm-256color", "NO_COLOR": "1"}
-p = subprocess.Popen([mo, "plugin", "ls", "--host", "claude", "--layer", "project", "--project-dir", sub], cwd=sub, stdin=s, stdout=s, stderr=s, env=env)
+p = subprocess.Popen([mo, "plugin", "ls", "--host", "claude", "--layer", layer, "--project-dir", sub], cwd=sub, stdin=s, stdout=s, stderr=s, env=env)
 os.close(s)
 buf, stage = bytearray(), 0
 end = time.monotonic() + 8
@@ -1374,7 +1461,7 @@ while time.monotonic() < end and p.poll() is None:
         if stage == 0 and b"demo@mkt" in buf:
             os.write(m, b"\r"); stage = 1; time.sleep(0.15)
         elif stage == 1:
-            shutil.rmtree(os.path.join(sub, ".git"))
+            if moved == "true": shutil.rmtree(os.path.join(sub, ".git"))
             os.write(m, b"\r"); stage = 2; time.sleep(0.25)
         elif stage == 2:
             os.write(m, b"\rq"); stage = 3; time.sleep(0.15)
@@ -1384,28 +1471,16 @@ while time.monotonic() < end and p.poll() is None:
 rc = p.wait(timeout=3); os.close(m); sys.stdout.buffer.write(buf); sys.exit(rc)
 "#;
     let out = Command::new("python3")
-        .args([
-            "-c",
-            py,
-            env!("CARGO_BIN_EXE_macops"),
-            sub.to_str().unwrap(),
-            env.home.to_str().unwrap(),
-            &path,
-            data_dir.to_str().unwrap(),
-            cfg_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !claude_log.exists(),
-        "subrepo .git removal must block parent switch:\n{}",
-        text(&out)
-    );
-    assert!(
-        fs::read_to_string(parent.join(".claude/settings.json"))
-            .unwrap()
-            .contains("true")
-    );
+        .args(["-c", py, env!("CARGO_BIN_EXE_macops")])
+        .arg(&sub)
+        .arg(&env.home)
+        .arg(&path)
+        .arg(&data_dir)
+        .arg(&cfg_dir)
+        .arg(layer)
+        .arg(moved.to_string())
+        .output()?;
+    Ok((env, out, parent))
 }
 
 #[test]
@@ -2402,6 +2477,9 @@ fn prop_claude_layer_inventory_and_authority() {
                 }
                 records[&key] = json!(rows);
             }
+            candidates.push(json!({"name":format!("unknown{}",peers.len())}));
+            records[format!("broken{}@fixture", peers.len())] = json!({"scope":layer});
+            records[format!("unknown{}@fixture", peers.len())] = json!([{"version":"2"}]);
             write_layers(&env, *local, &records, &candidates, settings, opposite);
             let list = env.run(&[
                 "plugin", "ls", "--host", "claude", "--layer", layer, "--json",
@@ -2910,6 +2988,83 @@ esac
                         return Err(format!("{} {actual}", text(&out)));
                     }
                 }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_codex_incomplete_market_keeps_configured_impact_and_valid_peer() {
+    let mut modes = (0..4).cycle();
+    check_prop(
+        "Codex incomplete market",
+        0x7212,
+        8,
+        |r| (r.range(10000), (r.bool(), modes.next().unwrap())),
+        |(n, (reverse, mode))| {
+            let env = TestEnv::new("cx-partial");
+            let name = format!("broken{n}");
+            let id = format!("entry{n}@{name}");
+            let root = env.home.join("catalog");
+            env.write("home/catalog/.codex-plugin/marketplace.json", "{}");
+            env.write(
+                "home/.codex/config.toml",
+                &format!(
+                    "[marketplaces.{name}]\nsource='{}'\n[plugins.'{id}']\nenabled=true\n",
+                    root.display()
+                ),
+            );
+            for args in [
+                ["plugin", "uninstall", &id, "--host", "codex"],
+                ["market", "remove", &name, "--host", "codex"],
+            ] {
+                let miss = env.run(&args);
+                if miss.status.code() != Some(6) {
+                    return Err(text(&miss));
+                }
+            }
+            let market = |m: &str| {
+                json!({"name":m, "root":root,
+                "marketplaceSource":{"sourceType":"local","source":root}})
+            };
+            let mut markets = [market(&name), market("peer")];
+            if *reverse {
+                markets.reverse();
+            }
+            env.write("home/markets", &json!({"marketplaces":markets}).to_string());
+            let peer = json!({"pluginId":"good@peer","marketplaceName":"peer","installed":true,
+                "enabled":true,"source":{"source":"local","path":root}});
+            env.write("home/peer", &json!({"installed":[peer]}).to_string());
+            if *mode != 0 {
+                env.write(
+                    "home/partial",
+                    ["", "{}", r#"{"installed":"oops"}"#, r#"{"available":[]}"#][*mode],
+                );
+            }
+            env.write_exec(
+                "bin/codex",
+                r#"#!/bin/sh
+cd "$HOME"
+case "$2:$4" in
+    marketplace:*) cat markets ;;
+    list:peer) cat peer ;;
+    list:*) [ -f partial ] && cat partial || exit 21 ;;
+    *) echo "$*" >> writes; exit 12 ;;
+esac
+"#,
+            );
+            let list = env.run(&["plugin", "ls", "--host", "codex", "--json"]);
+            let pv = env.run(&["market", "remove", &name, "--host", "codex", "--json"]);
+            let doc = plugin_json(&pv)?;
+            let impact = doc["impact"].as_str().unwrap_or_default();
+            if !plugin_json(&list)?.to_string().contains("good@peer")
+                || list.stderr.is_empty()
+                || !impact.contains(&id)
+                || !impact.contains("could not be verified")
+                || env.home.join("writes").exists()
+            {
+                return Err(format!("{} {doc}", text(&list)));
             }
             Ok(())
         },

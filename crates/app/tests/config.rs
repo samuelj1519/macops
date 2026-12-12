@@ -1544,3 +1544,70 @@ fn prop_directory_readd_tracks_any_renamed_member_and_scope() {
         },
     );
 }
+
+#[test]
+fn prop_config_rejects_directories_and_preserves_signal_and_detail_path() {
+    property::check_prop(
+        "config target and signal",
+        1024,
+        4,
+        |r| (r.range(9876), r.bool()),
+        |(n, zh)| {
+            let (env, writes) = apply_fixture("cfg-signal");
+            let name = format!("file-{n}");
+            let folder = format!("dir-{n}");
+            let path = format!("~/{name}");
+            let dir_path = format!("~/{folder}");
+            env.write(&format!("source/{name}"), "source");
+            env.write(&format!("source/{folder}/other"), "neighbor");
+            env.write(&format!("home/{name}"), "old");
+            let lang = if *zh { "zh" } else { "en" };
+            let detail = env.run(&["config", "show", &path, "--lang", lang, "--json"]);
+            let doc: serde_json::Value =
+                serde_json::from_slice(&detail.stdout).map_err(|_| text(&detail))?;
+            if !detail.status.success() || doc["path"] != path {
+                return Err(text(&detail));
+            }
+            for args in [vec!["config", "apply", &dir_path], vec!["config", "apply"]] {
+                let denied = env.run(&args);
+                if denied.status.code() != Some(4) || writes.exists() {
+                    return Err(text(&denied));
+                }
+            }
+            let missing = env
+                .mo()
+                .env("PATH", "/usr/bin:/bin")
+                .args(["config", "apply", &path])
+                .output()
+                .unwrap();
+            if missing.status.code() != Some(6) || writes.exists() {
+                return Err(text(&missing));
+            }
+            let mut mo = env.mo();
+            mo.args(["config", "apply", &path])
+                .env("FAKE_WAIT_FOR_INTERRUPT", "1")
+                .env("FAKE_STATUS_LOG", &writes);
+            let out =
+                common::interrupt_foreground(&mo, InterruptAt::Running("native apply ready"), 130);
+            let log = fs::read_to_string(writes).map_err(|_| text(&out))?;
+            let applied = format!(
+                "apply --include=files --recursive=false -- {}/{}",
+                env.home.display(),
+                name
+            );
+            if !out.status.success()
+                || log
+                    .lines()
+                    .filter(|l| l.starts_with("apply "))
+                    .ne([&applied[..]])
+                || !log
+                    .lines()
+                    .skip_while(|l| *l != applied)
+                    .any(|l| l.starts_with("status ") && l.ends_with(&name))
+            {
+                return Err(format!("{} {log}", text(&out)));
+            }
+            Ok(())
+        },
+    );
+}

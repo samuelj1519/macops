@@ -3103,9 +3103,13 @@ fn skill_cases(
         i += 1;
         (variant, (rng.range(6), rng.range(1000)))
     };
-    property::check_prop(name, salt, 12, generate, |&(variant, (n, key))| {
-        replay(variant, n, key).map_err(|e| e.to_string())
-    });
+    property::check_prop(
+        name,
+        salt,
+        12.max(2 * variants),
+        generate,
+        |&(variant, (n, key))| replay(variant, n, key).map_err(|e| e.to_string()),
+    );
 }
 
 fn check_run(out: &Output, code: i32, evidence: bool) -> io::Result<()> {
@@ -3230,6 +3234,14 @@ fn prop_competing_project_members_never_redirect_to_user() {
             let remove = run(&[kind, "uninstall", id, "--manager", "skills"])?;
             check_run(&remove, expected, no_writes())?;
         }
+        if change == 1 {
+            let partial = run(&["pack", "ls", "--json"])?;
+            check_run(
+                &partial,
+                0,
+                !partial.stderr.is_empty() && text(&partial).contains(&source),
+            )?;
+        }
         let listed = run(&["skill", "ls", "--scope", "user", "--json"])?;
         let rows: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
         let scope = rows[0]["Scope"].as_str().unwrap_or("");
@@ -3256,8 +3268,69 @@ fn prop_competing_project_members_never_redirect_to_user() {
             &pack,
             0,
             packs[0]["source"] == source && packs[0]["members"][0]["name"] == name && no_writes(),
-        )
+        )?;
+        if change == 0 {
+            check_project_evidence(&f, &root, &name, run)?;
+        }
+        Ok(())
     });
+}
+
+fn check_project_evidence(
+    f: &Fixture,
+    root: &Path,
+    name: &str,
+    run: impl Fn(&[&str]) -> io::Result<Output>,
+) -> io::Result<()> {
+    let dir = root.join(".agents/skills").join(name);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
+    let blocked = run(&["skill", "uninstall", name]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    check_run(&blocked?, 4, !f.home().join("npx.log").exists())?;
+    let miss = run(&["pack", "show", &format!("owner/missing-{name}"), "--json"])?;
+    check_run(&miss, 4, miss.stdout.is_empty())?;
+    fs::create_dir_all(root.join(".claude/skills"))?;
+    fs::write(
+        root.join(".claude/settings.json"),
+        serde_json::json!({"skillOverrides":{name:"off"}}).to_string(),
+    )?;
+    symlink("missing", root.join(".claude/skills").join(name))?;
+    let show = run(&["skill", "show", name, "--scope", "project"])?;
+    check_run(
+        &show,
+        0,
+        text(&show).contains(&format!("{name} = off")) && text(&show).contains("dangling"),
+    )?;
+    f.script(
+        "gh",
+        &format!(
+            r#"#!/bin/sh
+if [ "$2" != list ]; then touch "$HOME/writes"; exit 71; fi
+if [ -f "$4/{name}/SKILL.md" ]; then
+    printf '[{{"skillName":"{name}","sourceURL":"owner/repo","path":"%s/{name}"}}]' "$4"
+else echo '[]'; fi
+"#
+        ),
+    )?;
+    let upgrade = || run(&["skill", "upgrade", name, "--manager", "gh-skill"]);
+    check_run(&upgrade()?, 3, !f.home().join("writes").exists())?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
+    let result = upgrade();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    check_run(&result?, 4, !f.home().join("writes").exists())?;
+    fs::write(
+        root.join(".git/config"),
+        format!("[include]\n path = extra-{name}\n"),
+    )?;
+    let partial = run(&["skill", "ls", "--json"])?;
+    check_run(&partial, 0, !partial.stderr.is_empty())?;
+    let doctor = run(&["skill", "doctor", "--fix"])?;
+    check_run(
+        &doctor,
+        5,
+        text(&doctor).contains("Unverified") && root.join(".claude/skills").join(name).is_symlink(),
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -3372,7 +3445,7 @@ fn prop_project_upgrade_preserves_the_selected_worktree_and_write_set() {
 
 #[test]
 fn prop_gh_upgrade_rechecks_paths_after_the_last_query_and_never_replays() {
-    skill_cases("gh_upgrade", 0x512, 6, |change, n, key| {
+    skill_cases("gh_upgrade", 0x512, 8, |change, n, key| {
         let f = Fixture::new()?;
         let h = f.home();
         let root = h.join(".agents/skills");
@@ -3384,16 +3457,25 @@ fn prop_gh_upgrade_rechecks_paths_after_the_last_query_and_never_replays() {
             rows.push(serde_json::json!({"skillName":name,"sourceURL":"owner/pack","version":"v1","path":root.join(name)}));
         }
         fs::write(h.join("rows"), serde_json::to_vec(&rows)?)?;
-        let at = [0, 3, 3, 4, 4, 0][change];
+        let at = [0, 3, 3, 4, 4, 0, 0, 0][change];
         let moved = if matches!(change, 2 | 4) {
             root.clone()
         } else {
             root.join(target)
         };
-        let write = if change == 5 {
-            format!("echo changed >> \"$HOME/.agents/skills/{target}/SKILL.md\"")
-        } else {
-            String::new()
+        let write = match change {
+            5 => format!("echo changed >> \"$HOME/.agents/skills/{target}/SKILL.md\""),
+            6 => format!("chmod 000 \"$HOME/.agents/skills/{target}/SKILL.md\""),
+            7 => {
+                let other = format!("other-{key}");
+                f.skill(&other)?;
+                let row = &mut rows[key % names.len()];
+                row["skillName"] = other.as_str().into();
+                row["path"] = serde_json::json!(root.join(&other));
+                fs::write(h.join("swapped"), serde_json::to_vec(&rows)?)?;
+                "mv \"$HOME/swapped\" \"$HOME/rows\"".into()
+            }
+            _ => String::new(),
         };
         f.script(
             "gh",
@@ -3437,6 +3519,9 @@ esac
                 names.join(" "),
                 root.display()
             );
+        if change >= 6 {
+            return check_run(&out, 5, same && text(&out).contains("readback unverified"));
+        }
         if at == 4 {
             return check_run(
                 &out,
@@ -3452,6 +3537,48 @@ esac
                 && text(&out).contains("change observed"),
         )
     });
+}
+
+fn check_doctor_preview(
+    f: &Fixture,
+    root: &Path,
+    kept: &Path,
+    stale: &[PathBuf],
+    restricted: bool,
+) -> io::Result<()> {
+    let intact = || kept.is_symlink() && stale.iter().all(|p| p.is_symlink());
+    let preview = f.mo(&["skill", "doctor", "--fix", "--json"])?;
+    let doc: serde_json::Value = serde_json::from_slice(&preview.stdout)?;
+    check_run(
+        &preview,
+        0,
+        doc["preview"] == true
+            && doc["removable"]
+                .as_array()
+                .is_some_and(|v| v.len() == stale.len() + 1)
+            && intact(),
+    )?;
+    if restricted {
+        let xdg = f.home().join(format!("system-{}", stale.len()));
+        fs::create_dir_all(xdg.join("chezmoi"))?;
+        fs::write(xdg.join("chezmoi/chezmoi.toml"), "")?;
+        let blocked = f
+            .command(&["skill", "doctor", "--fix"])?
+            .env("XDG_CONFIG_DIRS", &xdg)
+            .output()?;
+        check_run(&blocked, 4, intact())?;
+        let share = f.home().join(".local/share");
+        fs::create_dir_all(&share)?;
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o000))?;
+        let blocked = f.mo(&["skill", "doctor", "--fix"]);
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o700))?;
+        check_run(&blocked?, 4, intact())?;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o400))?;
+        let unreadable = f.mo(&["skill", "doctor", "--fix"]);
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        check_run(&unreadable?, 5, intact())?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -3471,6 +3598,7 @@ fn prop_doctor_requires_verified_scope_and_unmanaged_dangling_links() {
             symlink(format!("missing-{i}"), &p)?;
             stale.push(p);
         }
+        check_doctor_preview(&f, &root, &kept, &stale, change == 2)?;
         let project = home.join(format!("not-repo-{key}"));
         if key % 2 == 0 {
             fs::create_dir(&project)?;
@@ -3524,7 +3652,18 @@ esac
             kept.is_symlink()
                 && valid.is_symlink()
                 && stale.iter().all(|p| p.is_symlink() != clean),
-        )
+        )?;
+        if clean {
+            let parent = home.join(format!("access-{key}"));
+            fs::create_dir_all(parent.join("target"))?;
+            let link = root.join(format!("inaccessible-{n}"));
+            symlink(parent.join("target"), &link)?;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o000))?;
+            let blocked = f.mo(&["skill", "doctor", "--fix"]);
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+            check_run(&blocked?, 5, link.is_symlink() && link.is_dir())?;
+        }
+        Ok(())
     });
 }
 

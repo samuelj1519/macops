@@ -875,3 +875,36 @@ fn prop_host_refresh_requires_each_original_member_and_a_unique_fresh_record() {
         run(case).map_err(|e| e.to_string())
     });
 }
+
+#[test]
+fn prop_content_only_refresh_distinguishes_changes_from_unreadable_files() {
+    property::check_prop(
+        "hosted content",
+        1025,
+        5,
+        |r| (r.range(10000), r.bool()),
+        |(n, fail)| {
+            let f = Fixture::new().unwrap();
+            f.tracked_claude().unwrap();
+            let body = format!("changed-{n}");
+            let file = f.home().join(".claude/skills/demo/SKILL.md");
+            let mode = if *fail { "000" } else { "600" };
+            fs::write(f.0.join("bin/npx"),format!("#!/bin/sh\necho call >> \"$HOME/native.log\"\np=\"$HOME/.claude/skills/demo/SKILL.md\"\necho {body} > \"$p\"\nchmod {mode} \"$p\"\n")).unwrap();
+            let out = f.run(&["upgrade", PACK, "--host", "claude"]).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            let (rc, msg) = if *fail {
+                (5, "readback unverified")
+            } else {
+                (0, "· change observed ·")
+            };
+            if out.status.code() != Some(rc)
+                || !outcome(&out).contains(msg)
+                || f.calls().unwrap() != "call\n"
+                || fs::read_to_string(file).unwrap().trim() != body
+            {
+                return Err(outcome(&out));
+            }
+            Ok(())
+        },
+    );
+}
