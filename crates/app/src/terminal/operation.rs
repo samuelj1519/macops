@@ -7,7 +7,6 @@ use std::io::{self, IsTerminal as _, Write};
 use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
 type Res = io::Result<()>;
 type Fields<'a> = &'a [(&'a str, String)];
-type JsonMap = serde_json::Map<String, serde_json::Value>;
 fn interactive() -> bool {
     io::stdout().is_terminal() && ui::tty() && ui::columns() >= 16
 }
@@ -33,9 +32,14 @@ impl OutputFormat {
                 Ok(())
             }
             Self::Json => {
-                let kv = |(&k, v): (&&str, &String)| (k.into(), v.clone().into());
-                let one = |r: &Vec<String>| hdr.iter().zip(r).map(kv).collect::<JsonMap>();
-                let items: Vec<_> = rows.iter().map(one).collect();
+                let items: Vec<_> = rows
+                    .iter()
+                    .map(|r| {
+                        hdr.iter()
+                            .zip(r)
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    })
+                    .collect();
                 serde_json::to_writer(&mut out, &items).map_err(io::Error::other)?;
                 writeln!(out)
             }

@@ -38,13 +38,13 @@ fn mise_id(v: &str) -> bool {
     v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && v.bytes().all(ok)
 }
 fn valid_name(v: &str) -> bool {
-    !v.is_empty() && v == v.trim() && output::sanitize(v, false) == v
+    !v.is_empty() && v == v.trim() && !v.chars().any(output::escaped)
 }
 pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
     let doc = util::parse_json_depth(text, 32).ok()?;
     (doc.get("schema_version")?.as_u64()? == 1).then_some(())?;
     let mut agents: Vec<BuiltinAgent> = Vec::new();
-    for a in serde_json::from_value::<Vec<BuiltinAgent>>(doc.get("agents")?.clone()).ok()? {
+    for a in Vec::<BuiltinAgent>::deserialize(doc.get("agents")?).ok()? {
         let dup = agents
             .iter()
             .any(|x| x.id == a.id || x.executable.eq_ignore_ascii_case(&a.executable));
@@ -97,21 +97,25 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
         }
     };
     let v1 = |v: &Value| v.get("schema_version").and_then(Value::as_u64) == Some(1);
-    let doc = util::parse_json_depth(&text, 32).ok().filter(v1);
-    let Some(rows) = doc.as_ref().and_then(|v| v.get("agents")?.as_array()) else {
+    let mut doc = util::parse_json_depth(&text, 32).ok().filter(v1);
+    let Some(rows) = doc
+        .as_mut()
+        .and_then(|v| v.get_mut("agents")?.as_array_mut())
+    else {
         notices.push((key, t("catalog.user_invalid_schema").into()));
         return (agents, notices);
     };
-    let (mut executables, mut ids) = (HashSet::new(), HashSet::new());
+    let mut executables = HashSet::with_capacity(rows.len());
+    let mut ids = HashSet::new();
+    agents.reserve(rows.len());
     for b in &builtin.agents {
         executables.insert(b.executable.to_ascii_lowercase());
         ids.insert(b.id.to_ascii_lowercase());
     }
-    for (i, row) in rows.iter().enumerate() {
-        let idx = (i + 1).to_string();
+    for (i, row) in rows.drain(..).enumerate() {
+        let notice = |k| (key.clone(), tf1(k, "index", &(i + 1).to_string()));
         let Ok(a) = UserAgent::deserialize(row) else {
-            let msg = tf1("catalog.entry_invalid_fields", "index", &idx);
-            notices.push((key.clone(), msg));
+            notices.push(notice("catalog.entry_invalid_fields"));
             continue;
         };
         let exe = a.executable.to_ascii_lowercase();
@@ -122,7 +126,7 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
             || a.mise_id.as_deref().is_some_and(|m| !mise_id(m));
         if bad || clash {
             let k = ["catalog.entry_duplicate", "catalog.entry_invalid_value"][usize::from(bad)];
-            notices.push((key.clone(), tf1(k, "index", &idx)));
+            notices.push(notice(k));
         } else {
             executables.insert(exe);
             ids.extend(id);

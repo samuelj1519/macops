@@ -62,3 +62,41 @@ fn machine_formats_are_stable_and_sanitize_tsv_cells() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn prop_json_rows_keep_order_and_exact_cell_bytes() {
+    crate::prop_tests::property::check_prop(
+        "json rows",
+        1013,
+        72,
+        |r| {
+            (0..r.range(12))
+                .map(|_| {
+                    (0..r.range(6))
+                        .map(|_| r.string_from(&['中', 'x', '\\', '\n', '\t', '"', '\u{202e}'], 18))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        },
+        |rows| {
+            let keys = ["z", "a", "b", "a"];
+            let mut buf = Vec::new();
+            OutputFormat::Json.rows(&mut buf, &keys, rows).unwrap();
+            let expected: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let mut record = serde_json::json!({});
+                    for (name, value) in keys.iter().zip(row) {
+                        record[name] = value.clone().into();
+                    }
+                    record
+                })
+                .collect();
+            let text = format!("{}\n", serde_json::Value::Array(expected));
+            if buf != text.as_bytes() {
+                return Err(format!("expected {text}, got {buf:?}"));
+            }
+            Ok(())
+        },
+    );
+}
