@@ -680,9 +680,16 @@ fn hosted_install_rejects_a_directory_at_the_manifest_path() -> io::Result<()> {
     let path = f.home().join(format!("{CLAUDE}/skills/demo/SKILL.md"));
     fs::remove_file(&path)?;
     fs::create_dir(&path)?;
+    // Preview skips the content read, which would also reject a directory.
+    let preview = f.run(&["install", PACK, "--host", "claude", "--preview"])?;
+    assert_eq!(preview.status.code(), Some(1), "{}", outcome(&preview));
+    assert!(outcome(&preview).contains("Previewed path is no longer valid"));
+    assert!(outcome(&preview).contains("skills/demo/SKILL.md"));
+    assert_eq!(f.calls()?, "");
     let out = f.run(&["install", PACK, "--host", "claude"])?;
     assert_eq!(f.calls()?, "");
     assert_eq!(out.status.code(), Some(1), "{}", outcome(&out));
+    assert!(outcome(&out).contains("Previewed path is no longer valid"));
     assert!(path.is_dir());
     Ok(())
 }
