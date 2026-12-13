@@ -2,11 +2,11 @@ English | [简体中文](../zh-CN/development/native-first-rebuild-plan.md)
 
 # mo Overall Implementation Plan
 
-This page records the `v0.1.0` current baseline, settled decisions, phase completion status, and known limitations, maintained under DevNorm 4.0.0. See the [Product Design](../design/native-first-rebuild.md) for product behavior, [Architecture](../design/architecture.md) and [Native Command Reference](native-tools.md) for native-first invocation and write boundaries, and [Review and Acceptance Standards](verification.md#review-and-acceptance-standards) for acceptance criteria.
+This page records the `v0.2.0` implementation status, settled decisions, historical `v0.1.0` baseline, and known limitations, maintained under DevNorm 4.0.0. See the [Product Design](../design/native-first-rebuild.md) for product behavior, [Architecture](../design/architecture.md) and [Native Command Reference](native-tools.md) for native-first invocation and write boundaries, and [Review and Acceptance Standards](verification.md#review-and-acceptance-standards) for acceptance criteria.
 
 ## Current Baseline
 
-**Baseline `main@dbf8597`, package `v0.1.0`. Runtime acceptance remains open.** The product owner endorsed the native-first direction and incremental work by user task, authorizing bilingual design, planning and independent prior review only. Stop before coding. Match HEAD and the staged tree to the independent signature (`dn handoff`). Keep signatures separate from the candidate. Design approval applies only to that version and grants no permission to code, commit or operate on live data.
+**Implemented from `main@dbf8597` through S0–S7 for package `v0.2.0`.** All S0–S6 implementation stages, S7 full CI, real-host `brew`/`chezmoi`/`mise` and PTY acceptance tests, and independent non-author review passed (`codex` and `pnpm` live-host controls remain `not_run` where absent from the build host and are covered by synthetic fixtures and PTY tests). The historical baseline table below records the pre-rebuild `dbf8597` samples that motivated S0–S6.
 
 The three revisions below are `db61378` → `bb8aae7` → `dbf8597`. Numbers identify samples from this review. Previews and test doubles establish only mo's behavior. Earlier acceptance missed these combinations.
 
