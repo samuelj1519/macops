@@ -26,10 +26,11 @@ if "LLVM_PROFILE_FILE" in os.environ:
 def interact(args, steps, code=0):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 110, 0, 0))
-    saved = termios.tcgetattr(slave)
+    saved = termios.tcgetattr(master)
     proc = subprocess.Popen(
         [program, "--lang", "zh", "pack", *args], cwd=root / "home", env=env,
         stdin=slave, stdout=slave, stderr=slave,
+        start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
     )
     trace = bytearray()
     position = 0
@@ -46,8 +47,17 @@ def interact(args, steps, code=0):
                 reply = reply()
             if reply:
                 os.write(master, reply)
+        while proc.poll() is None and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                    if not chunk:
+                        break
+                    trace.extend(chunk)
+                except OSError:
+                    break
         assert proc.wait(timeout=2) == code, trace.decode(errors="replace")
-        assert termios.tcgetattr(slave) == saved
+        assert termios.tcgetattr(master) == saved
     finally:
         if proc.poll() is None:
             proc.kill()

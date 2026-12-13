@@ -223,12 +223,62 @@ class CheckTestGuardTests(unittest.TestCase):
             violations, _ = check_diff(root, staged=True)
             self.assertTrue(violations)
 
+            # Candidate-only allowlist entry (not in trusted base HEAD) MUST NOT exempt the diff.
             allow = root / ".devnorm" / "test-guard-allow.txt"
             allow.parent.mkdir()
-            allow.write_text("# documented spec migration\ncrates/app/tests/cli.rs\n", encoding="utf-8")
+            allow.write_text("# candidate self-approval\ncrates/app/tests/cli.rs\n", encoding="utf-8")
+            _git(root, "add", ".devnorm/test-guard-allow.txt")
+            violations_self, checked_self = check_diff(root, staged=True, allow_file=allow)
+            self.assertTrue(violations_self)
+            self.assertEqual(checked_self, 1)
+
+            # Only an allowlist entry already committed in the trusted base exempts the migration.
+            _git(root, "reset", "-q", "HEAD", "crates/app/tests/cli.rs")
+            _git(root, "checkout", "--", "crates/app/tests/cli.rs")
+            _git(root, "commit", "-q", "-m", "approve retired path on base")
+            rs_test.write_text("#[test]\nfn one() {\n    assert_eq!(1, 1);\n}\n", encoding="utf-8")
+            _git(root, "add", "crates/app/tests/cli.rs")
             violations_allowed, checked_allowed = check_diff(root, staged=True, allow_file=allow)
             self.assertEqual(violations_allowed, [])
             self.assertEqual(checked_allowed, 0)
+
+    def test_blocks_deleting_or_weakening_check_prop_only_file_and_candidate_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            prop_file = root / "crates" / "app" / "tests" / "prop_only.rs"
+            prop_file.write_text(
+                '#[test]\nfn prop_x() {\n    property::check_prop("x", 1, 2, |r| r.bool(), |_| Ok(()));\n}\n',
+                encoding="utf-8",
+            )
+            _git(root, "add", "crates/app/tests/prop_only.rs")
+            _git(root, "commit", "-q", "-m", "add check_prop-only test")
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+            # Removing the check_prop call without removing #[test] must fail assertion guard.
+            prop_file.write_text("#[test]\nfn prop_x() {\n    let _ = 1;\n}\n", encoding="utf-8")
+            weak_violations, weak_checked = check_diff(root, base=base)
+            self.assertEqual(weak_checked, 1)
+            self.assertIn("assertion count decreased (1 -> 0)", "\n".join(weak_violations))
+
+            # Deleting the check_prop-only file while self-approving in candidate allowlist must fail.
+            prop_file.unlink()
+            allow = root / ".devnorm" / "test-guard-allow.txt"
+            allow.parent.mkdir(exist_ok=True)
+            allow.write_text("crates/app/tests/prop_only.rs\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-q", "-m", "delete prop_only with candidate allowlist")
+
+            guard = Path(__file__).resolve().parents[1] / "check_test_guard.py"
+            for mode in ["--pr-base", "--push-before"]:
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(guard), mode, base],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("guarded rust test file deleted", proc.stderr)
 
 
 if __name__ == "__main__":

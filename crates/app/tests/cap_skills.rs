@@ -315,11 +315,12 @@ fn pinned_vercel_install_and_pack_remove_use_one_shared_native_command() -> io::
     let output = fixture.command(&install)?.env("PATH", path).output()?;
     assert!(output.status.success(), "{}", text(&output));
     assert!(!fixture.home().join("unexpected-npx").exists());
+    let install_stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output
-            .stdout
-            .windows("change observed".len())
-            .any(|part| part == "change observed".as_bytes())
+        install_stdout.contains("· change observed ·")
+            && !install_stdout.contains("no change observed"),
+        "{}",
+        text(&output)
     );
     let show = fixture.mo(&["pack", "show", "owner/pack", "--scope", "user"])?;
     assert!(show.status.success(), "{}", text(&show));
@@ -421,7 +422,12 @@ esac
     assert!(!fixture.home().join("gh.log").exists());
     let output = fixture.mo(&args)?;
     assert!(output.status.success(), "{}", text(&output));
-    assert!(text(&output).contains("change observed"));
+    assert!(
+        text(&output).contains("· change observed ·")
+            && !text(&output).contains("no change observed"),
+        "{}",
+        text(&output)
+    );
     assert_eq!(
         fs::read_to_string(fixture.home().join("gh.log"))?
             .lines()
@@ -2384,13 +2390,13 @@ fn round4_p1_10_vercel_pack_upgrade_pty_collision_and_symlink_kills_mutation2() 
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/npx.log\"\nexit 0\n",
         )?;
         let py = r#"
-import json, os, pty, select, shutil, subprocess, sys, time
+import fcntl, json, os, pty, select, shutil, subprocess, sys, termios, time
 mo, home, path, case = sys.argv[1:]
 lock = os.path.join(home, ".agents/.skill-lock.json")
 sk = os.path.join(home, ".agents/skills")
 m, s = pty.openpty()
 env = {"HOME": home, "PATH": path, "TERM": "xterm-256color", "NO_COLOR": "1"}
-p = subprocess.Popen([mo, "pack", "upgrade", "owner/pack", "--scope", "user", "--manager", "skills"], cwd=home, stdin=s, stdout=s, stderr=s, env=env)
+p = subprocess.Popen([mo, "pack", "upgrade", "owner/pack", "--scope", "user", "--manager", "skills"], cwd=home, stdin=s, stdout=s, stderr=s, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0), env=env)
 os.close(s)
 buf, mutated = bytearray(), False
 end = time.monotonic() + 8
@@ -2827,9 +2833,10 @@ if single:
 open(root+'/skills-lock.json','w').write('{"version":3,"skills":{"demo":{"source":"owner/pack"},"other":{"source":"owner/pack"}}}')
 open(os.path.join(root,'.agents/skills/demo/SKILL.md'),'w').write('---\nname: demo\n---\n')
 m,s=pty.openpty()
+import fcntl,termios
 env=dict(HOME=home,PATH=path,TERM='xterm-256color',NO_COLOR='1')
 cmd=['skill','upgrade','demo'] if single else ['pack','upgrade','owner/pack']
-p=subprocess.Popen([mo,'--project-dir',sub,*cmd,'--scope','project','--manager','skills'],cwd=home,stdin=s,stdout=s,stderr=s,env=env)
+p=subprocess.Popen([mo,'--project-dir',sub,*cmd,'--scope','project','--manager','skills'],cwd=home,stdin=s,stdout=s,stderr=s,start_new_session=True,preexec_fn=lambda:fcntl.ioctl(0,termios.TIOCSCTTY,0),env=env)
 os.close(s)
 seen=False
 buf=bytearray()
@@ -3580,8 +3587,8 @@ esac
         check_run(
             &out,
             0,
-            same && text(&out).contains("no change observed") == (change == 0)
-                && text(&out).contains("change observed"),
+            same && text(&out).contains("· no change observed ·") == (change == 0)
+                && text(&out).contains("· change observed ·") == (change != 0),
         )
     });
 }

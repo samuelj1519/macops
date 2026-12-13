@@ -212,7 +212,8 @@ fn native_codex_plugin_and_marketplace_lifecycle() {
         .unwrap();
     assert!(install.status.success(), "{}", text(&install));
     assert!(
-        stdout(&install).contains("change observed"),
+        stdout(&install).contains("· change observed ·")
+            && !stdout(&install).contains("no change observed"),
         "{}",
         text(&install)
     );
@@ -404,11 +405,11 @@ fn codex_detail_double_enter(
         ),
     );
     let py_pty = r#"
-import os, pty, select, subprocess, sys, time
+import fcntl, os, pty, select, subprocess, sys, termios, time
 mo, codex_home, home, path, plugin = sys.argv[1:]
 m, s = pty.openpty()
 env = {"HOME": home, "PATH": path, "CODEX_HOME": codex_home, "TERM": "xterm-256color", "NO_COLOR": "1"}
-p = subprocess.Popen([mo, "plugin", "show", plugin, "--host", "codex"], stdin=s, stdout=s, stderr=s, env=env)
+p = subprocess.Popen([mo, "plugin", "show", plugin, "--host", "codex"], stdin=s, stdout=s, stderr=s, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0), env=env)
 os.close(s)
 os.write(m, b"\r\r")
 out = bytearray()
@@ -906,7 +907,7 @@ mo, home, path, mode = sys.argv[1:]
 m, s = pty.openpty()
 fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 200, 0, 0))
 env = dict(HOME=home, PATH=path, TERM="xterm-256color", NO_COLOR="1")
-p = subprocess.Popen([mo, "plugin", "ls", "--host", "codex"], cwd=home, stdin=s, stdout=s, stderr=s, env=env)
+p = subprocess.Popen([mo, "plugin", "ls", "--host", "codex"], cwd=home, stdin=s, stdout=s, stderr=s, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0), env=env)
 os.close(s)
 def wait_for(text):
     buf = bytearray()
@@ -929,7 +930,15 @@ try:
         os.write(m, b"\r")
     wait_for(b"demo@side")
     os.write(m, b"q")
-    sys.exit(p.wait(timeout=3))
+    end = time.monotonic() + 3
+    while p.poll() is None and time.monotonic() < end:
+        if select.select([m], [], [], 0.05)[0]:
+            try:
+                if not os.read(m, 4096):
+                    break
+            except OSError:
+                break
+    sys.exit(p.wait(timeout=max(0.1, end - time.monotonic())))
 finally:
     if p.poll() is None:
         p.kill()
@@ -1869,7 +1878,8 @@ esac
             let after = plugin_json(&run(&["plugin", "show", &id, "--json"]))?;
             if after["installed"] == *installed
                 || peer.join("writes").exists()
-                || !stdout(&out).contains("change observed")
+                || !stdout(&out).contains("· change observed ·")
+                || stdout(&out).contains("no change observed")
             {
                 return Err(format!("{} {after}", text(&out)));
             }

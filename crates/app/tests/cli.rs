@@ -440,12 +440,13 @@ fn round4_p2_20_xdg_ancestor_symlink_and_mo_lang_env_output() {
 fn interactive_main_menu_opens_and_cancels_in_real_pty() {
     let env = TestEnv::new("cli-pty");
     let script = r#"
-import os, pty, select, subprocess, termios, time
+import fcntl, os, pty, select, subprocess, termios, time
 master, slave = pty.openpty()
-original = termios.tcgetattr(slave)
+original = termios.tcgetattr(master)
 proc = subprocess.Popen(
     [os.environ["MO_BIN"]],
     stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+    start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
     env={k: v for k, v in os.environ.items() if k != "NO_COLOR"},
 )
 buf = bytearray()
@@ -464,7 +465,7 @@ while time.monotonic() < deadline:
         break
 assert proc.wait(timeout=3) == 0, buf
 assert sent, buf
-assert termios.tcgetattr(slave) == original
+assert termios.tcgetattr(master) == original
 os.close(slave); os.close(master)
 "#;
     let out = Command::new("python3")

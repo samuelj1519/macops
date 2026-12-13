@@ -27,7 +27,7 @@ if "LLVM_PROFILE_FILE" in os.environ:
 
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 140, 0, 0))
-saved = termios.tcgetattr(slave)
+saved = termios.tcgetattr(master)
 shared = scenario in ("skills", "gh-skill", "local")
 if scenario == "escape":
     args = ["pack"]
@@ -42,6 +42,8 @@ process = subprocess.Popen(
     stdin=slave,
     stdout=slave,
     stderr=slave,
+    start_new_session=True,
+    preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
     env=environment,
     cwd=home,
 )
@@ -131,7 +133,7 @@ try:
     if scenario == "incomplete":
         lines = transcript.decode(errors="replace").replace("▍ ", "")
         assert "Vercel skills lock format could not be verified" in " ".join(lines.split()), lines
-    assert termios.tcgetattr(slave) == saved
+    assert termios.tcgetattr(master) == saved
 finally:
     if process.poll() is None:
         process.kill()

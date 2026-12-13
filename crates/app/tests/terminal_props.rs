@@ -76,18 +76,20 @@ fn prop_redirected_stdout_preserves_plugin_listing_without_prompt() {
             driver(
                 &env,
                 r"
-import os, pty, subprocess, sys, termios
+import fcntl, os, pty, subprocess, sys, termios
 mo, lang, plugin = sys.argv[1:]
+def take_ctty():
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 for fmt in [[], ['--json'], ['--format','tsv']]:
     cmd = [mo,'--lang',lang,'plugin','ls',*fmt]
     ref = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
     assert ref.returncode == 0 and plugin.encode() in ref.stdout, ref
     m,s = pty.openpty()
     try:
-        original = termios.tcgetattr(s)
-        out = subprocess.run(cmd, stdin=s, stdout=subprocess.PIPE, stderr=s, timeout=4)
+        original = termios.tcgetattr(m)
+        out = subprocess.run(cmd, stdin=s, stdout=subprocess.PIPE, stderr=s, start_new_session=True, preexec_fn=take_ctty, timeout=4)
         assert out.returncode == ref.returncode and out.stdout == ref.stdout, (ref,out)
-        assert termios.tcgetattr(s) == original
+        assert termios.tcgetattr(m) == original
     finally:
         os.close(m)
         os.close(s)
@@ -103,8 +105,10 @@ import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 mo, width, label, args, *expected = sys.argv[1:]
 m,s = pty.openpty()
 fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack('HHHH', 34, int(width), 0, 0))
-original = termios.tcgetattr(s)
-p = subprocess.Popen([mo,*args.split()],stdin=s,stdout=s,stderr=s)
+original = termios.tcgetattr(m)
+def take_ctty():
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+p = subprocess.Popen([mo,*args.split()],stdin=s,stdout=s,stderr=s,start_new_session=True,preexec_fn=take_ctty)
 def wait_for(text):
     data = bytearray()
     end = time.monotonic()+4
@@ -132,8 +136,14 @@ try:
     os.write(m,b'\x1b')
     wait_for(label)
     os.write(m,b'q')
-    assert p.wait(timeout=4)==0
-    assert termios.tcgetattr(s)==original
+    end = time.monotonic()+4
+    while p.poll() is None and time.monotonic()<end:
+        if select.select([m],[],[],0.05)[0]:
+            try:
+                if not os.read(m,8192): break
+            except OSError: break
+    assert p.wait(timeout=max(0.1, end-time.monotonic()))==0
+    assert termios.tcgetattr(m)==original
 finally:
     if p.poll() is None:
         p.kill()
@@ -384,4 +394,111 @@ fn prop_unverified_markets_and_duplicate_plugin_ids_never_offer_removal() {
             Ok(())
         },
     );
+}
+
+const NARROW_SCRIPT: &str = r"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+mo, cols = sys.argv[1:]
+cols = int(cols)
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack('HHHH', 24, cols, 0, 0))
+original = termios.tcgetattr(m)
+def take_ctty():
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    [mo, 'plugin', 'ls', '--host', 'codex'],
+    stdin=s, stdout=s, stderr=s,
+    start_new_session=True, preexec_fn=take_ctty,
+)
+def wait_for(token):
+    data = bytearray()
+    end = time.monotonic() + 6
+    while token.encode() not in data and time.monotonic() < end:
+        if select.select([m], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(m, 8192)
+                if not chunk:
+                    break
+                data.extend(chunk)
+            except OSError:
+                break
+        elif p.poll() is not None:
+            break
+    assert token.encode() in data, (token, data)
+    return data
+try:
+    wait_for('search')
+    fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack('HHHH', 28, cols + 10, 0, 0))
+    time.sleep(0.1)
+    fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack('HHHH', 24, cols, 0, 0))
+    os.write(m, b'/target9')
+    wait_for('/ target9')
+    os.write(m, b'\r')
+    detail = wait_for('Esc back')
+    assert b'fixture' in detail and b'Remove' in detail, detail
+    os.write(m, b'\x1b')
+    wait_for('search')
+    os.write(m, b'/target9')
+    wait_for('/ target9')
+    os.write(m, b'\r')
+    wait_for('Esc back')
+    os.write(m, b'\r')
+    wait_for('HANDOFF_READY')
+    os.write(m, b'\x03')
+    wait_for('Back')
+    os.write(m, b'\r')
+    wait_for('search')
+    os.write(m, b'q')
+    end = time.monotonic() + 5
+    while p.poll() is None and time.monotonic() < end:
+        if select.select([m], [], [], 0.05)[0]:
+            try:
+                if not os.read(m, 8192):
+                    break
+            except OSError:
+                break
+    assert p.wait(timeout=max(0.1, end - time.monotonic())) == 0
+    assert termios.tcgetattr(m) == original
+finally:
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+    os.close(m)
+    os.close(s)
+";
+
+#[test]
+fn narrow_and_80_col_tty_handles_resize_search_cancel_handoff_and_interrupt() {
+    let env = codex("target9@fixture");
+    let root = env.root.join("fixture");
+    let p1 = json!({
+        "pluginId": "alpha1@fixture", "marketplaceName": "fixture", "installed": true,
+        "enabled": true, "version": "1.0", "source": {"source": "local", "path": root}
+    });
+    let p2 = json!({
+        "pluginId": "target9@fixture", "marketplaceName": "fixture", "installed": true,
+        "enabled": true, "version": "2.0", "source": {"source": "local", "path": root}
+    });
+    env.write(
+        "home/plugins",
+        &json!({"installed": [p1, p2], "available": []}).to_string(),
+    );
+    env.write_exec(
+        "bin/codex",
+        r#"#!/bin/sh
+case "$*" in
+ "plugin marketplace list "*) cat "$HOME/markets";;
+ "plugin list "*) cat "$HOME/plugins";;
+ "plugin remove target9@fixture")
+   trap 'exit 130' INT
+   printf 'HANDOFF_READY\n'
+   while :; do sleep 1; done
+   ;;
+ *) exit 77;;
+esac
+"#,
+    );
+    for cols in ["80", "56"] {
+        driver(&env, NARROW_SCRIPT, &[cols]).unwrap_or_else(|e| panic!("cols={cols}: {e}"));
+    }
 }

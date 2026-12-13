@@ -10,7 +10,7 @@ import tokenize
 
 RUST_TEST_ATTR = re.compile(r"^\s*#\[(?:core::prelude::v1::)?test\]")
 RUST_CFG_TEST = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
-RUST_ASSERT = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne)?!")
+RUST_ASSERT = re.compile(r"\b(?:(?:debug_)?assert(?:_eq|_ne)?!|check_prop\s*\()")
 RUST_SKIP = re.compile(
     r"^\s*(?:#\[\s*ignore\s*\]|#\[\s*ignore\s*=(?!\s*\"native\"\s*\])|#\[\s*cfg\s*\(\s*(?:any\(\s*\)|false)\s*\)\s*\]|//\s*#\[test\])"
 )
@@ -163,15 +163,36 @@ def added_skip_lines(kind: str, unified_diff: str) -> list[str]:
     return hits
 
 
-def load_allowlist(path: Path | None) -> set[str]:
-    if path is None or not path.is_file():
-        return set()
+def parse_allowlist(text: str) -> set[str]:
     allowed: set[str] = set()
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in text.splitlines():
         entry = raw.split("#", 1)[0].strip()
         if entry:
             allowed.add(entry)
     return allowed
+
+
+def load_allowlist(path: Path | None) -> set[str]:
+    if path is None or not path.is_file():
+        return set()
+    return parse_allowlist(path.read_text(encoding="utf-8"))
+
+
+def load_trusted_allowlist(root: Path, base_rev: str, allow_file: Path | None) -> set[str]:
+    """Load allowlist from the trusted base revision when inside the repo.
+
+    Candidate-only edits to `.devnorm/test-guard-allow.txt` cannot self-approve
+    test deletions or weakenings.
+    """
+    if allow_file is None:
+        return set()
+    resolved_root = root.resolve()
+    resolved_allow = allow_file.resolve()
+    try:
+        rel = resolved_allow.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return load_allowlist(allow_file)
+    return parse_allowlist(_git_show(root, base_rev, rel))
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -204,7 +225,6 @@ def check_diff(
     staged: bool = False,
     allow_file: Path | None = None,
 ) -> tuple[list[str], int]:
-    allowed = load_allowlist(allow_file)
     if staged:
         diff_args = ["diff", "--cached", "--no-renames"]
         old_rev = "HEAD"
@@ -215,6 +235,8 @@ def check_diff(
         diff_args = ["diff", "--no-renames", f"{base}..{head}" if head else base]
         old_rev = base
         new_rev = head
+
+    allowed = load_trusted_allowlist(root, old_rev, allow_file)
 
     status_out = _git(root, *diff_args, "--name-status").stdout
     violations: list[str] = []
@@ -299,9 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").stdout.strip())
     allow_file = args.allow_file
     if allow_file is None:
-        default_allow = root / ".devnorm" / "test-guard-allow.txt"
-        if default_allow.is_file():
-            allow_file = default_allow
+        allow_file = root / ".devnorm" / "test-guard-allow.txt"
 
     ranges = [(args.base, args.head)]
     if args.push_before is not None or args.pr_base is not None:
