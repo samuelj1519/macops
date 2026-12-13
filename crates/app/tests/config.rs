@@ -1611,3 +1611,42 @@ fn prop_config_rejects_directories_and_preserves_signal_and_detail_path() {
         },
     );
 }
+
+#[test]
+fn prop_config_directory_actions_match_direct_previews_and_require_membership() {
+    property::check_prop(
+        "config directory actions",
+        1025,
+        4,
+        |r| (r.range(9999), r.bool()),
+        |(n, zh)| {
+            let (env, writes) = apply_fixture("directory-actions");
+            let path = format!("~/dir-{n}");
+            env.write(&format!("home/dir-{n}/local"), "keep");
+            let lang = if *zh { "zh" } else { "en" };
+            for managed in [false, true] {
+                if managed {
+                    env.write(&format!("source/dir-{n}/local"), "source");
+                }
+                let out = env.run(&["--lang", lang, "config", "show", &path, "--json"]);
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                let actions = doc["actions"].as_array().ok_or_else(|| text(&out))?;
+                if !out.status.success() || doc["managed"] != managed || doc["kind"] != "dir" {
+                    return Err(text(&out));
+                }
+                for verb in ["apply", "add", "edit", "re-add", "forget"] {
+                    let allowed = managed && matches!(verb, "re-add" | "forget");
+                    let preview = env.run(&["--lang", lang, "config", verb, &path, "--preview"]);
+                    if actions.iter().any(|v| v == verb) != allowed
+                        || preview.status.code() != Some(if allowed { 0 } else { 4 })
+                        || writes.exists()
+                    {
+                        return Err(format!("{verb} · {doc} · {}", text(&preview)));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}

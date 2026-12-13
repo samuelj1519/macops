@@ -70,29 +70,53 @@ impl DiffState {
         }
     }
 }
-// 0: abs, 1: display, 2: key, 3: state, 4: kind, 5: managed, 6: conflict, 7: linked, 8: disk, 9: source
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Entry(
-    pub(crate) PathBuf,
-    pub(crate) String,
-    pub(crate) ObjectKey,
-    pub(crate) DiffState,
-    pub(crate) Kind,
-    pub(crate) bool,
-    pub(crate) bool,
-    pub(crate) bool,
-    Disk,
-    pub(crate) Option<PathBuf>,
-);
-impl Entry {
-    pub(crate) fn type_known(&self) -> bool {
-        self.8 != Disk::Unknown && (self.4 == Kind::Dir || !self.5 || self.9.is_some())
-    }
-    pub(crate) fn scope(&self) -> &Path {
-        Path::new(&self.2.scope)
+pub(crate) struct Entry {
+    pub(crate) path: PathBuf,
+    pub(crate) display: String,
+    pub(crate) key: ObjectKey,
+    pub(crate) diff: DiffState,
+    pub(crate) kind: Kind,
+    pub(crate) managed: bool,
+    pub(crate) linked: bool,
+    disk: Disk,
+    pub(crate) source: Option<PathBuf>,
+}
+
+impl Disk {
+    fn at(path: &Path) -> Self {
+        match fs::symlink_metadata(path) {
+            Ok(md) if md.is_file() => Self::File,
+            Ok(md) if md.is_dir() => Self::Dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::Missing,
+            _ => Self::Unknown,
+        }
     }
 }
-pub(crate) struct Session(PathBuf, PathBuf, bool);
+
+impl Entry {
+    pub(crate) fn conflict(&self) -> bool {
+        self.kind == Kind::File && self.disk == Disk::Dir
+    }
+
+    pub(crate) fn managed_file(&self) -> bool {
+        self.managed && self.kind == Kind::File && !self.linked && !self.conflict()
+    }
+
+    pub(crate) fn type_known(&self) -> bool {
+        self.disk != Disk::Unknown
+            && (self.kind == Kind::Dir || !self.managed || self.source.is_some())
+    }
+    pub(crate) fn scope(&self) -> &Path {
+        Path::new(&self.key.scope)
+    }
+}
+pub(crate) struct Session {
+    home: PathBuf,
+    dest: PathBuf,
+    risky_source: bool,
+}
+
 impl Session {
     pub(crate) fn open() -> Res<Self> {
         let home = user_home()?;
@@ -105,21 +129,25 @@ impl Session {
         let risky = scan_source(&src)?;
         let target = PathBuf::from(run_str(None, &["target-path"])?.trim_end_matches('\n'));
         ok_or(target.is_absolute(), t("chezmoi.err.invalid_target"))?;
-        Ok(Self(home, lexical(&target), risky))
+        Ok(Self {
+            home,
+            dest: lexical(&target),
+            risky_source: risky,
+        })
     }
     pub(crate) fn dest_dir(&self) -> &Path {
-        &self.1
+        &self.dest
     }
     pub(crate) fn dir_file_sources(&self, dir: &Path) -> Res<Vec<(PathBuf, Option<PathBuf>)>> {
-        let mut fs = managed_paths(&self.1, "files", Some(dir))?;
-        fs.retain(|p| p != &self.1 && p.starts_with(dir));
+        let mut fs = managed_paths(&self.dest, "files", Some(dir))?;
+        fs.retain(|p| p != &self.dest && p.starts_with(dir));
         fs.sort();
         fs.dedup();
-        if !fs.is_empty() && fs.iter().all(|p| path_ok(p) && !link_inside(&self.1, p)) {
+        if !fs.is_empty() && fs.iter().all(|p| path_ok(p) && !link_inside(&self.dest, p)) {
             let strs: Vec<_> = fs.iter().map(|p| d(p)).collect();
             let mut args = vec!["source-path", "--"];
             args.extend(strs.iter().map(String::as_str));
-            let raw = run_str(Some(&self.1), &args)?;
+            let raw = run_str(Some(&self.dest), &args)?;
             let ls: Vec<_> = raw.lines().collect();
             if ls.len() == fs.len() {
                 return Ok(fs
@@ -134,19 +162,19 @@ impl Session {
             .collect()
     }
     fn src_of(&self, p: &Path) -> Res<Option<PathBuf>> {
-        if link_inside(&self.1, p) {
+        if link_inside(&self.dest, p) {
             return Ok(None);
         }
-        let out = run_str(Some(&self.1), &["source-path", "--", &d(p)])?;
+        let out = run_str(Some(&self.dest), &["source-path", "--", &d(p)])?;
         Ok(src_if_file(&out))
     }
     pub(crate) fn list(&self, basename: Option<&str>) -> Res<Vec<Entry>> {
         // Sort by native string, not path components: "a.b" precedes "a/b".
         let mut paths = BTreeMap::new();
         for (inc, kind) in [("files", Kind::File), ("dirs", Kind::Dir)] {
-            for p in managed_paths(&self.1, inc, None)? {
-                if p != self.1
-                    && p.starts_with(&self.1)
+            for p in managed_paths(&self.dest, inc, None)? {
+                if p != self.dest
+                    && p.starts_with(&self.dest)
                     && basename.is_none_or(|name| p.file_name().is_some_and(|n| n == name))
                 {
                     paths.entry(p.into_os_string()).or_insert(kind);
@@ -155,12 +183,16 @@ impl Session {
         }
         let mut out: Vec<_> = paths
             .into_iter()
-            .map(|(p, kind)| self.entry(Path::new(&p), kind, (true, false), None))
+            .map(|(p, kind)| self.entry(Path::new(&p), kind, true, Disk::at(Path::new(&p)), None))
             .collect();
-        if basename.is_none() && !self.2 && !out.is_empty() && out.iter().all(|e| path_ok(&e.0)) {
-            let map = query_status(&self.1, None)?;
+        if basename.is_none()
+            && !self.risky_source
+            && !out.is_empty()
+            && out.iter().all(|e| path_ok(&e.path))
+        {
+            let map = query_status(&self.dest, None)?;
             for e in &mut out {
-                e.3 = map.get(&e.0).copied().unwrap_or(CLEAN);
+                e.diff = map.get(&e.path).copied().unwrap_or(CLEAN);
             }
         }
         Ok(out)
@@ -168,57 +200,58 @@ impl Session {
     pub(crate) fn open_path(&self, raw: &str) -> Res<Vec<Entry>> {
         ok_or(!raw.contains('\0'), t("chezmoi.err.nul_byte"))?;
         let exp = if let Some(r) = raw.strip_prefix("~/") {
-            self.0.join(r.trim_start_matches('/'))
+            self.home.join(r.trim_start_matches('/'))
         } else if raw == "~" {
-            self.0.clone()
+            self.home.clone()
         } else if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
-            self.1.join(raw)
+            self.dest.join(raw)
         };
         let path = lexical(&exp);
         let msg = crate::i18n::pick(
-            path == self.1,
+            path == self.dest,
             "chezmoi.err.outside_root",
             "chezmoi.err.unscoped_target",
         );
-        ok_or(path != self.1 && path.starts_with(&self.1), msg)?;
+        ok_or(path != self.dest && path.starts_with(&self.dest), msg)?;
         if raw == "~" || raw.starts_with("~/") || raw.contains('/') {
-            let ok = !link_inside(&self.1, &exp) && exp.starts_with(&self.1);
+            let ok = !link_inside(&self.dest, &exp) && exp.starts_with(&self.dest);
             ok_or(ok, t("chezmoi.err.link_aborted"))?;
             return Ok(vec![self.inspect(&path)?]);
         }
         let hits = self.list(Some(raw))?;
         match hits.as_slice() {
             [] => err(tf("chezmoi.err.no_match", &[("path", raw)])),
-            [h] if link_inside(&self.1, &h.0) => err(t("chezmoi.err.link_aborted")),
-            [h] => Ok(vec![self.inspect(&h.0)?]),
+            [h] if link_inside(&self.dest, &h.path) => err(t("chezmoi.err.link_aborted")),
+            [h] => Ok(vec![self.inspect(&h.path)?]),
             _ => Ok(hits),
         }
     }
     pub(crate) fn decorate(&self, e: &Entry) -> Res<Entry> {
-        let safe = !e.7 && !link_inside(e.scope(), &e.0);
+        let safe = !e.linked && !link_inside(e.scope(), &e.path);
         ok_or(safe, t("chezmoi.err.link_uncertain"))?;
         let mut out = e.clone();
-        out.3 = if out.5 && out.4 == Kind::File && !self.2 && path_ok(&out.0) {
-            query_status(out.scope(), Some(&out.0))?
-                .get(&out.0)
-                .copied()
-                .unwrap_or(CLEAN)
-        } else {
-            DiffState::Pending
-        };
+        out.diff =
+            if out.managed && out.kind == Kind::File && !self.risky_source && path_ok(&out.path) {
+                query_status(out.scope(), Some(&out.path))?
+                    .get(&out.path)
+                    .copied()
+                    .unwrap_or(CLEAN)
+            } else {
+                DiffState::Pending
+            };
         Ok(out)
     }
     pub(crate) fn diff_text(&self, e: &Entry) -> Res<String> {
         ok_or(
-            !e.7 && !link_inside(e.scope(), &e.0),
+            !e.linked && !link_inside(e.scope(), &e.path),
             t("chezmoi.err.link_uncertain"),
         )?;
-        if self.2 {
+        if self.risky_source {
             return Ok(String::new());
         }
-        let abs = d(&e.0);
+        let abs = d(&e.path);
         let a = [
             "diff",
             "--exclude=none",
@@ -230,98 +263,101 @@ impl Session {
         run_str(Some(e.scope()), &a)
     }
     pub(crate) fn desired_file(&self, e: &Entry) -> Res<Vec<u8>> {
-        let ok = !self.2 && e.scope() == self.1 && e.5 && e.4 == Kind::File && !e.6;
+        let ok = !self.risky_source && e.scope() == self.dest && e.managed_file();
         ok_or(
-            ok && !link_inside(&self.1, &e.0),
+            ok && !link_inside(&self.dest, &e.path),
             t("chezmoi.err.diff_unavailable"),
         )?;
-        run_raw(Some(&self.1), &["cat", "--", &d(&e.0)]).map(|o| o.stdout)
+        run_raw(Some(&self.dest), &["cat", "--", &d(&e.path)]).map(|o| o.stdout)
     }
     fn inspect(&self, path: &Path) -> Res<Entry> {
-        let fs = managed_paths(&self.1, "files", Some(path))?;
-        let ds = managed_paths(&self.1, "dirs", Some(path))?;
-        let ef = fs.iter().any(|p| p == path);
-        let ch = ds.iter().any(|p| p.starts_with(path))
+        let fs = managed_paths(&self.dest, "files", Some(path))?;
+        let ds = managed_paths(&self.dest, "dirs", Some(path))?;
+        let file = fs.iter().any(|p| p == path);
+        let directory = ds.iter().any(|p| p.starts_with(path))
             || fs.iter().any(|p| p != path && p.starts_with(path));
-        let dd = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-        let (kind, managed, conflict) = match (ef, ch, dd) {
-            (true, _, true) => (Kind::File, true, true),
-            (_, true, _) | (_, _, true) => (Kind::Dir, ch, false),
-            _ => (Kind::File, ef, false),
+        let disk = Disk::at(path);
+        let (kind, managed) = match (file, directory, disk) {
+            (true, _, Disk::Dir) => (Kind::File, true),
+            (_, true, _) | (_, _, Disk::Dir) => (Kind::Dir, directory),
+            _ => (Kind::File, file),
         };
-        let src = (ef && !conflict)
-            .then(|| self.src_of(path))
-            .transpose()?
-            .flatten();
-        Ok(self.entry(path, kind, (managed, conflict), src))
-    }
-    fn entry(&self, path: &Path, k: Kind, (mg, cf): (bool, bool), src: Option<PathBuf>) -> Entry {
-        let rel = d(path.strip_prefix(&self.1).unwrap_or(path));
-        let shown = if self.1 == self.0 {
-            format!("~/{rel}")
+        let source = if file && disk != Disk::Dir {
+            self.src_of(path)?
         } else {
-            d(path)
+            None
         };
-        let disk = match fs::symlink_metadata(path) {
-            Ok(md) if md.is_file() => Disk::File,
-            Ok(md) if md.is_dir() => Disk::Dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Disk::Missing,
-            _ => Disk::Unknown,
-        };
-        let (key, lnk) = (
-            ObjectKey::new("chezmoi", &rel, &d(&self.1)),
-            link_inside(&self.1, path),
-        );
-        let cfl = cf || (k == Kind::File && disk == Disk::Dir);
-        Entry(
-            path.into(),
-            shown,
-            key,
-            DiffState::Pending,
-            k,
-            mg,
-            cfl,
-            lnk,
+        Ok(self.entry(path, kind, managed, disk, source))
+    }
+    fn entry(
+        &self,
+        path: &Path,
+        kind: Kind,
+        managed: bool,
+        disk: Disk,
+        source: Option<PathBuf>,
+    ) -> Entry {
+        let rel = d(path.strip_prefix(&self.dest).unwrap_or(path));
+        Entry {
+            path: path.into(),
+            display: if self.dest == self.home {
+                format!("~/{rel}")
+            } else {
+                d(path)
+            },
+            key: ObjectKey::new("chezmoi", &rel, &d(&self.dest)),
+            diff: DiffState::Pending,
+            kind,
+            managed,
+            linked: link_inside(&self.dest, path),
             disk,
-            src,
-        )
+            source,
+        }
     }
 }
 pub(crate) fn verify_before_write(e: &Entry) -> Res<bool> {
     let s = Session::open()?;
-    if s.1 != e.scope() {
+    if s.dest != e.scope() {
         return Ok(false);
     }
-    let f = s.inspect(&e.0)?;
-    let same = f.4 == e.4 && f.5 == e.5 && !f.6 && !f.7 && f.8 != Disk::Unknown;
-    Ok(same && f.8 == e.8 && f.9 == e.9)
+    let f = s.inspect(&e.path)?;
+    let same = f.kind == e.kind
+        && f.managed == e.managed
+        && !f.conflict()
+        && !f.linked
+        && f.disk != Disk::Unknown;
+    Ok(same && f.disk == e.disk && f.source == e.source)
 }
 pub(crate) fn local_file(e: &Entry) -> io::Result<fs::File> {
-    if e.4 != Kind::File || e.6 || link_inside(e.scope(), &e.0) {
+    if e.kind != Kind::File || e.conflict() || link_inside(e.scope(), &e.path) {
         return Err(io::Error::other(t("chezmoi.err.open_local_unsafe")));
     }
     let mut opt = fs::OpenOptions::new();
     let flg = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
-    let f = opt.read(true).custom_flags(flg).open(&e.0)?;
+    let f = opt.read(true).custom_flags(flg).open(&e.path)?;
     let ok = f.metadata()?.is_file();
     ok.then_some(f)
         .ok_or_else(|| io::Error::other(t("chezmoi.err.not_regular_file")))
 }
 pub(crate) fn strict_file_diff(path: &Path) -> Res<(ObjectKey, String)> {
     let (s, c) = (Session::open()?, lexical(path));
-    let safe = c == path && c != s.1 && c.starts_with(&s.1) && !link_inside(&s.1, &c) && !s.2;
+    let safe = c == path
+        && c != s.dest
+        && c.starts_with(&s.dest)
+        && !link_inside(&s.dest, &c)
+        && !s.risky_source;
     ok_or(safe, t("chezmoi.err.strict_diff_unsafe"))?;
     let e = s.inspect(&c)?;
-    let ok = e.4 == Kind::File && !e.6 && !e.7 && e.5 && e.9.is_some();
+    let ok = e.managed_file() && e.source.is_some();
     ok_or(ok, t("chezmoi.err.source_unverified"))?;
     let diff = s.diff_text(&e)?;
     let st = path_ok(&c)
-        .then(|| query_status(&s.1, Some(&c)))
+        .then(|| query_status(&s.dest, Some(&c)))
         .transpose()?
         .and_then(|m| m.get(&c).copied());
     let aligned = !diff.is_empty() || (path_ok(&c) && st.unwrap_or(CLEAN) == CLEAN);
     ok_or(aligned, t("chezmoi.err.diff_status_mismatch"))?;
-    Ok((e.2, diff))
+    Ok((e.key, diff))
 }
 pub(crate) fn write_args(verb: &str, dest: &Path, path: &Path) -> Vec<String> {
     let mut a = vec!["--destination".into(), d(dest), verb.into()];
@@ -397,12 +433,12 @@ pub(crate) fn managed_symlinks() -> Result<Option<Vec<PathBuf>>, String> {
         return (!has_chezmoi_footprint()).then_some(None).ok_or(e);
     }
     let s = Session::open().map_err(|e| error_reason(&e))?;
-    let root = util::canon_or(s.1.clone());
+    let root = util::canon_or(s.dest.clone());
     let mut out = Vec::new();
     for inc in ["symlinks", "files"] {
-        for p in managed_paths(&s.1, inc, None).map_err(|e| error_reason(&e))? {
-            if p != s.1 && p.starts_with(&s.1) {
-                if let Ok(rel) = p.strip_prefix(&s.1) {
+        for p in managed_paths(&s.dest, inc, None).map_err(|e| error_reason(&e))? {
+            if p != s.dest && p.starts_with(&s.dest) {
+                if let Ok(rel) = p.strip_prefix(&s.dest) {
                     out.push(root.join(rel));
                 }
                 out.push(p);

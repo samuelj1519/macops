@@ -24,22 +24,22 @@ enum Verb {
 }
 impl Verb {
     fn info(self) -> (&'static str, &'static str, char) {
-        [
-            ("show", t("config.verb.show"), 'v'),
-            ("diff", t("config.verb.diff"), 'd'),
-            ("edit", t("config.verb.edit"), 'e'),
-            ("apply", t("config.verb.apply"), 'a'),
-            ("re-add", t("config.verb.re_add"), 'r'),
-            ("add", t("config.verb.add"), '+'),
-            ("forget", t("config.verb.forget"), 'f'),
-        ][self as usize]
+        match self {
+            Self::Show => ("show", t("config.verb.show"), 'v'),
+            Self::Diff => ("diff", t("config.verb.diff"), 'd'),
+            Self::Edit => ("edit", t("config.verb.edit"), 'e'),
+            Self::Apply => ("apply", t("config.verb.apply"), 'a'),
+            Self::ReAdd => ("re-add", t("config.verb.re_add"), 'r'),
+            Self::Add => ("add", t("config.verb.add"), '+'),
+            Self::Forget => ("forget", t("config.verb.forget"), 'f'),
+        }
     }
     fn writes(self) -> bool {
         !matches!(self, Self::Show | Self::Diff)
     }
 }
 fn row_of(e: &Entry) -> Vec<String> {
-    vec![e.1.clone(), e.3.label()]
+    vec![e.display.clone(), e.diff.label()]
 }
 pub(crate) fn run(command: Option<&ConfigCommand>) -> io::Result<ExitCode> {
     let ui = tty();
@@ -67,7 +67,7 @@ pub(crate) fn run(command: Option<&ConfigCommand>) -> io::Result<ExitCode> {
 }
 pub(crate) fn open_range_settings(path: &Path) -> io::Result<ExitCode> {
     let (raw, ui) = (util::disp(path), tty());
-    let ok = |e: &Entry| e.5 && e.4 == Kind::File && !e.7 && !e.6;
+    let ok = |e: &Entry| e.managed_file();
     let msg = |m: String| {
         if ui {
             picker::message(&raw, &[m]).map(|()| ExitCode::FAILURE)
@@ -106,8 +106,8 @@ fn browse() -> io::Result<ExitCode> {
     Ok([ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(err)])
 }
 fn reload_one(e: &Entry) -> io::Result<Option<Entry>> {
-    let res = Session::open().and_then(|s| match s.open_path(&util::disp(&e.0))?.as_slice() {
-        [f] if f.2 == e.2 && (!e.5 || f.5) => s.decorate(f).map(Some),
+    let res = Session::open().and_then(|s| match s.open_path(&util::disp(&e.path))?.as_slice() {
+        [f] if f.key == e.key && (!e.managed || f.managed) => s.decorate(f).map(Some),
         _ => Ok(None),
     });
     res.or_else(|x| {
@@ -120,18 +120,19 @@ fn focus(entry: &Entry) -> io::Result<bool> {
     };
     let mut changed = false;
     loop {
-        let kind = [t("config.kind.file"), t("config.kind.dir")][usize::from(cur.4 == Kind::Dir)];
+        let kind =
+            [t("config.kind.file"), t("config.kind.dir")][usize::from(cur.kind == Kind::Dir)];
         let fs = [
-            (t("config.field.path"), cur.1.clone()),
-            (t("config.field.diff"), cur.3.label()),
+            (t("config.field.path"), cur.display.clone()),
+            (t("config.field.diff"), cur.diff.label()),
             (t("config.field.kind"), kind.into()),
-            (t("config.field.scope"), cur.2.scope.clone()),
+            (t("config.field.scope"), cur.key.scope.clone()),
         ];
         let (notes, verbs) = (picker::field_notes(&fs), actions_for(&cur));
         let mk = |&v: &Verb| {
             let (arg, title, key) = v.info();
             let lbl = match v {
-                Verb::Show if cur.4 == Kind::Dir => t("config.action.view_dir"),
+                Verb::Show if cur.kind == Kind::Dir => t("config.action.view_dir"),
                 Verb::Show => t("config.action.view_file"),
                 Verb::Diff => t("config.action.diff_side_by_side"),
                 Verb::Edit => t("config.action.edit_source"),
@@ -139,13 +140,13 @@ fn focus(entry: &Entry) -> io::Result<bool> {
             };
             let mut it = ActionItem::new(lbl).key(key);
             if v.writes() {
-                let wa = chezmoi::write_args(arg, cur.scope(), &cur.0);
+                let wa = chezmoi::write_args(arg, cur.scope(), &cur.path);
                 it = it.preview(chezmoi::preview_line(&wa));
             }
             if v == Verb::Forget { it.danger() } else { it }
         };
         let items: Vec<_> = verbs.iter().map(mk).collect();
-        let Some(idx) = picker::dock(&notes, &items, &cur.1)? else {
+        let Some(idx) = picker::dock(&notes, &items, &cur.display)? else {
             return Ok(changed);
         };
         match verbs[idx] {
@@ -178,15 +179,15 @@ fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
         }
         operation::end_native_view()
     };
-    if !diff && e.4 == Kind::Dir {
-        let ok = fs::symlink_metadata(&e.0).is_ok_and(|m| m.is_dir())
-            && !chezmoi::link_inside(e.scope(), &e.0);
+    if !diff && e.kind == Kind::Dir {
+        let ok = fs::symlink_metadata(&e.path).is_ok_and(|m| m.is_dir())
+            && !chezmoi::link_inside(e.scope(), &e.path);
         if !ok {
             let m = [t("config.err.dir_changed").into()];
             return picker::message(t("config.title.view_dir"), &m);
         }
         let mut cmd = Command::new("/bin/ls");
-        cmd.args(["-la", "--"]).arg(&e.0);
+        cmd.args(["-la", "--"]).arg(&e.path);
         return run_v("ls", &mut cmd, t("config.title.view_dir"));
     }
     let title = [t("config.title.view_file"), t("config.title.diff")][usize::from(diff)];
@@ -246,24 +247,21 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
     let entry = if hits.len() == 1 {
         hits.remove(0)
     } else if !ui {
-        let list: Vec<_> = hits.iter().map(|x| x.1.as_str()).collect();
+        let list: Vec<_> = hits.iter().map(|x| x.display.as_str()).collect();
         let items = list.join("\n");
         return app::stop_code(3, &tf1("config.err.ambiguous_list", "items", &items));
     } else {
-        let rows: Vec<_> = hits.iter().map(|x| vec![x.1.clone()]).collect();
+        let rows: Vec<_> = hits.iter().map(|x| vec![x.display.clone()]).collect();
         let hdr = [t("config.col.home_path")];
         let Some(i) = picker::choose_one(&hdr, &rows, t("config.title.multi_paths"), 0)? else {
             return Ok(ExitCode::SUCCESS);
         };
-        match ses.open_path(&util::disp(&hits[i].0)) {
+        match ses.open_path(&util::disp(&hits[i].path)) {
             Ok(mut v) if v.len() == 1 => v.remove(0),
             Ok(_) => return app::stop_code(3, t("config.err.ambiguous")),
             Err(e) => return adapt(&e),
         }
     };
-    if let Some(msg) = blocked(verb, &entry) {
-        return app::stop_code(4, &msg);
-    }
     perform(&ses, verb, &entry, preview)
 }
 type FileSnap = Option<(Vec<u8>, u32)>;
@@ -297,8 +295,11 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
             Err(err) => adapt(&err),
         };
     }
+    if let Some(msg) = blocked_write(verb, e) {
+        return app::stop_code(4, &msg);
+    }
     let (arg, action, _) = verb.info();
-    let args = chezmoi::write_args(arg, e.scope(), &e.0);
+    let args = chezmoi::write_args(arg, e.scope(), &e.path);
     let no_ed = ["VISUAL", "EDITOR"]
         .iter()
         .all(|k| env::var_os(k).is_none_or(|v| v.is_empty()));
@@ -309,10 +310,10 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
     }
     let launch = Launch::with_env("chezmoi", env_m);
     let imp = [t("config.impact.single_file"), t("config.impact.directory")]
-        [usize::from(e.4 == Kind::Dir)];
+        [usize::from(e.kind == Kind::Dir)];
     let ek: &[&str] = if vim { &["EDITOR"] } else { &[] };
     let op = Operation::new(
-        (action, &e.2, imp),
+        (action, &e.key, imp),
         (&launch, e.scope(), &args),
         (false, ek),
     );
@@ -321,15 +322,15 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         Ok(false) => Err(t("config.err.plan_stale").into()),
         Err(err) => Err(chezmoi::error_reason(&err)),
     };
-    let (pv_only, is_f) = (cli::preview_only(preview), e.4 == Kind::File);
+    let (pv_only, is_f) = (cli::preview_only(preview), e.kind == Kind::File);
     let src_snap = |p: Option<&Path>| p.map(file_snap).transpose().map(Option::flatten);
     let before = match verb {
         _ if pv_only || !is_f || verb == Verb::Forget => Ok(None),
-        Verb::Apply => file_snap(&e.0),
-        _ => src_snap(e.9.as_deref()),
+        Verb::Apply => file_snap(&e.path),
+        _ => src_snap(e.source.as_deref()),
     };
-    let before_dir = (!pv_only && !is_f && verb == Verb::ReAdd).then(|| dir_snaps(ses, &e.0));
-    let (need_apply, before_diff) = (Cell::new(false), e.3);
+    let before_dir = (!pv_only && !is_f && verb == Verb::ReAdd).then(|| dir_snaps(ses, &e.path));
+    let (need_apply, before_diff) = (Cell::new(false), e.diff);
     let read = || -> Result<(bool, String), String> {
         let er = |x| chezmoi::error_reason(&x);
         let s = Session::open().map_err(er)?;
@@ -337,38 +338,38 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
             s.dest_dir() == e.scope(),
             t("config.err.dest_changed_readback"),
         )?;
-        let hits = s.open_path(&util::disp(&e.0)).map_err(er)?;
-        let disp = e.1.as_str();
+        let hits = s.open_path(&util::disp(&e.path)).map_err(er)?;
+        let disp = e.display.as_str();
         let [fresh] = hits.as_slice() else {
             return Err(tf1("config.err.member_missing", "path", disp));
         };
         if verb == Verb::Forget {
             let tag = crate::i18n::pick(
-                fresh.5,
+                fresh.managed,
                 "config.status.forgotten",
                 "config.status.still_managed",
             );
-            return Ok((!fresh.5, format!("{tag} · {disp}")));
+            return Ok((!fresh.managed, format!("{tag} · {disp}")));
         }
         let ch_err = tf1("config.err.member_changed", "path", disp);
-        util::ok_or(fresh.5 && fresh.4 == e.4, &ch_err)?;
+        util::ok_or(fresh.managed && fresh.kind == e.kind, &ch_err)?;
         let cur = s.decorate(fresh).map_err(er)?;
-        need_apply.set(cur.3.suggests_apply());
-        let lbl = format!("{disp} · {}", cur.3.label());
-        let changed = if e.4 == Kind::Dir && verb == Verb::ReAdd {
+        need_apply.set(cur.diff.suggests_apply());
+        let lbl = format!("{disp} · {}", cur.diff.label());
+        let changed = if e.kind == Kind::Dir && verb == Verb::ReAdd {
             let b = before_dir
                 .as_ref()
                 .ok_or_else(|| t("config.err.plan_stale").to_owned())?;
-            dir_snaps(&s, &e.0)? != *b.as_ref().map_err(Clone::clone)?
+            dir_snaps(&s, &e.path)? != *b.as_ref().map_err(Clone::clone)?
         } else if verb == Verb::Apply {
-            &file_snap(&e.0)? != before.as_ref().map_err(Clone::clone)?
+            &file_snap(&e.path)? != before.as_ref().map_err(Clone::clone)?
         } else {
-            let after_src = src_snap(fresh.9.as_deref())?;
-            fresh.9 != e.9
+            let after_src = src_snap(fresh.source.as_deref())?;
+            fresh.source != e.source
                 || &after_src != before.as_ref().map_err(Clone::clone)?
-                || (cur.3 != DiffState::Pending
+                || (cur.diff != DiffState::Pending
                     && before_diff != DiffState::Pending
-                    && cur.3 != before_diff)
+                    && cur.diff != before_diff)
         };
         Ok((changed, lbl))
     };
@@ -379,9 +380,9 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
     Ok(code)
 }
 fn suggest_apply(e: &Entry) -> io::Result<()> {
-    let cmd = chezmoi::preview_line(&chezmoi::write_args("apply", e.scope(), &e.0));
-    let tgt = e.1.strip_prefix("~/").map_or_else(
-        || util::shell_arg(&e.1),
+    let cmd = chezmoi::preview_line(&chezmoi::write_args("apply", e.scope(), &e.path));
+    let tgt = e.display.strip_prefix("~/").map_or_else(
+        || util::shell_arg(&e.display),
         |r| format!("~/{}", util::shell_arg(r)),
     );
     let mo = format!("mo config apply {tgt}");
@@ -392,28 +393,32 @@ fn suggest_apply(e: &Entry) -> io::Result<()> {
     operation::suggestion(t("config.next.title"), None, &mo, &cmd, plain)
 }
 fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
-    let ok = e.5 && e.4 == Kind::File && !e.7 && !e.6;
-    let need_d = (ok && !chezmoi::path_ok(&e.0)) || e.3 != DiffState::Pending;
+    let ok = e.managed_file();
+    let need_d = (ok && !chezmoi::path_ok(&e.path)) || e.diff != DiffState::Pending;
     let diff = if need_d {
         ses.diff_text(e)?
     } else {
         String::new()
     };
-    let k = &e.2;
+    let k = &e.key;
     if cli::output_format() == operation::OutputFormat::Json {
         let acts: Vec<_> = actions_for(e).into_iter().map(|v| v.info().0).collect();
-        let kind = ["file", "dir"][usize::from(e.4 == Kind::Dir)];
-        let doc = serde_json::json!({"manager":k.manager,"id":k.id,"scope":k.scope,"path":e.1,"kind":kind,"managed":e.5,"diff_state":e.3.code(),"diff":diff,"actions":acts});
+        let kind = ["file", "dir"][usize::from(e.kind == Kind::Dir)];
+        let doc = serde_json::json!({
+            "manager": k.manager, "id": k.id, "scope": k.scope,
+            "path": e.display, "kind": kind, "managed": e.managed,
+            "diff_state": e.diff.code(), "diff": diff, "actions": acts,
+        });
         return operation::emit_json(&doc).map_err(|x| AdapterError::Text(x.to_string()));
     }
-    let obj = format!("{} · {} · {} · {}", k.manager, k.id, k.scope, e.1);
+    let obj = format!("{k} · {}", e.display);
     let mut ls = vec![
         Pl::Section(t("config.section.object")),
         Pl::Item(obj),
         Pl::Section(t("config.section.diff")),
-        Pl::Item(e.3.label()),
+        Pl::Item(e.diff.label()),
     ];
-    if diff.is_empty() && e.3 == DiffState::Pending {
+    if diff.is_empty() && e.diff == DiffState::Pending {
         ls.push(Pl::Note(t("config.note.diff_pending").into()));
     } else if diff.trim().is_empty() {
         ls.push(Pl::Note(t("config.note.diff_empty").into()));
@@ -426,32 +431,37 @@ fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
             .into_iter()
             .map(|v| Pl::Item(v.info().1.into())),
     );
-    let ttl = tf1("config.title.detail", "path", &e.1);
+    let ttl = tf1("config.title.detail", "path", &e.display);
     operation::panel(&ttl, &ls).map_err(|x| AdapterError::Text(x.to_string()))
 }
 fn actions_for(e: &Entry) -> Vec<Verb> {
-    let mut v = vec![Verb::Show];
-    if e.5 && e.type_known() && !e.6 && !e.7 {
-        if e.4 == Kind::File {
-            v.extend([Verb::Diff, Verb::Edit, Verb::Apply]);
-        }
-        v.extend([Verb::ReAdd, Verb::Forget]);
-    }
-    v
+    // Add is an explicit direct command. The browser lists managed paths.
+    [
+        Verb::Show,
+        Verb::Diff,
+        Verb::Edit,
+        Verb::Apply,
+        Verb::ReAdd,
+        Verb::Forget,
+    ]
+    .into_iter()
+    .filter(|&v| match v {
+        Verb::Show => true,
+        Verb::Diff => e.managed_file() && e.type_known(),
+        _ => blocked_write(v, e).is_none(),
+    })
+    .collect()
 }
-fn blocked(verb: Verb, e: &Entry) -> Option<String> {
-    if !verb.writes() {
-        return None;
-    }
-    let msg = match (e.7, e.6, e.4) {
+
+fn blocked_write(verb: Verb, e: &Entry) -> Option<String> {
+    let msg = match (e.linked, e.conflict(), e.kind) {
         (true, _, _) => t("config.err.block_link"),
         (_, true, _) => t("config.err.block_dir_on_disk"),
         (_, _, Kind::Dir) if verb == Verb::Edit => t("config.err.block_edit_dir"),
         (_, _, Kind::Dir) if verb == Verb::Add => t("config.err.block_add_dir"),
         (_, _, Kind::Dir) if verb == Verb::Apply => t("config.err.block_apply_dir"),
-        (_, _, Kind::Dir) => return None,
         _ if !e.type_known() => t("config.err.block_unknown_type"),
-        _ if verb != Verb::Add && !e.5 => {
+        _ if verb != Verb::Add && !e.managed => {
             return Some(tf1("config.err.block_unmanaged", "verb", verb.info().0));
         }
         _ => return None,
