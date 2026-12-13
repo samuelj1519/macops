@@ -6,22 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Changed
 
 - **Seven-domain flat CLI & short aliases**: Simplified the command tree to `app`, `agent`, `skill`, `pack`, `plugin`, `market`, `config`, and `lang [en|zh] [--preview]`, with `ls` / `add` / `update` / `rm` aliases, hidden `--caller-dir`, and `--manager skills` default on `mo pack catalog`.
-- Plugin and marketplace commands use Codex. Queries default to the active Codex home. Direct writes require `--host codex` so an older command cannot silently write to a different host.
-- Agent and app commands share target resolution. Terminal details include launchers and verified installation paths. User registrations remain read-only.
-- Health checks enforce module boundaries, workspace lints and locale consistency. Source length and documentation size no longer determine acceptance.
+- **Structured readback & explicit operation identities**: Introduced explicit `ProjectContext`, `ReadbackOutcome` (distinguishing verified results, confirmed deviations with no retry, and unverified states with a single read-only retry), and explicit English `action_id` values on all operations (removing `i18n::canonical_label` reverse lookup).
+- **Consistent machine output & TSV detail/preview format**: Unified `--format tsv` details and explicit `--preview` outputs to two-column `Field\tValue` compact JSON cells (keeping table headers/orders, headerless 3-column `mo lang --format tsv`, and normal TSV write execution without `--preview`). Aligned bare `mo skill` error handling with `mo skill ls` in JSON/TSV mode and exited `2` when `mo pack native` omits its required subcommand.
+- Plugin and marketplace commands use Codex. Queries default to the active Codex home, direct writes require `--host codex`, and both omitted-host and `--host codex` TSV column orders are locked across EN/ZH.
+- Agent and app commands share target resolution with package-owned launcher attribution (Homebrew Formula/Cask, npm, pnpm), absent user-registration filtering, and multi-version uninstall disambiguation (`exit 3`).
+- Health checks enforce module boundaries, workspace lints, and locale consistency; test guards load exemptions only from trusted base revisions and count `check_prop(` assertions.
 
 ### Added
 
-- **`mo skill doctor [--fix] [--preview]`**: Scans user and project `.agents/skills` roots for dangling symlinks, queries `chezmoi managed --include=symlinks,files` to skip managed symlinks, and fails closed when `chezmoi` verification errors.
+- **`mo skill doctor [--fix] [--preview]`**: Scans user and project `.agents/skills` roots for dangling symlinks, queries `chezmoi managed --include=symlinks,files` to skip managed symlinks, preserves stderr diagnostics across Text/JSON/TSV, and fails closed when `chezmoi` verification errors.
 - **Skill invocation mode & `--all-agents`**: Added `Mode` (`auto` / `manual`) column and `--mode auto|manual` filter to `mo skill ls`; added `--all-agents` (`--agent '*'`) to `mo skill uninstall` / `mo pack uninstall`.
 - **Direct Codex `[plugins.*]` reads**: Reads `$CODEX_HOME/config.toml` `[plugins.*]` and plugin cache versions directly alongside local Codex marketplaces.
+- **Decision tests & PTY controlling-terminal isolation**: Added bilingual [decision-tests.md](docs/development/decision-tests.md) covering finite state matrices, readback counterexamples, and `TIOCSCTTY`-isolated narrow/80-column PTY tests.
 
 ### Fixed
 
-- Fail closed with a non-zero exit code when `mo skill uninstall` / `mo pack uninstall` readback shows a skill is still present.
+- Fixed per-root skill/pack install readback (never merging user/project roots or claiming unverified native scope selection), `[include]` unverified Git project handling (`exit 4`), actual-path `gh` skill upgrade checks, symlink-escape `exit 4` refusal, and fail-closed `exit 1` when uninstall readback confirms a skill remains.
+- Fixed Homebrew vs npm/pnpm initial install admission (`share` directory false positives), npm exact-version mismatch single-read `exit 5`, `mise` parent-only path normalization (blocking leaf-symlink cross-layer writes while accepting equivalent config/entry spellings and env/cli active sources), `mise unuse` sibling multiplicity readback, and `chezmoi` `HOME` / custom `destDir` alias handling.
+- Fixed Codex marketplace omitted-optional vs malformed field validation, unknown-source non-equality, caller-dir-independent absolute paths with preserved trailing spaces, relative plugin source resolution against verified market roots, and single-read market refresh/remove readbacks.
 - Keep configuration-only plugins read-only and avoid guessing a version from multiple cache directories.
 - Keep pack selection cancellation, local-source previews and actual update arguments consistent. Reject re-adding or forgetting unmanaged configuration directories.
 - Silenced `gh-skill` stderr noise in repositories without `.agents/skills`, aligned `agy` and `MiMo` frontmatter invocation detection, reported exact missing `--agent <HOST>` flags on `mo pack native remove`, and fixed `--lang zh --help` subcommand localization.
