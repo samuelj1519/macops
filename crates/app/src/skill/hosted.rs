@@ -4,8 +4,8 @@ use super::vercel::{Npx, ask_source, display_source, exact_pack_source, source_i
 use super::{Io, Res, Skill, VERCEL, invocation};
 use super::{change::Change, pack::Request};
 use crate::cli::{self, ObjectArgs, PackHost};
-use crate::dispatch::{self, Identity, Operation};
-use crate::i18n::{t, tf, tf1};
+use crate::dispatch::{self, Identity, Operation, ReadbackOutcome};
+use crate::i18n::{self, t, tf, tf1};
 use crate::object::ObjectKey;
 use crate::terminal::operation::stop;
 use crate::terminal::picker::{self, ActionItem};
@@ -13,7 +13,6 @@ use crate::terminal::{operation, presentation};
 use crate::util::{disp, jstr, ok_or, present};
 use clap::ValueEnum as _;
 use serde_json::Value;
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{fs, process::ExitCode, time::UNIX_EPOCH};
@@ -40,6 +39,13 @@ impl Act {
             Self::Install => t("hosted_pack.act_install_pack"),
             Self::Refresh => t("hosted_pack.act_refresh_pack"),
             Self::Remove => t("hosted_pack.act_uninstall_pack"),
+        }
+    }
+    fn canonical_id(self) -> &'static str {
+        match self {
+            Self::Install => i18n::t_en("hosted_pack.act_install_pack"),
+            Self::Refresh => i18n::t_en("hosted_pack.act_refresh_pack"),
+            Self::Remove => i18n::t_en("hosted_pack.act_uninstall_pack"),
         }
     }
 }
@@ -206,29 +212,53 @@ impl Host {
             (action, &key, &imp),
             (&npx.launch, &npx.workspace.cwd, &args),
             (false, env),
-        );
+        )
+        .with_action_id(act.canonical_id());
         let before_md = if pv || act == Act::Remove {
             Vec::new()
         } else {
             self.manifests(&before)?
         };
-        let still_kept = Cell::new(false);
         let read = || {
-            let after = self.snap(Some(src))?;
+            let after = match self.snap(Some(src)) {
+                Ok(v) => v,
+                Err(e) => return ReadbackOutcome::Unverified(e),
+            };
             if act == Act::Remove {
-                let (chg, kept, msg) = self.read_removed(&ms)?;
-                still_kept.set(kept);
-                return Ok((chg, msg));
+                return match self.read_removed(&ms) {
+                    Ok((chg, true, msg)) => ReadbackOutcome::ConfirmedFailure {
+                        exit_code: 1,
+                        changed: chg,
+                        facts: msg,
+                    },
+                    Ok((chg, false, msg)) => ReadbackOutcome::Verified {
+                        changed: chg,
+                        facts: msg,
+                    },
+                    Err(e) => ReadbackOutcome::Unverified(e),
+                };
+            }
+            if !after.unverified.is_empty() {
+                return ReadbackOutcome::Unverified(t("hosted_pack.err_unverified_members").into());
+            }
+            if let Err(e) = Self::check_unique(&after) {
+                return ReadbackOutcome::Unverified(e);
             }
             let lost = before
                 .installed
                 .keys()
                 .any(|n| !after.installed.contains_key(n));
-            if !after.unverified.is_empty() || (act == Act::Refresh && lost) {
-                return Err(t("hosted_pack.err_unverified_members").into());
+            if act == Act::Refresh && lost {
+                return ReadbackOutcome::ConfirmedFailure {
+                    exit_code: 5,
+                    changed: true,
+                    facts: t("hosted_pack.err_unverified_members").into(),
+                };
             }
-            Self::check_unique(&after)?;
-            let after_md = self.manifests(&after)?;
+            let after_md = match self.manifests(&after) {
+                Ok(v) => v,
+                Err(e) => return ReadbackOutcome::Unverified(e),
+            };
             let ks: Vec<_> = after.installed.keys().cloned().collect();
             let msg = if ks.is_empty() {
                 t("hosted_pack.no_host_skills_read").into()
@@ -236,10 +266,10 @@ impl Host {
                 let ns = ks.join(t("hosted_pack.list_sep"));
                 tf1("hosted_pack.current_skills", "names", &ns)
             };
-            Ok((
-                after.installed != before.installed || after_md != before_md,
-                msg,
-            ))
+            ReadbackOutcome::Verified {
+                changed: after.installed != before.installed || after_md != before_md,
+                facts: msg,
+            }
         };
         let check = || {
             npx.check()?;
@@ -249,10 +279,7 @@ impl Host {
             )?;
             self.check_remove(&ms)
         };
-        Ok(op.exec(pv, check, read).map(|code| {
-            let fail = !pv && act == Act::Remove && still_kept.get() && code == ExitCode::SUCCESS;
-            if fail { ExitCode::FAILURE } else { code }
-        }))
+        Ok(op.exec_outcome(pv, check, read))
     }
     fn groups(&self, src: Option<&str>) -> Res<BTreeMap<String, Vec<String>>> {
         let snap = self.snap(src)?;

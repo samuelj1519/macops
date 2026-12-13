@@ -161,11 +161,11 @@ pub(super) fn run(fix: bool, preview: bool, ctx: Context<'_>) -> Res<Io> {
         };
         let cells: Vec<_> = items.iter().map(cell).collect();
         warn_unverified(&unverified)?;
-        if cli::output_format().emit_keys(&hdr, &cells)? {
-            return Ok(ExitCode::SUCCESS);
-        }
         if let Some(err) = &cz_err {
             operation::warning(&tf1("cap_skills.doctor.err_chezmoi_unverified", "err", err))?;
+        }
+        if cli::output_format().emit_keys(&hdr, &cells)? {
+            return Ok(ExitCode::SUCCESS);
         }
         if items.is_empty() {
             if unverified.is_empty() {

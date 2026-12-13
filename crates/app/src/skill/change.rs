@@ -4,10 +4,12 @@ use super::vercel::{
     Npx, VERCEL_PACKAGE, exact_pack_source, native_value, read_head, skill_name, source_id,
     vercel_lock_at, vercel_name,
 };
-use super::{Context, GH, Io, Res, Scope, Skill, VERCEL, disk, gh_rows, launch, mutation_paths};
+use super::{
+    Context, GH, Io, Res, Scope, Skill, VERCEL, disk, gh_rows, launch, mutation_skill_paths,
+};
 use crate::cli::ObjectArgs;
-use crate::dispatch::{self, Operation};
-use crate::i18n::{t, tf, tf1};
+use crate::dispatch::{self, Operation, ReadbackOutcome};
+use crate::i18n::{self, t, tf, tf1};
 use crate::native_app::execution::Launch;
 use crate::terminal::operation::stop_code;
 use crate::terminal::picker::{self, ActionItem};
@@ -197,6 +199,10 @@ fn edit_group(
 ) -> Res<Io> {
     let (sc, mgr, exp) = (group.scope, group.manager, &group.members);
     let names: Vec<_> = exp.iter().map(|r| r.name.clone()).collect();
+    let exp_paths: Vec<&Path> = exp.iter().map(|r| r.path.as_path()).collect();
+    if let Err(e) = mutation_skill_paths(sc, exp_paths.iter().copied(), mgr) {
+        return Ok(stop_code(4, &e));
+    }
     let cur_sel = || {
         let rows = match editor {
             Editor::Upgrade(l) => gh_rows(l, sc, false)?,
@@ -208,9 +214,8 @@ fn edit_group(
         select_edit(sc, &rows, id, target, editor)
     };
     let first = cur_sel()?;
-    ok_or(&first == exp, t("cap_skills.err_selection_changed"))?;
-    if let Err(e) = mutation_paths(sc, &names, mgr) {
-        return Ok(stop_code(4, &e));
+    if first != *exp {
+        return Ok(stop_code(4, t("cap_skills.err_selection_changed")));
     }
     let rm = matches!(editor, Editor::Remove { .. });
     let all_ag = matches!(
@@ -232,53 +237,91 @@ fn edit_group(
     ][usize::from(all_ag)];
     let (imp, proj) = (tf1(imp_k, "names", &joined), sc.worktree.is_some());
     let op = match editor {
-        Editor::Remove { npx, .. } => npx.op(
-            (t("cap_skills.op_uninstall_skill"), &key, &imp),
-            &args,
-            proj,
-        ),
+        Editor::Remove { npx, .. } => npx
+            .op(
+                (t("cap_skills.op_uninstall_skill"), &key, &imp),
+                &args,
+                proj,
+            )
+            .with_action_id(i18n::t_en("cap_skills.op_uninstall_skill")),
         Editor::Upgrade(ln) => {
             let hd = (t("cap_skills.op_upgrade_skill"), &key, imp.as_str());
             Operation::new(hd, (ln, &sc.cwd.path, &args), (proj, &[]))
+                .with_action_id(i18n::t_en("cap_skills.op_upgrade_skill"))
         }
     };
-    let md = |rs: &[Skill]| {
-        rs.iter()
-            .map(|r| super::manifest(&r.path))
-            .collect::<Res<Vec<_>>>()
+    let before_md = if rm || pv {
+        Vec::new()
+    } else {
+        read_manifests(&first)?
     };
-    let before_md = if rm || pv { Vec::new() } else { md(&first)? };
     let still = Cell::new(false);
     let read = || {
         if rm {
-            let (chg, rem, msg) = read_removed_group(sc, &first)?;
-            still.set(rem);
-            return Ok((chg, msg));
+            let outcome = read_removed_group(sc, &first);
+            if matches!(
+                outcome,
+                ReadbackOutcome::ConfirmedFailure { exit_code: 1, .. }
+            ) {
+                still.set(true);
+            }
+            return outcome;
         }
-        let after = cur_sel()?;
-        mutation_paths(sc, &names, mgr)?;
-        let eq = |(a, b): (&Skill, &Skill)| a.name == b.name && a.path == b.path;
-        let same = after.len() == first.len() && after.iter().zip(&first).all(eq);
-        ok_t(same, "cap_skills.err_readback_incomplete")?;
-        let (after_md, cnt) = (md(&after)?, after.len().to_string());
-        let msg = tf1("cap_skills.verified_count", "count", &cnt);
-        Ok((after != first || after_md != before_md, msg))
+        read_upgraded_group(sc, mgr, &first, &before_md, &cur_sel)
     };
     let check = || {
         if let Editor::Remove { npx, .. } = editor {
             npx.check()?;
         }
-        ok_t(cur_sel()? == first, "cap_skills.err_changed_after_preview")?;
-        mutation_paths(sc, &names, mgr)
+        let cur = cur_sel()?;
+        ok_t(cur == first, "cap_skills.err_changed_after_preview")?;
+        mutation_skill_paths(sc, cur.iter().map(|r| r.path.as_path()), mgr)
     };
-    let res = op.exec(pv, check, read);
-    Ok(res.map(|c| {
-        if !pv && rm {
-            finish_remove(all_ag, still.get(), c)
-        } else {
-            c
+    let res = op.exec_outcome(pv, check, read);
+    Ok(res.inspect(|_| {
+        if !pv && rm && still.get() && !all_ag {
+            let _ = operation::warning(t("cap_skills.hint_still_present_all_agents"));
         }
     }))
+}
+
+fn read_manifests(rs: &[Skill]) -> Res<Vec<Vec<u8>>> {
+    rs.iter().map(|r| super::manifest(&r.path)).collect()
+}
+
+fn read_upgraded_group(
+    sc: &Scope,
+    mgr: &str,
+    first: &[Skill],
+    before_md: &[Vec<u8>],
+    cur_sel: &dyn Fn() -> Res<Vec<Skill>>,
+) -> ReadbackOutcome {
+    let after = match cur_sel() {
+        Ok(v) => v,
+        Err(e) => return ReadbackOutcome::Unverified(e),
+    };
+    if let Err(e) = mutation_skill_paths(sc, after.iter().map(|r| r.path.as_path()), mgr) {
+        return ReadbackOutcome::Unverified(e);
+    }
+    let eq = |(a, b): (&Skill, &Skill)| a.name == b.name && a.path == b.path;
+    let same = after.len() == first.len() && after.iter().zip(first).all(eq);
+    if !same {
+        return ReadbackOutcome::ConfirmedFailure {
+            exit_code: 5,
+            changed: true,
+            facts: t("cap_skills.err_readback_incomplete").into(),
+        };
+    }
+    let after_md = match read_manifests(&after) {
+        Ok(v) => v,
+        Err(e) => return ReadbackOutcome::Unverified(e),
+    };
+    let cnt = after.len().to_string();
+    let msg = tf1("cap_skills.verified_count", "count", &cnt);
+    ReadbackOutcome::Verified {
+        changed: after != first || after_md != before_md,
+        facts: msg,
+    }
 }
 
 pub(super) fn remove_args(names: &[String], all_agents: bool, global: bool) -> Vec<String> {
@@ -375,10 +418,13 @@ fn vercel_update(group: &Group<'_>, id: &str, target: Target, pv: bool) -> Res<I
         &key,
         t("cap_skills.native_op_impact"),
     );
-    Ok(npx.op(hd, &args, true).run_native(pv, || {
-        npx.check()?;
-        check()
-    }))
+    Ok(npx
+        .op(hd, &args, true)
+        .with_action_id(i18n::t_en("cap_skills.native_op_title"))
+        .run_native(pv, || {
+            npx.check()?;
+            check()
+        }))
 }
 fn scan_disk_blocking(sc: &Scope, wanted: &[String], rows: &[Skill], out: &mut Vec<String>) {
     let entries = match util::read_dir_checked(&sc.skills) {
@@ -413,32 +459,56 @@ fn scan_disk_blocking(sc: &Scope, wanted: &[String], rows: &[Skill], out: &mut V
         }
     }
 }
-fn read_removed_group(sc: &Scope, first: &[Skill]) -> Res<(bool, bool, String)> {
-    let (base, lock) = vercel_lock_path(sc)?;
-    let (tr, mut rem) = (vercel_lock_at(&base, &lock)?, Vec::new());
-    let recorded: HashSet<_> = tr.keys().map(|n| vercel_name(n)).collect();
-    for r in first {
-        if util::present(&r.path)? {
-            rem.push(r.name.as_str());
-        } else {
-            let gone = !recorded.contains(&r.name);
-            ok_or(gone, t("cap_skills.err_native_record_remains"))?;
+fn read_removed_group(sc: &Scope, first: &[Skill]) -> ReadbackOutcome {
+    if let Some(wt) = &sc.worktree {
+        let ok_wt = dispatch::home()
+            .and_then(|h| dispatch::worktree(&sc.start.path, &h.path))
+            .is_ok_and(|cur| cur == *wt);
+        if !ok_wt {
+            return ReadbackOutcome::Unverified(t("cap_skills.err_changed_after_preview").into());
         }
     }
-    let msg = if rem.is_empty() {
-        t("cap_skills.all_removed").into()
-    } else {
-        let ns = rem.join(t("cap_skills.list_sep"));
-        tf1("cap_skills.still_present", "names", &ns)
+    if let Err(e) = dispatch::check_leaf(&sc.cwd.path, &sc.skills, true) {
+        return ReadbackOutcome::Unverified(e);
+    }
+    let (base, lock) = match vercel_lock_path(sc) {
+        Ok(v) => v,
+        Err(e) => return ReadbackOutcome::Unverified(e),
     };
-    Ok((rem.len() != first.len(), !rem.is_empty(), msg))
-}
-fn finish_remove(all_ag: bool, still_present: bool, code: ExitCode) -> ExitCode {
-    if still_present {
-        if !all_ag {
-            let _ = operation::warning(t("cap_skills.hint_still_present_all_agents"));
+    let tr = match vercel_lock_at(&base, &lock) {
+        Ok(v) => v,
+        Err(e) => return ReadbackOutcome::Unverified(e),
+    };
+    let recorded: HashSet<_> = tr.keys().map(|n| vercel_name(n)).collect();
+    let (mut rem, mut unverified) = (Vec::new(), None);
+    for r in first {
+        match util::present(&r.path) {
+            Ok(true) => rem.push(r.name.as_str()),
+            Ok(false) => {
+                if recorded.contains(&r.name) && unverified.is_none() {
+                    unverified = Some(t("cap_skills.err_native_record_remains").to_owned());
+                }
+            }
+            Err(e) => {
+                if unverified.is_none() {
+                    unverified = Some(e);
+                }
+            }
         }
-        return [code, ExitCode::FAILURE][usize::from(code == ExitCode::SUCCESS)];
     }
-    code
+    if !rem.is_empty() {
+        let ns = rem.join(t("cap_skills.list_sep"));
+        return ReadbackOutcome::ConfirmedFailure {
+            exit_code: 1,
+            changed: rem.len() != first.len(),
+            facts: tf1("cap_skills.still_present", "names", &ns),
+        };
+    }
+    if let Some(err) = unverified {
+        return ReadbackOutcome::Unverified(err);
+    }
+    ReadbackOutcome::Verified {
+        changed: true,
+        facts: t("cap_skills.all_removed").into(),
+    }
 }

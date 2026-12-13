@@ -579,13 +579,21 @@ fn manifest(dir: &Path) -> Res<Vec<u8>> {
     fs::read(&p).map_err(|e| format!("{} · {e}", disp(&p)))
 }
 fn mutation_paths<'a>(sc: &Scope, names: impl IntoIterator<Item = &'a String>, mgr: &str) -> Res {
+    let paths: Vec<PathBuf> = names.into_iter().map(|n| sc.skills.join(n)).collect();
+    mutation_skill_paths(sc, paths.iter().map(PathBuf::as_path), mgr)
+}
+fn mutation_skill_paths<'a>(
+    sc: &Scope,
+    paths: impl IntoIterator<Item = &'a Path>,
+    mgr: &str,
+) -> Res {
     if let Some(wt) = &sc.worktree {
         let cur = dispatch::worktree(&sc.start.path, &dispatch::home()?.path)?;
         ok_or(&cur == wt, t("cap_skills.err_changed_after_preview"))?;
     }
     dispatch::check_leaf(&sc.cwd.path, &sc.skills, true)?;
-    for n in names {
-        dispatch::check_leaf(&sc.cwd.path, &sc.skills.join(n).join("SKILL.md"), false)?;
+    for p in paths {
+        dispatch::check_leaf(&sc.cwd.path, &p.join("SKILL.md"), false)?;
     }
     if mgr == VERCEL {
         let (a, lock) = shared::vercel_lock_path(sc)?;

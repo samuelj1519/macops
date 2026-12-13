@@ -4193,3 +4193,160 @@ sys.exit(rc)
     );
     Ok(())
 }
+
+#[test]
+fn s2_gh_custom_dir_and_vercel_symlink_escape_exit_4() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let root = f.home().join(".agents/skills");
+    // 1. gh skill named `demo` lives in `<root>/custom-dir` (directory name != skillName).
+    let custom = root.join("custom-dir");
+    fs::create_dir_all(&custom)?;
+    fs::write(custom.join("SKILL.md"), "---\nname: demo\n---\n")?;
+    f.script(
+        "gh",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+case "$2" in
+  list) printf '[{{"skillName":"demo","sourceURL":"https://github.com/owner/pack","path":"{}"}}]' ;;
+  update) echo "$*" >> "$HOME/gh.log"; printf 'updated\n' >> "{}/SKILL.md" ;;
+  *) exit 91 ;;
+esac
+"#,
+            custom.display(),
+            custom.display(),
+        ),
+    )?;
+    let up_ok = f.mo(&[
+        "skill",
+        "upgrade",
+        "demo",
+        "--manager",
+        "gh-skill",
+        "--scope",
+        "user",
+    ])?;
+    assert_eq!(up_ok.status.code(), Some(0), "{}", text(&up_ok));
+    assert!(
+        text(&up_ok).contains("· change observed ·"),
+        "{}",
+        text(&up_ok)
+    );
+
+    // Replace `<root>/custom-dir` with a symlink escape -> MUST exit 4 with zero new gh writes.
+    let outside = f.0.join("outside-gh");
+    fs::create_dir_all(&outside)?;
+    fs::write(outside.join("SKILL.md"), "---\nname: demo\n---\n")?;
+    fs::remove_dir_all(&custom)?;
+    symlink(&outside, &custom)?;
+    let before_log = fs::read_to_string(f.home().join("gh.log"))?;
+    let up_esc = f.mo(&[
+        "skill",
+        "upgrade",
+        "demo",
+        "--manager",
+        "gh-skill",
+        "--scope",
+        "user",
+    ])?;
+    assert_eq!(up_esc.status.code(), Some(4), "{}", text(&up_esc));
+    assert_eq!(fs::read_to_string(f.home().join("gh.log"))?, before_log);
+
+    // 2. Vercel symlink escape on uninstall MUST exit 4 (not 1) with zero writes.
+    let f2 = Fixture::new()?;
+    let out2 = f2.0.join("outside-vercel");
+    fs::create_dir_all(&out2)?;
+    fs::write(out2.join("SKILL.md"), "---\nname: demo\n---\n")?;
+    symlink(&out2, f2.home().join(".agents/skills/demo"))?;
+    f2.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+    let rm_esc = f2.mo(&["skill", "uninstall", "demo", "--scope", "user"])?;
+    assert_eq!(rm_esc.status.code(), Some(4), "{}", text(&rm_esc));
+    assert!(!f2.home().join("npx.log").exists());
+    Ok(())
+}
+
+#[test]
+fn s2_uninstall_still_present_reads_once_and_unobservable_root_retries_once() -> io::Result<()> {
+    // 1. Two skills in user root: alpha removed, beta still present -> exit 1, NO retry!
+    let f = Fixture::new()?;
+    f.skill("alpha")?;
+    f.skill("beta")?;
+    f.lock(r#"{"version":3,"skills":{"alpha":{"source":"owner/pack"},"beta":{"source":"owner/pack"}}}"#)?;
+    f.script(
+        "npx",
+        r#"#!/bin/sh
+set -eu
+rm -rf "$HOME/.agents/skills/alpha"
+printf '{"version":3,"skills":{"beta":{"source":"owner/pack"}}}' > "$HOME/.agents/.skill-lock.json"
+"#,
+    )?;
+    let partial = f.mo(&["pack", "uninstall", "owner/pack", "--scope", "user"])?;
+    assert_eq!(partial.status.code(), Some(1), "{}", text(&partial));
+    assert!(
+        text(&partial).contains("Still present · beta"),
+        "{}",
+        text(&partial)
+    );
+    assert!(
+        !text(&partial).contains("Retrying read-only query"),
+        "confirmed still-present must read once without retrying:\n{}",
+        text(&partial)
+    );
+
+    // 2. Original root becomes unreadable while a sibling project root is empty -> exit 5, 2 reads!
+    let f2 = Fixture::new()?;
+    f2.skill("alpha")?;
+    f2.lock(r#"{"version":3,"skills":{"alpha":{"source":"owner/pack"}}}"#)?;
+    f2.script(
+        "npx",
+        r#"#!/bin/sh
+set -eu
+rm -rf "$HOME/.agents/skills/alpha"
+printf '{"version":3,"skills":{}}' > "$HOME/.agents/.skill-lock.json"
+chmod 000 "$HOME/.agents/skills"
+"#,
+    )?;
+    let root2 = f2.home().join(".agents/skills");
+    let unobs = f2.mo(&["skill", "uninstall", "alpha", "--scope", "user"]);
+    let _ = fs::set_permissions(&root2, fs::Permissions::from_mode(0o700));
+    let unobs = unobs?;
+    assert_eq!(unobs.status.code(), Some(5), "{}", text(&unobs));
+    assert!(
+        text(&unobs).contains("Retrying read-only query"),
+        "unobservable original root must retry once:\n{}",
+        text(&unobs)
+    );
+
+    // 3. Native exit 23 is preserved even when skills remain.
+    let f3 = Fixture::new()?;
+    f3.skill("alpha")?;
+    f3.lock(r#"{"version":3,"skills":{"alpha":{"source":"owner/pack"}}}"#)?;
+    f3.script("npx", "#!/bin/sh\nexit 23\n")?;
+    let fail23 = f3.mo(&["skill", "uninstall", "alpha", "--scope", "user"])?;
+    assert_eq!(fail23.status.code(), Some(23), "{}", text(&fail23));
+    Ok(())
+}
+
+#[test]
+fn s2_doctor_preserves_chezmoi_diagnostics_across_json_and_tsv() -> io::Result<()> {
+    let f = Fixture::new()?;
+    symlink(f.0.join("missing"), f.home().join(".agents/skills/stale"))?;
+    f.script(
+        "chezmoi",
+        "#!/bin/sh\necho 'chezmoi unavailable' >&2\nexit 17\n",
+    )?;
+    for args in [
+        &["skill", "doctor", "--json"][..],
+        &["skill", "doctor", "--format", "tsv"],
+    ] {
+        let out = f.mo(args)?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("chezmoi"),
+            "{args:?} must preserve chezmoi diagnostic on stderr:\nstdout={}\nstderr={err}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    Ok(())
+}
