@@ -237,9 +237,17 @@ fn show_tool(
     version: Option<&str>,
     interactive: bool,
 ) -> IoCode {
-    let session = mise::open(None);
+    let needs_mise = entry.builtin.is_some_and(|s| s.mise_directory.is_some())
+        || users.iter().any(|u| u.mise_id.is_some());
+    let session = needs_mise.then(|| mise::open(None));
     let specs = entry.builtin.map_or(&[][..], std::slice::from_ref);
-    let (mut inv, errors) = inst::agent_inventory(session.as_ref().ok(), specs, users);
+    let sess_ok = session.as_ref().and_then(|r| r.as_ref().ok());
+    let (mut inv, errors) = inst::agent_inventory(sess_ok, specs, users);
+    if let Some(Err(ref e)) = session
+        && users.iter().any(|u| u.mise_id.is_some())
+    {
+        mise_notice(&mise::reason(e))?;
+    }
     for why in errors {
         mise_notice(&why)?;
     }
@@ -253,8 +261,8 @@ fn show_tool(
         }
     }
     let Some(tool) = entry.discover(&inv) else {
-        if entry.builtin.is_some()
-            && let Err(e) = session
+        if entry.builtin.is_some_and(|s| s.mise_directory.is_some())
+            && let Some(Err(e)) = session
         {
             return crate::mise::report_error(e);
         }

@@ -143,6 +143,57 @@ impl Candidate {
     }
 }
 
+fn filter_visible_users(
+    hits: Vec<UserAgent>,
+    precise: bool,
+    domain: Domain,
+    intent: Intent,
+) -> Result<Vec<UserAgent>, Failure> {
+    if precise || hits.is_empty() {
+        return Ok(hits);
+    }
+    let (mut visible, mut need_mise) = (Vec::new(), Vec::new());
+    for user in hits {
+        if agents::launcher(&user.executable).is_some() {
+            visible.push(user);
+        } else if user.mise_id.is_some() {
+            need_mise.push(user);
+        }
+    }
+    if need_mise.is_empty() {
+        return Ok(visible);
+    }
+    match mise::open(None) {
+        Ok(session) => {
+            let (inv, errors) = agents::agent_inventory(Some(&session), &[], &need_mise);
+            if !errors.is_empty() && matches!(intent, Intent::Write(_)) {
+                return Err((4, errors.join(" / ")));
+            }
+            for user in need_mise {
+                let present = user
+                    .mise_id
+                    .as_deref()
+                    .and_then(|id| inv.get(id))
+                    .is_some_and(|rows| !rows.is_empty());
+                if present || !errors.is_empty() {
+                    visible.push(user);
+                }
+            }
+            Ok(visible)
+        }
+        Err(mise::MiseError::NotFound)
+            if domain != Domain::App && matches!(intent, Intent::Write(_)) =>
+        {
+            Ok(visible)
+        }
+        Err(err) if matches!(intent, Intent::Write(_)) => Err((4, mise::reason(&err))),
+        Err(_) => {
+            visible.extend(need_mise);
+            Ok(visible)
+        }
+    }
+}
+
 fn app_choice(
     token: &str,
     scope: Option<&str>,
@@ -153,10 +204,10 @@ fn app_choice(
     intent: Intent,
 ) -> Result<Option<Choice>, Failure> {
     let mut inventory = Inventory::scan(None);
-    let mut candidates: Vec<_> = inventory
-        .rows(Some(token), scope)
-        .into_iter()
-        .map(|(s, i)| Candidate::Native(s.records[i].key.clone()))
+    let native_rows = inventory.rows(Some(token), scope);
+    let mut candidates: Vec<_> = native_rows
+        .iter()
+        .map(|(s, i)| Candidate::Native(s.records[*i].key.clone()))
         .collect();
     let incomplete = matches!(intent, Intent::Write(_)) && inventory.notices.iter().any(|n| n.2);
     let only_builtin = candidates.is_empty() && users.is_empty();
@@ -186,7 +237,10 @@ fn app_choice(
                 add(&format!("{}{suffix}", spec.id));
             } else if intent == Intent::Show
                 && suffix.is_empty()
-                && agents::launcher(&spec.executable).is_some()
+                && let Some(launcher) = agents::launcher(&spec.executable)
+                && !native_rows
+                    .iter()
+                    .any(|(snap, idx)| snap.owns_launcher(*idx, &launcher))
             {
                 candidates.push(Candidate::Launcher(spec));
             }
@@ -229,6 +283,34 @@ fn app_choice(
     }))
 }
 
+fn choose_uninstall_version(managed: &'static BuiltinAgent) -> Result<Option<Choice>, Failure> {
+    let rows = agents::installed(managed).map_err(|e| (4, mise::reason(&e)))?;
+    if rows.len() <= 1 {
+        return Ok(None);
+    }
+    let mut cands: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            Candidate::Native(ObjectKey::new(
+                "mise",
+                &format!("{}@{}", managed.id, r.version),
+                "global",
+            ))
+        })
+        .collect();
+    let Some(idx) = choose(&cands)? else {
+        return Ok(Some(Choice::Cancel));
+    };
+    if let Candidate::Native(key) = cands.swap_remove(idx) {
+        return Ok(Some(Choice::Target(ObjectArgs::of(
+            &key.manager,
+            &key.id,
+            &key.scope,
+        ))));
+    }
+    Ok(None)
+}
+
 pub(crate) fn recognize(
     mut raw: ObjectArgs,
     domain: Domain,
@@ -259,6 +341,7 @@ pub(crate) fn recognize(
         matches_user(u, base, precise) && (!needs_mise || u.mise_id.is_some())
     };
     let mut hits: Vec<_> = users.into_iter().filter(matches).collect();
+    hits = filter_visible_users(hits, precise, domain, intent)?;
     if matches!(domain, Domain::Agent { explicit_id: true })
         && !precise
         && let Some(i) = hits
@@ -306,6 +389,13 @@ pub(crate) fn recognize(
                 return Err((1, t("app.err.no_match").into()));
             }
             return Ok(Choice::Builtin(sp));
+        }
+        if intent == Intent::Write(Action::Uninstall)
+            && suffix.is_empty()
+            && let Some(managed) = managed_id
+            && let Some(choice) = choose_uninstall_version(managed)?
+        {
+            return Ok(choice);
         }
         raw.id = Some(format!("{}{suffix}", sp.id));
         if managed_id.is_some() {

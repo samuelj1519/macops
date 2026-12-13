@@ -114,6 +114,18 @@ impl Snapshot {
             write_block,
         }
     }
+    pub(crate) fn owns_launcher(&self, idx: usize, launcher: &Path) -> bool {
+        let rec = &self.records[idx];
+        match rec.kind {
+            Kind::Formula => launcher.canonicalize().is_ok_and(|c| {
+                c.starts_with(rec.path.join("bin")) || c.starts_with(rec.path.join("sbin"))
+            }),
+            Kind::Cask => launcher
+                .canonicalize()
+                .is_ok_and(|c| c.starts_with(&rec.path)),
+            Kind::Npm | Kind::Pnpm => node::owns_launcher(rec, launcher),
+        }
+    }
     /// Checks issues, write blocks, multi-member groups and multi-keg instances (CE-E7).
     pub(crate) fn listing_limit(&self, idx: usize) -> Opt<'_> {
         let r = &self.records[idx];

@@ -1,10 +1,14 @@
 //! mise installation inventory and upgrade/uninstall execution for terminal agents.
 use super::{FileId, Res, Session, err, find_mise, reason, unverified, valid_version, verified};
 use crate::catalog::{self, BuiltinAgent, UserAgent};
-use crate::i18n::t;
+use crate::i18n::{self, t};
 use crate::native_app::execution::Launch;
 use crate::terminal::operation::stop;
-use crate::{cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
+use crate::{
+    cli::ObjectArgs,
+    dispatch::{Operation, ReadbackOutcome},
+    object::ObjectKey,
+};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt as _;
@@ -85,6 +89,9 @@ pub(crate) fn hit_builtin(s: &BuiltinAgent, t: &str) -> bool {
     s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
 }
 pub(crate) fn installed(spec: &BuiltinAgent) -> Res<Vec<Installed>> {
+    if spec.mise_directory.is_none() {
+        return Ok(Vec::new());
+    }
     scan_agent(&super::data_dir()?, spec)
 }
 
@@ -94,17 +101,23 @@ pub(crate) fn builtins(
     mut visit: impl FnMut(&'static BuiltinAgent, Vec<Installed>),
 ) -> Vec<String> {
     let mut errors = Vec::new();
+    if specs.iter().all(|sp| sp.mise_directory.is_none()) {
+        return errors;
+    }
     let data = session.map_or_else(super::data_dir, |s| Ok(s.data_dir.clone()));
-    if let Ok(data) = data {
-        for sp in specs {
-            if sp.mise_directory.is_none() {
-                continue;
-            }
-            match scan_agent(&data, sp) {
-                Ok(vs) => visit(sp, vs),
-                Err(e) => errors.push(format!("{} · {}", sp.id, reason(&e))),
+    match data {
+        Ok(data) => {
+            for sp in specs {
+                if sp.mise_directory.is_none() {
+                    continue;
+                }
+                match scan_agent(&data, sp) {
+                    Ok(vs) => visit(sp, vs),
+                    Err(e) => errors.push(format!("{} · {}", sp.id, reason(&e))),
+                }
             }
         }
+        Err(e) => errors.push(reason(&e)),
     }
     errors
 }
@@ -207,6 +220,7 @@ pub(crate) fn agent_inventory(
     });
     let Some(s) = session else { return (inv, errs) };
     let installs = s.data_dir.join("installs");
+    let installs_canon = installs.canonicalize().unwrap_or_else(|_| installs.clone());
     let um: Vec<_> = users
         .iter()
         .filter_map(|u| Some((u.mise_id.as_deref()?, u.executable.as_str())))
@@ -235,11 +249,20 @@ pub(crate) fn agent_inventory(
             let Some(p) = r["install_path"].as_str().map(Path::new) else {
                 continue;
             };
-            let under = p.parent().and_then(Path::parent) == Some(installs.as_path());
+            let parent_dir = p.parent();
+            let grand = parent_dir.and_then(Path::parent);
+            let under = grand.is_some_and(|g| {
+                g == installs.as_path()
+                    || g.canonicalize().ok().as_deref() == Some(installs_canon.as_path())
+            });
+            let Some(tool_dir) = parent_dir.and_then(Path::file_name) else {
+                continue;
+            };
             if !under || p.file_name() != Some(OsStr::new(ver)) {
                 continue;
             }
-            match scan_one(p, ver.into(), exe) {
+            let normalized = installs_canon.join(tool_dir).join(ver);
+            match scan_one(&normalized, ver.into(), exe) {
                 Ok(Some(item)) => rows.push(item),
                 Ok(None) => {}
                 Err(e) => errs.push(format!("{id} · {}", reason(&e))),
@@ -293,16 +316,17 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
         vers(&before),
         vec!["--cd".into(), crate::util::disp(&s.neutral)],
     );
-    let (title, impact) = match action {
+    let (action_key, impact) = match action {
         Action::Uninstall => (
-            t("mise_agents.action.uninstall"),
+            "mise_agents.action.uninstall",
             t("mise_agents.impact.uninstall"),
         ),
         Action::Upgrade => (
-            t("mise_agents.action.upgrade"),
+            "mise_agents.action.upgrade",
             t("mise_agents.impact.upgrade"),
         ),
     };
+    let title = t(action_key);
     args.extend(action.args(id));
     let key = ObjectKey::new("mise", id, "global");
     let launch = s.global_launch();
@@ -310,24 +334,36 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
         (title, &key, impact),
         (&launch, &s.neutral, &args),
         (false, &["MISE_CEILING_PATHS"]),
-    );
+    )
+    .with_action_id(i18n::t_en(action_key));
     let check = || {
         let ok = bin.still_mise() && scan_agent(&s.data_dir, spec).is_ok_and(|a| a == before);
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let after = scan_agent(&s.data_dir, spec).map_err(|e| reason(&e))?;
+        let after = match scan_agent(&s.data_dir, spec) {
+            Ok(v) => v,
+            Err(e) => return ReadbackOutcome::Unverified(reason(&e)),
+        };
         let gone = ver.is_some_and(|v| !after.iter().any(|r| r.version == v));
-        if gone
-            && let Some((v, dir)) = ver.zip(spec.mise_directory.as_deref())
-            && crate::util::present(&s.data_dir.join("installs").join(dir).join(v))?
-        {
-            return Err(t("mise_agents.err.target_unverified").into());
+        if gone && let Some((v, dir)) = ver.zip(spec.mise_directory.as_deref()) {
+            match crate::util::present(&s.data_dir.join("installs").join(dir).join(v)) {
+                Ok(true) => {
+                    return ReadbackOutcome::Unverified(
+                        t("mise_agents.err.target_unverified").into(),
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => return ReadbackOutcome::Unverified(e),
+            }
         }
         let cur = vers(&after);
         let chg = ver.map_or_else(|| cur != vstr, |_| gone);
         let disp = [cur.as_str(), t("mise_agents.none")][usize::from(cur.is_empty())].into();
-        Ok((chg, disp))
+        ReadbackOutcome::Verified {
+            changed: chg,
+            facts: disp,
+        }
     };
-    op.exec(preview, check, read)
+    op.exec_outcome(preview, check, read)
 }

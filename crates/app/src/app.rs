@@ -275,7 +275,8 @@ impl View {
     }
     fn load(ctx: Context<'_>, manager: Opt<'_>, scope: Opt<'_>, verb: Verb) -> Self {
         std::thread::scope(|s| {
-            let job = (manager != Some("mise")).then(|| s.spawn(move || Inventory::scan(manager)));
+            let job = (verb != Verb::Unuse && manager != Some("mise"))
+                .then(|| s.spawn(move || Inventory::scan(manager)));
             let mut view = Self::native(Inventory::default());
             if manager.is_none_or(|m| m == "mise") {
                 if let Err(e) = view.discover_node(ctx, scope, verb) {

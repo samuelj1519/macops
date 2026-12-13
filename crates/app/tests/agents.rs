@@ -793,6 +793,15 @@ fn prop_app_candidates_round_trip_without_inventing_mise_ownership_or_versions()
             if !versioned.status.success() || row["id"] != "aqua:openai/codex@1.0.0" {
                 return Err(text(&versioned));
             }
+            // Spec migration (S3, native-first-rebuild-plan.md): absent alias `alternate` must not
+            // create false ambiguity; once `bin/alternate` is actually visible, `agent show` exits 3.
+            let unique_when_absent = env.run(&["agent", "show", &path_only, "--json"]);
+            let absent_doc: serde_json::Value = serde_json::from_slice(&unique_when_absent.stdout)
+                .map_err(|_| text(&unique_when_absent))?;
+            if !unique_when_absent.status.success() || absent_doc["executable"] != path_only {
+                return Err(text(&unique_when_absent));
+            }
+            env.write_exec("bin/alternate", "#!/bin/sh\nexit 90\n");
             let by_name = env.run(&["agent", "show", &path_only, "--json"]);
             if by_name.status.code() != Some(3) || !stderr(&by_name).contains(&suggestion) {
                 return Err(text(&by_name));
@@ -820,5 +829,198 @@ fn prop_app_candidates_round_trip_without_inventing_mise_ownership_or_versions()
             }
             Ok(())
         },
+    );
+}
+
+#[test]
+fn s3_brew_codex_and_npm_zcode_own_launcher_unique_and_independent_entries_ambiguous() {
+    let env = TestEnv::new("s3-launcher-own");
+    // 1. Homebrew codex + symlinked launcher pointing into its Cellar version bin -> unique!
+    let prefix = env.root.join("brew");
+    let keg_bin = prefix.join("Cellar/codex/1.0.0/bin/codex");
+    env.write_exec("brew/Cellar/codex/1.0.0/bin/codex", "#!/bin/sh\nexit 0\n");
+    env.write(
+        "brew/Cellar/codex/1.0.0/INSTALL_RECEIPT.json",
+        r#"{"source":{"tap":"homebrew/core"}}"#,
+    );
+    fs::create_dir_all(prefix.join("bin")).unwrap();
+    symlink(&keg_bin, prefix.join("bin/codex")).unwrap();
+    env.write_exec(
+        "brew/bin/brew",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in --cellar) echo '{}/Cellar';; --caskroom) echo '{}/Caskroom';; --prefix) echo '{}';; esac\n",
+            prefix.display(),
+            prefix.display(),
+            prefix.display()
+        ),
+    );
+    let path_brew = format!("{}:/usr/bin:/bin", prefix.join("bin").display());
+    let brew_only = env
+        .mo()
+        .env("PATH", &path_brew)
+        .args(["app", "show", "codex", "--json"])
+        .output()
+        .unwrap();
+    assert!(brew_only.status.success(), "{}", text(&brew_only));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&brew_only)).unwrap();
+    assert_eq!(doc["manager"], "homebrew", "{doc}");
+
+    // Adding an independent mise Codex installation makes short name `codex` genuinely ambiguous (exit 3).
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let with_mise = env
+        .mo()
+        .env("PATH", &path_brew)
+        .args(["app", "show", "codex", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(with_mise.status.code(), Some(3), "{}", text(&with_mise));
+
+    // 2. npm zcode + its own bin symlink pointing to package.json bin target -> unique!
+    let env2 = TestEnv::new("s3-npm-zcode");
+    let nprefix = env2.root.join("npmprefix");
+    env2.write_exec("npmprefix/bin/node", "#!/bin/sh\nexit 0\n");
+    env2.write(
+        "npmprefix/lib/node_modules/npm/package.json",
+        r#"{"name":"npm","version":"12.2.2"}"#,
+    );
+    env2.write_exec(
+        "npmprefix/lib/node_modules/npm/bin/npm-cli.js",
+        "#!/bin/sh\nexit 0\n",
+    );
+    symlink(
+        nprefix.join("lib/node_modules/npm/bin/npm-cli.js"),
+        nprefix.join("bin/npm"),
+    )
+    .unwrap();
+    env2.write(
+        "npmprefix/lib/node_modules/zcode/package.json",
+        r#"{"name":"zcode","version":"1.2.3","bin":{"zcode":"bin/zcode.js"}}"#,
+    );
+    let zscript = env2.write_exec(
+        "npmprefix/lib/node_modules/zcode/bin/zcode.js",
+        "#!/bin/sh\nexit 0\n",
+    );
+    symlink(&zscript, nprefix.join("bin/zcode")).unwrap();
+    let path_npm = format!("{}:/usr/bin:/bin", nprefix.join("bin").display());
+    let npm_show = env2
+        .mo()
+        .env("PATH", &path_npm)
+        .args(["app", "show", "zcode", "--json"])
+        .output()
+        .unwrap();
+    assert!(npm_show.status.success(), "{}", text(&npm_show));
+    let ndoc: serde_json::Value = serde_json::from_str(&stdout(&npm_show)).unwrap();
+    assert_eq!(ndoc["manager"], "npm", "{ndoc}");
+}
+
+#[test]
+fn s3_absent_alias_exact_id_multi_version_uninstall_and_zcode_without_mise() {
+    let env = TestEnv::new("s3-absent-and-versions");
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.21.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    env.write_exec(
+        "bin/mise",
+        r#"#!/bin/sh
+case "$*" in
+  *"--no-config ls --installed --json") echo '{}';;
+  *"uninstall"*)
+    echo "$*" >> "$HOME/mise.writes"
+    # Simulate sibling 0.22.0 appearing while selected 0.20.0 remains
+    mkdir -p "$XDG_DATA_HOME/mise/installs/aqua-openai-codex/0.22.0/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$XDG_DATA_HOME/mise/installs/aqua-openai-codex/0.22.0/bin/codex"
+    chmod +x "$XDG_DATA_HOME/mise/installs/aqua-openai-codex/0.22.0/bin/codex"
+    ;;
+  *) echo "$*" >> "$HOME/mise.writes";;
+esac
+"#,
+    );
+    // Absent user registration named "Codex" must NOT cause ambiguity on upgrade preview.
+    env.write(
+        "xdg/config/mo/agents.json",
+        r#"{"schema_version":1,"agents":[{"name":"Codex","executable":"missing-codex"}]}"#,
+    );
+    let up_agent = env.run(&["agent", "upgrade", "codex", "--preview"]);
+    assert!(up_agent.status.success(), "{}", text(&up_agent));
+    let up_app = env.run(&["app", "upgrade", "codex", "--preview"]);
+    assert!(up_app.status.success(), "{}", text(&up_app));
+
+    // Multi-version uninstall without explicit `@version` must exit 3 listing both full IDs.
+    for domain in ["agent", "app"] {
+        let amb = env.run(&[domain, "uninstall", "--id", "codex", "--preview"]);
+        assert_eq!(amb.status.code(), Some(3), "{domain}: {}", text(&amb));
+        assert!(
+            stderr(&amb).contains("aqua:openai/codex@0.20.0")
+                && stderr(&amb).contains("aqua:openai/codex@0.21.0"),
+            "{domain}: {}",
+            text(&amb)
+        );
+    }
+
+    // `action_targets` from `app show` replay cleanly, and uninstalling 0.20.0 while 0.22.0 appears reports `no change observed` (exit 0).
+    let show = env.run(&[
+        "app",
+        "show",
+        "--id",
+        "aqua:openai/codex@0.20.0",
+        "--manager",
+        "mise",
+        "--json",
+    ]);
+    assert!(show.status.success(), "{}", text(&show));
+    let sdoc: serde_json::Value = serde_json::from_str(&stdout(&show)).unwrap();
+    assert_eq!(sdoc["action_targets"]["upgrade"]["id"], "aqua:openai/codex");
+    let uninstall_id = sdoc["action_targets"]["uninstall"]["id"].as_str().unwrap();
+    assert_eq!(uninstall_id, "aqua:openai/codex@0.20.0");
+    let un_run = env.run(&[
+        "app",
+        "uninstall",
+        "--manager",
+        "mise",
+        "--id",
+        uninstall_id,
+    ]);
+    assert_eq!(un_run.status.code(), Some(0), "{}", text(&un_run));
+    assert!(
+        stdout(&un_run).contains("no change observed")
+            && !text(&un_run).contains("Retrying read-only query"),
+        "{}",
+        text(&un_run)
+    );
+
+    // ZCode with only launcher on PATH and NO mise binary (plus invalid relative MISE_DATA_DIR) still works!
+    let zbin = env.write_exec("zonly/zcode", "#!/bin/sh\nexit 0\n");
+    let zpath = format!("{}:/usr/bin:/bin", zbin.parent().unwrap().display());
+    for domain in ["agent", "app"] {
+        let zout = env
+            .mo()
+            .env("PATH", &zpath)
+            .env("MISE_DATA_DIR", "relative/bad")
+            .args([domain, "show", "zcode", "--json"])
+            .output()
+            .unwrap();
+        assert!(zout.status.success(), "{domain}: {}", text(&zout));
+    }
+
+    // Invalid MISE_DATA_DIR on `agent list` preserves diagnostic on stderr instead of swallowing it.
+    let bad_ls = env
+        .mo()
+        .env("PATH", &zpath)
+        .env("MISE_DATA_DIR", "relative/bad")
+        .args(["agent", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(bad_ls.status.success(), "{}", text(&bad_ls));
+    assert!(
+        !bad_ls.stderr.is_empty(),
+        "invalid MISE_DATA_DIR diagnostic must be preserved on stderr"
     );
 }

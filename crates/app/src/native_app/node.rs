@@ -234,6 +234,40 @@ pub(crate) fn normalize_script(script: &str) -> Result<PathBuf> {
     ensure(!out.as_os_str().is_empty(), t("node.err.invalid_bin_path"))?;
     Ok(out)
 }
+pub(crate) fn owns_launcher(rec: &Record, launcher: &Path) -> bool {
+    let Ok(data) = read_json(&rec.path.join("package.json")) else {
+        return false;
+    };
+    let Some(real) = util::jstr(&data, "name").filter(|n| package_name(n)) else {
+        return false;
+    };
+    let bins: Vec<&str> = match data.get("bin") {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Object(m)) => m.values().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let real_launcher = launcher.canonicalize().ok();
+    for script in bins {
+        let Ok(norm) = normalize_script(script) else {
+            continue;
+        };
+        if let Ok(exp) = strict_child(&rec.path.join(&norm), &rec.path)
+            && real_launcher.as_ref() == Some(&exp)
+        {
+            return true;
+        }
+        if let Some(group) = &rec.group
+            && pnpm_shim(
+                launcher,
+                &group.join("node_modules").join(&rec.name).join(&norm),
+            )
+        {
+            return true;
+        }
+    }
+    let _ = real;
+    false
+}
 pub(crate) fn pnpm_shim(bin: &Path, target: &Path) -> bool {
     let Ok(t) = path_text(target) else {
         return false;
