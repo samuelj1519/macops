@@ -274,7 +274,7 @@ pub(crate) fn print(line: &str) -> io::Result<()> {
 }
 pub(crate) struct Operation<'a> {
     pub(crate) action: &'a str,
-    pub(crate) action_id: Option<&'a str>,
+    pub(crate) action_id: &'a str,
     pub(crate) key: &'a ObjectKey,
     pub(crate) launch: &'a Launch,
     pub(crate) cwd: &'a Path,
@@ -291,7 +291,7 @@ impl<'a> Operation<'a> {
         let ((action, key, impact), (launch, cwd, args)) = (h, r);
         Self {
             action,
-            action_id: None,
+            action_id: action,
             key,
             launch,
             cwd,
@@ -302,7 +302,7 @@ impl<'a> Operation<'a> {
         }
     }
     pub(crate) fn with_action_id(mut self, id: &'a str) -> Self {
-        self.action_id = Some(id);
+        self.action_id = id;
         self
     }
     #[cfg(test)]
@@ -381,7 +381,7 @@ impl<'a> Operation<'a> {
     ) -> Out {
         use ExitCode as Ec;
         let preview = crate::cli::preview_only(p);
-        show_preview(self)?;
+        show_preview(self, preview)?;
         if preview {
             return Ok((Ec::SUCCESS, None));
         }
@@ -424,10 +424,11 @@ impl<'a> Operation<'a> {
         rd.map_or(Ok((code, None)), |r| readback(self.key, code, ok, r))
     }
 }
-fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
+fn show_preview(plan: &Operation<'_>, preview_only: bool) -> io::Result<()> {
     let mut argv = plan.launch.leading.clone();
     argv.extend_from_slice(plan.args);
-    if crate::cli::output_format() == op::OutputFormat::Json {
+    let fmt = crate::cli::output_format();
+    if fmt == op::OutputFormat::Json || (preview_only && fmt == op::OutputFormat::Tsv) {
         let mut full_argv = vec![plan.launch.program.to_string_lossy().into_owned()];
         full_argv.extend(argv);
         let mut env_diff = serde_json::Map::new();
@@ -447,11 +448,8 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
                 }
             }
         }
-        let act = plan
-            .action_id
-            .unwrap_or_else(|| i18n::canonical_label(plan.action));
-        let doc = serde_json::json!({"action":act,"action_label":plan.action,"preview":true,"manager":plan.key.manager,"id":plan.key.id,"scope":plan.key.scope,"cwd":util::disp(plan.cwd),"argv":full_argv,"env_diff":env_diff,"impact":plan.impact});
-        return op::emit_json(&doc);
+        let doc = serde_json::json!({"action":plan.action_id,"action_label":plan.action,"preview":true,"manager":plan.key.manager,"id":plan.key.id,"scope":plan.key.scope,"cwd":util::disp(plan.cwd),"argv":full_argv,"env_diff":env_diff,"impact":plan.impact});
+        return op::emit_structured(&doc);
     }
     let mut scope = String::new();
     for &n in plan.environment.iter().filter(|n| **n != "PATH") {

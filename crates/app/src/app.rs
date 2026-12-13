@@ -503,7 +503,7 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, prev: bool, tty: bool) -> I
     };
     if verb == Verb::Show {
         let acts = actions_for(&v.world, &item);
-        if cli::output_format() == OutputFormat::Json {
+        if cli::output_format() != OutputFormat::Text {
             let ([n, m, ver, st, sc, id], _) = item.fields();
             let a: Vec<_> = acts.iter().map(|(vb, _)| vb.title()).collect();
             let mut doc = serde_json::json!({"name":n,"manager":m,"id":id,"version":ver,"status":st,"scope":item.key().scope,"scope_label":sc,"actions":a});
@@ -511,7 +511,7 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, prev: bool, tty: bool) -> I
                 doc["action_targets"] =
                     serde_json::json!({"upgrade":agent.upgrade_key(),"uninstall":agent.key});
             }
-            return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
+            return op::emit_structured(&doc).map(|()| ExitCode::SUCCESS);
         }
         let ls: Vec<_> = item
             .notes(!acts.is_empty())

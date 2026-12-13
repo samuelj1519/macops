@@ -52,7 +52,7 @@ fn a_start_failure_never_calls_readback_and_preview_never_checks_or_launches()
     let after = Cell::new(0);
     let operation = Operation {
         action: "安装",
-        action_id: None,
+        action_id: "Install",
         key: &key,
         launch: &launch,
         cwd: &cwd,

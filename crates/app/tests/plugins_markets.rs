@@ -2441,3 +2441,98 @@ fn s5_plugin_relative_source_uses_market_root_and_zh_preview_keeps_english_actio
     let j2 = plugin_json(&pv_mkt).unwrap();
     assert_eq!(j2["action"], "Remove marketplace", "{j2}");
 }
+
+#[test]
+fn s6_codex_plugin_and_market_tsv_column_order_en_zh_and_json_null_version() {
+    let env = TestEnv::new("s6-codex-tsv-cols");
+    let codex_home = env.home.join(".codex");
+    let mkt_root = env.root.join("side-location");
+    let plug_src = mkt_root.join("plugins/demo");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&plug_src).unwrap();
+    let mkt_source = env.root.join("side-source-url");
+    let mkt_root_canon = mkt_root.canonicalize().unwrap();
+
+    let mkts = json!({"marketplaces": [{
+        "name": "side",
+        "root": mkt_root,
+        "marketplaceSource": {"sourceType": "local", "source": mkt_source}
+    }]})
+    .to_string();
+    let plugs = json!({"installed": [], "available": [{
+        "pluginId": "demo@side",
+        "marketplaceName": "side",
+        "installed": false,
+        "enabled": false,
+        "version": Value::Null,
+        "source": {"source": "local", "path": plug_src}
+    }]})
+    .to_string();
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"$2\" = marketplace ] && [ \"$3\" = list ]; then printf '%s\\n' '{mkts}'; exit 0; fi\nif [ \"$2\" = list ]; then printf '%s\\n' '{plugs}'; exit 0; fi\nexit 0\n"
+        ),
+    );
+
+    let tsv = |args: &[&str]| {
+        let out = env
+            .mo()
+            .env("CODEX_HOME", &codex_home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}:\n{}", text(&out));
+        let lines: Vec<Vec<String>> = stdout(&out)
+            .lines()
+            .map(|l| l.split('\t').map(str::to_owned).collect())
+            .collect();
+        assert_eq!(lines.len(), 2, "{args:?}:\n{}", stdout(&out));
+        (lines[0].clone(), lines[1].clone())
+    };
+
+    let (src_s, root_s) = (
+        mkt_source.display().to_string(),
+        mkt_root_canon.display().to_string(),
+    );
+    for (lang, state_lbl) in [("en", "installable"), ("zh", "可安装")] {
+        let (ph, pr) = tsv(&[
+            "--lang", lang, "plugin", "ls", "--host", "codex", "--format", "tsv",
+        ]);
+        assert_eq!(ph, ["Plugin", "Version", "State", "Marketplace"]);
+        assert_eq!(pr, ["demo@side", "—", state_lbl, "side"]);
+        let (ah, ar) = tsv(&["--lang", lang, "plugin", "ls", "--format", "tsv"]);
+        assert_eq!(ah, ["Host", "Plugin", "Scope", "Status"]);
+        assert_eq!(ar, ["codex", "demo@side", "side", state_lbl]);
+        let (mh, mr) = tsv(&[
+            "--lang", lang, "market", "ls", "--host", "codex", "--format", "tsv",
+        ]);
+        assert_eq!(mh, ["Marketplace", "Source", "Location"]);
+        assert_eq!(mr, ["side", src_s.as_str(), root_s.as_str()]);
+        let (mah, mar) = tsv(&["--lang", lang, "market", "ls", "--format", "tsv"]);
+        assert_eq!(mah, ["Host", "Marketplace", "Source", "Location"]);
+        assert_eq!(mar, ["codex", "side", src_s.as_str(), root_s.as_str()]);
+    }
+    let show = |fmt: &[&str]| {
+        env.mo()
+            .env("CODEX_HOME", &codex_home)
+            .args(["plugin", "show", "demo@side", "--host", "codex"])
+            .args(fmt)
+            .output()
+            .unwrap()
+    };
+    let doc = plugin_json(&show(&["--json"])).unwrap();
+    assert_eq!(
+        (&doc["id"], &doc["version"], &doc["market"]),
+        (&json!("demo@side"), &Value::Null, &json!("side"))
+    );
+    let tsv_out = show(&["--format", "tsv"]);
+    assert!(tsv_out.status.success(), "{}", text(&tsv_out));
+    let out_s = stdout(&tsv_out);
+    assert!(
+        out_s.starts_with("Field\tValue\n")
+            && out_s.contains("version\tnull\n")
+            && out_s.contains("id\t\"demo@side\"\n"),
+        "{out_s}"
+    );
+}

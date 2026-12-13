@@ -70,6 +70,27 @@ pub(crate) fn emit_json(value: &serde_json::Value) -> Res {
     serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
     writeln!(out)
 }
+pub(crate) fn emit_structured(value: &serde_json::Value) -> Res {
+    if crate::cli::output_format() == OutputFormat::Tsv {
+        let mut out = io::stdout().lock();
+        let cln = |s: &str| sanitize(&s.replace(['\t', '\n', '\r'], " "), false);
+        writeln!(out, "Field\tValue")?;
+        match value {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    let raw = serde_json::to_string(v).map_err(io::Error::other)?;
+                    writeln!(out, "{}\t{}", cln(k), cln(&raw))?;
+                }
+            }
+            other => {
+                let raw = serde_json::to_string(other).map_err(io::Error::other)?;
+                writeln!(out, "result\t{}", cln(&raw))?;
+            }
+        }
+        return Ok(());
+    }
+    emit_json(value)
+}
 fn emit(out: &mut dyn Write, val: &str, tone: Option<Tone>, rail_tone: Tone) -> Res {
     let (color, lim) = (ui::color(), ui::columns().saturating_sub(3).max(1));
     let rail = paint("▍ ", rail_tone, color);
@@ -180,7 +201,7 @@ pub(crate) fn end_native_view() -> Res {
     }
 }
 pub(crate) fn query_output(tool: &str, out: &std::process::Output) -> Res {
-    if crate::cli::output_format() == OutputFormat::Json {
+    if crate::cli::output_format() != OutputFormat::Text {
         for raw in [&out.stdout, &out.stderr]
             .into_iter()
             .filter(|s| !s.is_empty())

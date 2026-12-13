@@ -348,10 +348,11 @@ fn show(host: &Host, src: Option<&str>, detail: bool) -> Io {
         }
         return dispatch::print(t("hosted_pack.empty_packs")).map(|()| ExitCode::SUCCESS);
     }
-    if detail && cli::output_format() == operation::OutputFormat::Json {
+    if detail && cli::output_format() != operation::OutputFormat::Text {
         let one = |(src, ms): (&String, &Vec<String>)| serde_json::json!({"source": src, "host_dir": sdir, "members": ms});
         let items: Vec<_> = groups.iter().map(one).collect();
-        return operation::emit_json(&serde_json::Value::Array(items)).map(|()| ExitCode::SUCCESS);
+        return operation::emit_structured(&serde_json::Value::Array(items))
+            .map(|()| ExitCode::SUCCESS);
     }
     for (src, ms) in groups {
         let c = ms.len().to_string();

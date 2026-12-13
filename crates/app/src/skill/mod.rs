@@ -174,6 +174,7 @@ pub(crate) fn run(c: Option<&SkillCommand>, ctx: Context<'_>) -> Io {
     let Some(inner) = c else {
         return match read_skills(&ObjectArgs::default(), false, None, ctx) {
             Ok(code) => code,
+            Err(e) if cli::output_format() != operation::OutputFormat::Text => stop(&e),
             Err(e) => dispatch::print(&tf1("cap_skills.source_unverified", "err", &e))
                 .map(|()| ExitCode::SUCCESS),
         };
@@ -490,14 +491,14 @@ fn view_inventory(
             .filter(|e| e.name == row.name && *e != *row)
             .collect();
         let inv = invocation::lines(row, home);
-        if cli::output_format() == operation::OutputFormat::Json {
+        if cli::output_format() != operation::OutputFormat::Text {
             let sm: Vec<_> = same.iter().map(|o| o.line()).collect();
             let doc = serde_json::json!({
                 "name": row.name, "manager": row.manager, "mode": row.mode(),
                 "source": row.source, "version": row.version, "path": disp(&row.path),
                 "scope": disp(&row.root), "same_name": sm, "hosts": inv
             });
-            return operation::emit_json(&doc).map(|()| ExitCode::SUCCESS);
+            return operation::emit_structured(&doc).map(|()| ExitCode::SUCCESS);
         }
         let cat = catalog::builtin().map_err(io::Error::other)?;
         dispatch::print(&row.line())?;
@@ -513,7 +514,7 @@ fn view_inventory(
         cli::output_format().emit_keys(&col_keys, &cells)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if !(show && cli::output_format() == operation::OutputFormat::Json) {
+    if !(show && cli::output_format() != operation::OutputFormat::Text) {
         rows.iter().try_for_each(|r| dispatch::print(&r.line()))?;
         if rows.is_empty() {
             dispatch::print(t("skill.empty_local"))?;

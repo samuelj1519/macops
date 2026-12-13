@@ -86,7 +86,7 @@ pub(super) fn read_packs(tgt: &ObjectArgs, show: bool, ctx: Context<'_>) -> Res<
             return Ok(ExitCode::SUCCESS);
         }
         if groups.is_empty() {
-            if cli::output_format() == operation::OutputFormat::Json {
+            if cli::output_format() != operation::OutputFormat::Text {
                 return stop_code(4, t("cap_skills.empty_packs"));
             }
             if !tty() {
@@ -95,9 +95,9 @@ pub(super) fn read_packs(tgt: &ObjectArgs, show: bool, ctx: Context<'_>) -> Res<
             dispatch::print(t("cap_skills.empty_packs"))?;
             return Ok(ExitCode::from(u8::from(show)));
         }
-        if show && cli::output_format() == operation::OutputFormat::Json {
+        if show && cli::output_format() != operation::OutputFormat::Text {
             let doc = serde_json::Value::Array(groups.iter().map(Pack::details).collect());
-            return operation::emit_json(&doc).map(|()| ExitCode::SUCCESS);
+            return operation::emit_structured(&doc).map(|()| ExitCode::SUCCESS);
         }
         for Pack {
             source: s,

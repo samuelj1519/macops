@@ -184,7 +184,7 @@ pub(super) fn run(fix: bool, preview: bool, ctx: Context<'_>) -> Res<Io> {
 }
 fn run_fix(items: &[Entry], unv: &[(PathBuf, String)], cz_err: Option<&str>, pv: bool) -> Io {
     let preview = cli::preview_only(pv);
-    let is_json = cli::output_format() == operation::OutputFormat::Json;
+    let structured_pv = preview && cli::output_format() != operation::OutputFormat::Text;
     warn_unverified(unv)?;
     if let Some(err) = cz_err {
         operation::error(&tf1("cap_skills.doctor.err_chezmoi_unverified", "err", err))?;
@@ -196,7 +196,7 @@ fn run_fix(items: &[Entry], unv: &[(PathBuf, String)], cz_err: Option<&str>, pv:
         if e.managed == Managed::Chezmoi {
             operation::warning(&tf1("cap_skills.doctor.skip_managed", "path", &a))?;
         } else {
-            if !is_json {
+            if !structured_pv {
                 let b = disp(&e.target);
                 let m = tf2("cap_skills.doctor.preview_remove", "path", &a, "target", &b);
                 dispatch::print(&m)?;
@@ -205,7 +205,7 @@ fn run_fix(items: &[Entry], unv: &[(PathBuf, String)], cz_err: Option<&str>, pv:
         }
     }
     if preview || removable.is_empty() {
-        if preview && is_json {
+        if structured_pv {
             let rem: Vec<_> = removable
                 .iter()
                 .map(|e| serde_json::json!({"path":disp(&e.path),"target":disp(&e.target)}))
@@ -215,7 +215,7 @@ fn run_fix(items: &[Entry], unv: &[(PathBuf, String)], cz_err: Option<&str>, pv:
                 .map(|(p, e)| serde_json::json!({"path":disp(p),"error":e}))
                 .collect();
             let doc = serde_json::json!({"action":"skill_doctor_fix","preview":true,"removable":rem,"unverified":us});
-            operation::emit_json(&doc)?;
+            operation::emit_structured(&doc)?;
         } else if items.is_empty() && unv.is_empty() {
             dispatch::print(t("cap_skills.doctor.clean"))?;
         }

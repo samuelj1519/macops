@@ -541,3 +541,203 @@ fn prop_lang_only_updates_the_requested_top_level_value() {
         },
     );
 }
+
+#[test]
+fn s6_pack_native_missing_subcommand_exits_2_across_formats_while_help_exits_0() {
+    let env = TestEnv::new("s6-pack-native-exit2");
+    for args in [
+        &["pack", "native"][..],
+        &["pack", "native", "--json"][..],
+        &["pack", "native", "--format", "tsv"][..],
+        &["--lang", "zh", "pack", "native"][..],
+    ] {
+        let out = env.run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} must exit 2:\n{}",
+            text(&out)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} must keep stdout empty:\n{}",
+            text(&out)
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "{args:?} must print usage/error to stderr"
+        );
+    }
+    for help_args in [
+        &["pack", "native", "--help"][..],
+        &["--help"][..],
+        &["--lang", "zh", "--help"][..],
+    ] {
+        let out = env.run(help_args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{help_args:?} must exit 0:\n{}",
+            text(&out)
+        );
+        assert!(!out.stdout.is_empty(), "{help_args:?} must print help");
+    }
+}
+
+fn parse_tsv_kv(raw: &str) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let mut lines = raw.lines();
+    assert_eq!(
+        lines.next(),
+        Some("Field\tValue"),
+        "expected Field\\tValue header:\n{raw}"
+    );
+    let mut map = std::collections::BTreeMap::new();
+    for line in lines {
+        let parts: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            parts.len(),
+            2,
+            "TSV kv row must have exactly 2 columns: {line:?}"
+        );
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(parts[1]);
+        assert!(
+            parsed.is_ok(),
+            "invalid JSON cell {:?}: {parsed:?}",
+            parts[1]
+        );
+        if let Ok(val) = parsed {
+            map.insert(parts[0].to_owned(), val);
+        }
+    }
+    map
+}
+
+#[test]
+fn s6_bare_skill_matches_skill_ls_and_lang_tsv_contracts() {
+    let env = TestEnv::new("s6-bare-skill-lang");
+    let cfg = env.root.join("xdg/config/macops/config.toml");
+
+    // 1. Bare `skill` in JSON/TSV mode matches `skill ls` on invalid --project-dir (empty stdout, non-zero exit)
+    for args in [
+        &["--project-dir", "/nonexistent-s6-dir", "skill", "--json"][..],
+        &[
+            "--project-dir",
+            "/nonexistent-s6-dir",
+            "skill",
+            "ls",
+            "--json",
+        ][..],
+        &[
+            "--project-dir",
+            "/nonexistent-s6-dir",
+            "skill",
+            "--format",
+            "tsv",
+        ][..],
+        &[
+            "--project-dir",
+            "/nonexistent-s6-dir",
+            "skill",
+            "ls",
+            "--format",
+            "tsv",
+        ][..],
+    ] {
+        let out = env.run(args);
+        assert!(!out.status.success(), "{args:?} must fail:\n{}", text(&out));
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} stdout must be empty:\n{}",
+            text(&out)
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "{args:?} must report error on stderr"
+        );
+    }
+
+    // 2. Read-only `lang` never creates config file; TSV stays headerless 3 cols; preview uses Field/Value
+    let lang_tsv = env.run(&["lang", "--format", "tsv"]);
+    assert!(
+        lang_tsv.status.success() && !cfg.exists(),
+        "{}",
+        text(&lang_tsv)
+    );
+    let lang_raw = stdout(&lang_tsv);
+    let lang_cols: Vec<&str> = lang_raw.trim_end().split('\t').collect();
+    assert_eq!(lang_cols.len(), 3, "{lang_raw}");
+    assert_eq!((lang_cols[0], lang_cols[1]), ("en", "default"));
+
+    let lang_prev = env.run(&["lang", "zh", "--preview", "--format", "tsv"]);
+    assert!(
+        lang_prev.status.success() && !cfg.exists(),
+        "{}",
+        text(&lang_prev)
+    );
+    let kv = parse_tsv_kv(&stdout(&lang_prev));
+    assert_eq!(kv.get("action"), Some(&serde_json::json!("lang_set")));
+    assert_eq!(kv.get("lang"), Some(&serde_json::json!("zh-CN")));
+    assert_eq!(kv.get("preview"), Some(&serde_json::json!(true)));
+
+    // 3. `lang zh --format tsv` WITHOUT `--preview` still writes config; precedence flag > env > config
+    let lang_set = env.run(&["lang", "zh", "--format", "tsv"]);
+    assert!(
+        lang_set.status.success() && cfg.is_file(),
+        "{}",
+        text(&lang_set)
+    );
+    assert!(stdout(&env.run(&["lang", "--format", "tsv"])).starts_with("zh-CN\tconfig\t"));
+    let env_over = env
+        .mo()
+        .env("MO_LANG", "en")
+        .args(["lang", "--format", "tsv"])
+        .output()
+        .unwrap();
+    assert!(stdout(&env_over).starts_with("en\tenv\t"));
+    let flag_over = env
+        .mo()
+        .env("MO_LANG", "en")
+        .args(["--lang", "zh", "lang", "--format", "tsv"])
+        .output()
+        .unwrap();
+    assert!(stdout(&flag_over).starts_with("zh-CN\tflag\t"));
+}
+
+#[test]
+fn s6_skill_and_pack_tsv_detail_and_preview_contracts() {
+    let env = TestEnv::new("s6-skill-pack-tsv");
+
+    let doc_prev = env.run(&["skill", "doctor", "--fix", "--preview", "--format", "tsv"]);
+    assert!(doc_prev.status.success(), "{}", text(&doc_prev));
+    let dkv = parse_tsv_kv(&stdout(&doc_prev));
+    assert_eq!(
+        dkv.get("action"),
+        Some(&serde_json::json!("skill_doctor_fix"))
+    );
+    assert_eq!(dkv.get("preview"), Some(&serde_json::json!(true)));
+
+    env.write(
+        "home/.agents/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: demo skill\n---\nbody\n",
+    );
+    env.write(
+        "xdg/state/skills/.skill-lock.json",
+        r#"{"version":3,"skills":{"demo":{"source":"owner/demo-pack","sourceType":"github","skillPath":"skills/demo/SKILL.md"}}}"#,
+    );
+    let skill_show = env.run(&["skill", "show", "demo", "--format", "tsv"]);
+    assert!(skill_show.status.success(), "{}", text(&skill_show));
+    let skv = parse_tsv_kv(&stdout(&skill_show));
+    assert_eq!(skv.get("name"), Some(&serde_json::json!("demo")));
+    assert_eq!(skv.get("manager"), Some(&serde_json::json!("skills")));
+
+    let pack_show = env.run(&["pack", "show", "owner/demo-pack", "--format", "tsv"]);
+    assert!(pack_show.status.success(), "{}", text(&pack_show));
+    let pkv = parse_tsv_kv(&stdout(&pack_show));
+    assert!(
+        pkv.get("result")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.len() == 1),
+        "pack show array must be emitted under `result` row:\n{}",
+        stdout(&pack_show)
+    );
+}

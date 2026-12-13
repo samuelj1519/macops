@@ -133,15 +133,6 @@ fn lookup(key: &str, lang: Lang) -> Option<&'static str> {
 pub(crate) fn t_en(key: &'static str) -> &'static str {
     lookup(key, Lang::En).unwrap_or(key)
 }
-pub(crate) fn canonical_label(val: &str) -> &str {
-    if !is_zh() {
-        return val;
-    }
-    CATALOG
-        .iter()
-        .find(|(_, [_, zh])| *zh == val)
-        .map_or(val, |(_, [en, _])| en)
-}
 pub(crate) fn t(key: &'static str) -> &'static str {
     t_dyn(key).unwrap_or(key)
 }
@@ -298,9 +289,9 @@ fn set_config(raw: &str, preview: bool) -> io::Result<ExitCode> {
     };
     let disp = output::sanitize(&crate::util::disp(&path), false);
     if crate::cli::preview_only(preview) {
-        if output_format() == OutputFormat::Json {
+        if output_format() != OutputFormat::Text {
             let doc = json!({"action": "lang_set", "preview": true, "path": disp, "lang": lang.code(), "content": content});
-            return op::emit_json(&doc).map(|()| ExitCode::SUCCESS);
+            return op::emit_structured(&doc).map(|()| ExitCode::SUCCESS);
         }
         let msg = tf("lang.preview", &[("path", &disp), ("lang", lang.code())]);
         writeln!(io::stdout(), "{msg}")?;

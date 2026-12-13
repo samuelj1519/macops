@@ -17,11 +17,17 @@ pub(crate) fn parse() -> Result<Cli, ExitCode> {
             let _ = err.print();
             Err(ExitCode::SUCCESS)
         }
-        ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+        ErrorKind::DisplayHelp => {
             if let Err(h) = stamped().try_get_matches() {
                 let _ = h.print();
             }
             Err(ExitCode::SUCCESS)
+        }
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            if let Err(h) = stamped().try_get_matches() {
+                let _ = write!(io::stderr(), "{h}");
+            }
+            Err(ExitCode::from(2))
         }
         _ => {
             let (raw_map, raw) = (t("help.clap_errors"), err.to_string());

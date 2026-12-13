@@ -456,7 +456,7 @@ fn render(id: Option<&str>, scope: Option<&str>, columns: Columns) -> Io {
         Err(r) => return stop(&format!("{mkt_title} · {r}")),
     };
     let format = cli::output_format();
-    if id.is_some() && format == operation::OutputFormat::Json {
+    if id.is_some() && format != operation::OutputFormat::Text {
         let [row] = rows.as_slice() else {
             return stop(t("codex_plugin.err.expect_unique_id"));
         };
@@ -466,7 +466,7 @@ fn render(id: Option<&str>, scope: Option<&str>, columns: Columns) -> Io {
             "state":p.state(), "market":row.market.name, "market_root":market::root_of(&row.market),
             "source":disp(&p.source), "cache":disp(&cache_path(&cx, &row.market.name, &p.id))
         });
-        return operation::emit_json(&doc).map(|()| ExitCode::SUCCESS);
+        return operation::emit_structured(&doc).map(|()| ExitCode::SUCCESS);
     }
     if id.is_none() && format != operation::OutputFormat::Text {
         if columns == Columns::WithHost {

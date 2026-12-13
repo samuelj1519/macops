@@ -393,7 +393,7 @@ fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
         String::new()
     };
     let k = &e.key;
-    if cli::output_format() == operation::OutputFormat::Json {
+    if cli::output_format() != operation::OutputFormat::Text {
         let acts: Vec<_> = actions_for(e).into_iter().map(|v| v.info().0).collect();
         let kind = ["file", "dir"][usize::from(e.kind == Kind::Dir)];
         let doc = serde_json::json!({
@@ -401,7 +401,7 @@ fn render_detail(ses: &Session, e: &Entry) -> Result<(), AdapterError> {
             "path": e.display, "kind": kind, "managed": e.managed,
             "diff_state": e.diff.code(), "diff": diff, "actions": acts,
         });
-        return operation::emit_json(&doc).map_err(|x| AdapterError::Text(x.to_string()));
+        return operation::emit_structured(&doc).map_err(|x| AdapterError::Text(x.to_string()));
     }
     let obj = format!("{k} · {}", e.display);
     let mut ls = vec![

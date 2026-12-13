@@ -131,7 +131,7 @@ impl Tool<'_> {
         [self.entry.name.into(), version, status.into(), source]
     }
     fn print(&self) -> io::Result<()> {
-        if cli::output_format() == op::OutputFormat::Json {
+        if cli::output_format() != op::OutputFormat::Text {
             let [agent, version, status, source] = self.cells();
             let installs: Vec<_> = self
                 .installs
@@ -142,7 +142,7 @@ impl Tool<'_> {
                     })
                 })
                 .collect();
-            return op::emit_json(&serde_json::json!({
+            return op::emit_structured(&serde_json::json!({
                 "agent":agent,"id":self.entry.id,"executable":self.entry.executable,
                 "version":version,"status":status,"source":source,
                 "launcher":self.launcher.as_deref().map(util::disp),"installs":installs,
