@@ -8,7 +8,7 @@ This directory maintains the current product specification, architecture boundar
 
 - Installation and everyday usage: see root [README.md](../README.md).
 - Read-only inspection and recommendation workflow for AI agents: see the [mo Agent Skill](../skills/mo/SKILL.md) and [Command Reference](../skills/mo/references/commands.md).
-- Current baseline, settled decisions, and anti-bloat budget: see the [Implementation Plan](development/native-first-rebuild-plan.md).
+- Current baseline, settled decisions, and known limits: see the [Implementation Plan](development/native-first-rebuild-plan.md).
 
 ## Product & Design
 
@@ -22,7 +22,7 @@ This directory maintains the current product specification, architecture boundar
 
 ## Development & Verification
 
-- [Implementation Plan](development/native-first-rebuild-plan.md): v0.1.0 baseline, settled decisions, phase completion record, anti-bloat budget, and known limits.
+- [Implementation Plan](development/native-first-rebuild-plan.md): v0.1.0 baseline, settled decisions, phase completion record, and known limits.
 - [Verification & Acceptance](development/verification.md): Review roles, Cargo check gates, 12 safety redline contracts, and real-host acceptance scenarios.
 - [Invariants & Property Tests](development/invariants-and-proofs.md): Model freeze and drift lessons, pure-logic proofs, and historical bug-to-test mapping.
 - [Native Tools Reference](development/native-tools.md): Direct metadata locations, write commands, and readback paths for each native tool.

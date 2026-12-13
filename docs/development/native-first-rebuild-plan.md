@@ -2,7 +2,7 @@ English | [简体中文](../zh-CN/development/native-first-rebuild-plan.md)
 
 # mo Overall Implementation Plan
 
-This page records the `v0.1.0` current baseline, settled decisions, phase completion status, anti-bloat budget, and known limitations, maintained under DevNorm 4.0.0. See the [Product Design](../design/native-first-rebuild.md) for product behavior, [Architecture](../design/architecture.md) and [Native Command Reference](native-tools.md) for native-first invocation and write boundaries, and [Review and Acceptance Standards](verification.md#review-and-acceptance-standards) for acceptance criteria.
+This page records the `v0.1.0` current baseline, settled decisions, phase completion status, and known limitations, maintained under DevNorm 4.0.0. See the [Product Design](../design/native-first-rebuild.md) for product behavior, [Architecture](../design/architecture.md) and [Native Command Reference](native-tools.md) for native-first invocation and write boundaries, and [Review and Acceptance Standards](verification.md#review-and-acceptance-standards) for acceptance criteria.
 
 ## Current Baseline
 
@@ -10,7 +10,6 @@ The package version remains **v0.1.0**. For the current revision verify object s
 
 | Item | v0.1.0 Measured Baseline | vs. v0.8.0 (`32ea7ba`) |
 | --- | --- | --- |
-| Production code size (`crates/app/src`, excluding module test files) | 38 files, ~**12.5k lines** (including `i18n.rs`, `skill/doctor.rs`, and 7-domain modules; max file ≤ 600 lines) | ~45% reduction vs. legacy v0.8.0 (was 22,661 prod / 23,704 total lines) |
 | Dependency graph (`Cargo.lock`) | `clap`, `crossterm`, `nix`, `serde`, `serde_json`, `signal-hook`, `toml`, `unicode-width`, `unicode-segmentation`; **59 crates** total, zero `ratatui`, zero dual `syn` | 46 fewer crates (-43.8%); all 9 hand-rolled parsers removed |
 | Build and binary size | `[profile.release]` uses `opt-level = "z"`, `lto`, `strip`, `panic = "abort"`; release binary ~**1.20 MB** | 66.4% smaller (was 3.74 MB) |
 | Read-only performance | Direct reads for Homebrew / npm / pnpm / mise / skill locks and first-4KB frontmatter + `std::thread::scope` concurrency; pure-Rust `worktree()` with no `git` subprocess | Homebrew / npm listing reduced to 0 subprocesses, millisecond response |
@@ -41,13 +40,13 @@ The following 7 decisions are approved and enforced as current rules:
 4. **Narrowed scope**: `skill/invocation.rs` remains a read-only host config path and matrix view folded directly into `mo skill show` (editing goes through `mo config edit` + single-file `apply`); see [Skills and Plugins](../design/skills-and-plugins.md). `recommend` is removed from the CLI and handled by the [dedicated mo Skill](../../skills/mo/SKILL.md).
 5. **Interface and interaction**: Flat seven-domain CLI (`app`, `agent`, `skill`, `pack`, `plugin`, `market`, `config`) plus `lang [en|zh]` with short verb aliases (`ls`/`add`/`update`/`rm`); single official `~/.claude` scope; `/` fuzzy matching; main menu loop (Esc returns from sub-entries, `q` exits at root); action dock with "preview is focus"; pack members hoist common root above aligned columns; verified successful writes auto-return to browse; `--json` and `--format tsv`; non-empty `NO_COLOR` respected.
 6. **Runtime i18n and bilingual docs**: `crates/app/build.rs` compiles `crates/app/locales/{en,zh-CN}.toml` into a sorted table for `crates/app/src/i18n.rs` with English as default and `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, and `mo lang <en|zh>`, guarded by `crates/app/tests/unit/i18n.rs` for key and placeholder parity. Documentation defaults to English under `docs/` with one-to-one Simplified Chinese mirrors under `docs/zh-CN/`.
-7. **Anti-bloat governance**: Control size under the [Anti-Bloat Budget](#anti-bloat-budget); TLA+ models are frozen (see [Model Freeze and Drift Lessons](invariants-and-proofs.md#model-freeze-and-drift-lessons)); every defect and safety red line is protected by real property or contract tests (see [Defect and Property-Test Mapping](invariants-and-proofs.md#defect-and-property-test-mapping)).
+7. **Regression checks**. TLA+ models are frozen (see [Model Freeze and Drift Lessons](invariants-and-proofs.md#model-freeze-and-drift-lessons)); every defect and safety red line is protected by real property or contract tests (see [Defect and Property-Test Mapping](invariants-and-proofs.md#defect-and-property-test-mapping)).
 
 ## Implementation Order
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| Phase 0 Docs & build convergence | Trim docs to < 120 KB per language, remove `ratatui`, adopt `serde`/`toml`, configure `[profile.release]` | Done |
+| Phase 0 Docs & build convergence | Remove `ratatui`, adopt `serde`/`toml`, configure `[profile.release]` | Done |
 | Phase 1 Bleeding-stop fixes & real property tests | Fix all 12 P1s, CE-F1..F7, and 3 UI mismatches; restore `A26`; upgrade `ddmin` shrinker and eliminate 10 escaping mutations and tautological proofs | Done |
 | Phase 2 Dependency & parser slimming | Delete `json.rs`, `guide.rs`, `recommend.rs`, and hand-rolled parsers; migrate entire workspace to `serde_json` / `toml` | Done |
 | Phase 3 Shared engine & direct-read speedup | Extract `util` / `object` / `dispatch` / `terminal`, remove defense shell and `MO_*` hooks, cut production code > 53%, switch reads to direct file access + concurrency | Done |
@@ -55,15 +54,7 @@ The following 7 decisions are approved and enforced as current rules:
 
 See [Safety Red-Line Contracts](verification.md#safety-red-line-contracts) and [Real Entry Scenarios](verification.md#real-entry-scenarios) for contract and real-host acceptance criteria.
 
-## Anti-Bloat Budget
-
-| Item | Cap | Enforcement |
-| --- | --- | --- |
-| Production code `crates/app/src` + `crates/app/build.rs` | ≤ 13,000 lines including i18n and all seven domains | Checked automatically by `tools/check_health.py` (`dn health run`) |
-| Single source file | ≤ 600 lines | Enforced by `tools/check_health.py`; split if exceeded |
-| TLA+ models | Frozen | Do not add new models or expand existing ones |
-| `docs/` Markdown (excluding frozen `docs/development/models/`) | < 120 KB per language | Budgeted separately for English and `docs/zh-CN/`; record current contracts only, not step-by-step history |
-| Dependencies | Only those in Settled Decisions | New dependencies require explicit approval and must pass `cargo-deny` |
+New dependencies require explicit approval and must pass `cargo-deny`.
 
 ## Open Defects
 

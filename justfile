@@ -16,7 +16,7 @@ test:
     cargo test --workspace --all-targets --all-features --locked
     cargo test --workspace --doc --all-features --locked
 
-# Check architecture boundaries, LOC budgets, and locale hygiene.
+# Check architecture boundaries, and locale hygiene.
 health:
     python3 -B tools/check_health.py
 

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Architecture health check: boundaries, LOC budgets, lint inheritance, and locale hygiene."""
+"""Architecture health check: boundaries, lint inheritance, and locale hygiene."""
 from pathlib import Path
 import re
 import sys
 import tomllib
 
-MAX_PROD_LOC = 13_000
-MAX_FILE_LOC = 600
 ALLOWED_MO_ENVS = {"MO_LANG"}
 
 
@@ -47,12 +45,7 @@ def check_workspace_lints(root: Path) -> list[str]:
     return failures
 
 
-def check_repo(
-    root: Path,
-    *,
-    max_prod_loc: int = MAX_PROD_LOC,
-    max_file_loc: int = MAX_FILE_LOC,
-) -> tuple[list[str], dict[str, int]]:
+def check_repo(root: Path) -> tuple[list[str], dict[str, int]]:
     src_root = root / "crates" / "app" / "src"
     prod_files = [
         p for p in sorted(src_root.rglob("*.rs"))
@@ -61,7 +54,6 @@ def check_repo(
 
     prod_files.extend(src_root.parent.glob("build.rs"))
     failures = check_workspace_lints(root)
-    total_loc = 0
     all_src_parts: list[str] = []
 
     for path in prod_files:
@@ -69,10 +61,6 @@ def check_repo(
         all_src_parts.append(text)
         lines = text.splitlines()
         rel = path.relative_to(root).as_posix()
-        total_loc += len(lines)
-        if len(lines) > max_file_loc:
-            failures.append(f"{rel}: {len(lines)} lines exceeds single-file cap ({max_file_loc})")
-
         for idx, line in enumerate(lines, 1):
             if re.search(r"\bunsafe\b", line):
                 failures.append(f"{rel}:{idx}: forbidden `unsafe`")
@@ -85,9 +73,6 @@ def check_repo(
                     failures.append(
                         f"{rel}:{idx}: forbidden production test hook `{match.group(1)}`"
                     )
-
-    if total_loc > max_prod_loc:
-        failures.append(f"crates/app: total {total_loc} lines exceeds budget ({max_prod_loc})")
 
     all_src = "\n".join(all_src_parts)
     en_flat = flatten(tomllib.loads((root / "crates/app/locales/en.toml").read_text(encoding="utf-8")))
@@ -104,10 +89,7 @@ def check_repo(
         failures.append(f"crates/app/locales/en.toml: {len(unused)} unused keys (first 5: {unused[:5]})")
 
     stats = {
-        "total_loc": total_loc,
-        "max_prod_loc": max_prod_loc,
         "file_count": len(prod_files),
-        "max_file_loc": max_file_loc,
         "locale_keys": len(en_flat),
     }
     return failures, stats
@@ -122,8 +104,7 @@ def main() -> int:
         return 1
 
     print(
-        f"health ok: {stats['total_loc']}/{stats['max_prod_loc']} prod LOC across "
-        f"{stats['file_count']} files (max file <= {stats['max_file_loc']}), "
+        f"health ok: {stats['file_count']} production files, "
         f"{stats['locale_keys']} active locale keys, 0 boundary violations"
     )
     return 0

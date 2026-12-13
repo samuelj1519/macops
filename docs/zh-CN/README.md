@@ -8,7 +8,7 @@
 
 - 首次了解安装与日常用法：先读仓库根目录 [README.zh-CN.md](../../README.zh-CN.md)。
 - 为 AI Agent 提供只读查询与建议指引：见 [mo 专用 Skill](../../skills/mo/SKILL.md) 与 [命令参考](../../skills/mo/references/commands.md)。
-- 查看当前版本规模、已定规则与防膨胀预算：见 [当前基线](development/native-first-rebuild-plan.md#当前基线)。
+- 查看当前基线、已定规则与已知限制：见 [当前基线](development/native-first-rebuild-plan.md#当前基线)。
 
 ## 产品与设计
 
@@ -22,7 +22,7 @@
 
 ## 开发与验证
 
-- [实施计划](development/native-first-rebuild-plan.md)：v0.1.0 基线、已定决定、阶段完成记录、防膨胀预算与已知限制。
+- [实施计划](development/native-first-rebuild-plan.md)：v0.1.0 基线、已定决定、阶段完成记录与已知限制。
 - [复核与验收](development/verification.md#开发复核与验收标准)：角色分工、Cargo 检查门禁、12 条安全红线契约和真实宿主场景。
 - [不变量与属性测试](development/invariants-and-proofs.md)：模型冻结与漂移教训、纯逻辑证明和历史缺陷到测试的映射。
 - [原生命令参考](development/native-tools.md)：各原生工具的直读元数据位置、写命令和读回方式。

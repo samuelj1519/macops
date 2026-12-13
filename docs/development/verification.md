@@ -20,7 +20,6 @@ Every increment corresponds to a task in the [Implementation Order](native-first
 - Use the actual compiled binary, isolated source and build directories and synthetic inputs. Record unstarted cases as `not_run` and keep the exit status of a failed preflight. When a write outcome is unknown, check the original key without replaying the write.
 - **Reuse**: Before reusing prior results, confirm the artifacts remain readable and that call paths, data, rules, tools, and baseline are unaffected by the change. Run a comparison when impact is uncertain. For previously failed combinations, diagnose and change the failure condition before re-running.
 - **Quality gates**: No arbitrary line-coverage percentage gate; primary gates are contract tests, real-RNG shrinking property tests, exhaustive state models, i18n guards (`crates/app/tests/unit/i18n.rs`), and strict Clippy (including `unsafe_code = "forbid"` and `unwrap_used`/`expect_used`/`panic = "deny"`).
-- **Scale**: Check production code lines, single-file length, and bilingual documentation size (`< 120 KB` per language, excluding frozen `docs/development/models/`) against the [Anti-Bloat Budget](native-first-rebuild-plan.md#anti-bloat-budget).
 
 ## Unified Check Entrypoint
 
@@ -30,7 +29,7 @@ The repository uses [`justfile`](../../justfile) as the shared entrypoint for de
 | --- | --- |
 | `just check` | Fast inner loop: formatting check and strict Clippy (`--all-targets --all-features --locked -- -D warnings`). |
 | `just test` | All-target fast tests (unit, property, formal invariants, `i18n.rs` catalog guards, and business contracts) plus doc tests. |
-| `just health` | Architecture boundaries, LOC budgets, workspace lint inheritance, and locale reachability (`tools/check_health.py`). |
+| `just health` | Architecture boundaries, workspace lint inheritance, and locale reachability (`tools/check_health.py`). |
 | `just public-source` | Public-source sanitization and sensitive-file checks, plus `tools/tests/` script tests (including `test_docs.py` for Markdown relative links and bilingual mirror parity). |
 | `just ci` | Full local gate matching GitHub Actions `checks` (`check` + `test` + `health` + `public-source`). |
 | `just deny` | Audit dependencies for advisories, bans, license allowlists, and sources via `cargo-deny`. |

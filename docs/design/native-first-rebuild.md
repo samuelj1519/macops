@@ -60,6 +60,5 @@ After an interrupted execution, the next command operates normally on its own ta
 - Terminal agents are installed once through mise; Claude Code uses its single official `~/.claude` scope (see [Claude Code Scope](claude-code-instances.md)).
 - When a native tool lacks a capability, the UI exposes only what it actually supports (for example, viewing config or opening the `chezmoi` editor).
 - Before implementing any action, verify the native command's arguments, scope, and behavior locally; record version-specific facts in [Native Tools Reference](../development/native-tools.md).
-- Keep codebase size within the anti-bloat budget in the [Implementation Plan](../development/native-first-rebuild-plan.md).
 
 [Interaction & CLI](interaction.md) · [Terminal UI](terminal-ui.md) · [Architecture](architecture.md) · [Skills & Plugins](skills-and-plugins.md) · [Implementation Plan](../development/native-first-rebuild-plan.md)

@@ -20,7 +20,6 @@
 - 用独立源码和构建目录、合成夹具验证实际产物。未启动记 `not_run`，环境预检失败保留实际退出码。写入结果未知时只查询原键，不重放写入。
 - **复用**：复用旧结果前，核对原件可读、调用路径、数据、规则、工具和基线未受本次变化影响。影响无法判断时补做对照。已失败的组合先查明原因并改变失败条件，再重跑。
 - **质量防线**：不设硬数值覆盖率门槛，以契约测试、真实随机收缩属性测试、穷举状态模型、国际化守卫（`crates/app/tests/unit/i18n.rs`）与严格 Clippy（含 `unsafe_code = "forbid"`、`unwrap_used`/`expect_used`/`panic = "deny"`）作为主要门禁。
-- **规模**：生产代码、单文件行数与双语文档（每种语言 < 120 KB，不含冻结的 `docs/development/models/`）按[防膨胀预算](native-first-rebuild-plan.md#防膨胀预算)检查。
 
 ## 统一检查入口
 
@@ -30,7 +29,7 @@
 | --- | --- |
 | `just check` | 快速内循环：格式检查与严格 Clippy（`--all-targets --all-features --locked -- -D warnings`）。 |
 | `just test` | 全目标快速测试（单元、属性、形式化不变量、`i18n.rs` 双语语料守卫和业务契约）与文档测试。 |
-| `just health` | 架构边界、代码行数预算、workspace lint 继承与双语词表可达性检查（`tools/check_health.py`）。 |
+| `just health` | 架构边界、workspace lint 继承与双语词表可达性检查（`tools/check_health.py`）。 |
 | `just public-source` | 公开源码脱敏与敏感文件检查，以及 `tools/tests/` 工具脚本测试（含 `test_docs.py` Markdown 相对链接与双语镜像校验）。 |
 | `just ci` | 与 GitHub Actions `checks` 对齐的完整本地门禁（`check` + `test` + `health` + `public-source`）。 |
 | `just deny` | 使用 `cargo-deny` 审计依赖安全通告、禁止项、许可证白名单与来源。 |

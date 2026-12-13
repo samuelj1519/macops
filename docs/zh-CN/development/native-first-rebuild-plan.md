@@ -2,7 +2,7 @@
 
 # mo 整体实施计划
 
-本页记录 `v0.1.0` 当前基线、已定决定、阶段完成情况、防膨胀预算与已知限制，按 DevNorm 4.0.0 维护。产品行为见[产品方案](../design/native-first-rebuild.md)，原生调用与写入边界见[原生工具优先](../design/architecture.md#原生工具优先)和[原生命令参考](native-tools.md)，验收口径见[复核与验收标准](verification.md#开发复核与验收标准)。
+本页记录 `v0.1.0` 当前基线、已定决定、阶段完成情况与已知限制，按 DevNorm 4.0.0 维护。产品行为见[产品方案](../design/native-first-rebuild.md)，原生调用与写入边界见[原生工具优先](../design/architecture.md#原生工具优先)和[原生命令参考](native-tools.md)，验收口径见[复核与验收标准](verification.md#开发复核与验收标准)。
 
 ## 当前基线
 
@@ -10,7 +10,6 @@
 
 | 项目 | v0.1.0 实测基线 | 相对 v0.8.0（`32ea7ba`） |
 | --- | --- | --- |
-| 生产代码规模（`crates/app/src`，不含模块测试文件） | 38 个文件，约 **12.5k 行**（含 `i18n.rs`、`skill/doctor.rs` 与 7 领域模块；单文件全部 ≤ 600 行） | 相对 v0.8.0 删减约 45%（原 22,661 生产行 / 23,704 总行） |
 | 依赖图（`Cargo.lock`） | `clap`、`crossterm`、`nix`、`serde`、`serde_json`、`signal-hook`、`toml`、`unicode-width`、`unicode-segmentation`；共 **59 个 crate**，零 `ratatui`、零双 `syn` | 减少 46 个 crate（-43.8%），移除全部 9 套手写解析器 |
 | 构建与体积 | `[profile.release]` 启用 `opt-level = "z"`、`lto`、`strip`、`panic = "abort"`；release 二进制约 **1.20 MB** | 体积缩减 66.4%（原 3.74 MB） |
 | 只读性能 | Homebrew / npm / pnpm / mise / 技能锁与前 4KB frontmatter 直读 + `std::thread::scope` 并发；纯 Rust `worktree()` 无 `git` 子进程 | Homebrew / npm 列表降至 0 子进程、毫秒级响应 |
@@ -41,13 +40,13 @@
 4. **范围收窄**：`skill/invocation.rs` 保持纯只读宿主配置路径与矩阵展示并合入 `mo skill show`（编辑走 `mo config edit` + 单文件 `apply`），见[宿主技能配置路径](../design/skills-and-plugins.md#宿主技能配置路径)；CLI 移除 `recommend`，由 [mo 专用 Skill](../../../skills/mo/SKILL.md) 承担。
 5. **界面与交互**：扁平七领域 CLI（`app`、`agent`、`skill`、`pack`、`plugin`、`market`、`config`）加 `lang [en|zh]`，支持高频短别名（`ls`/`add`/`update`/`rm`）；仅管理单一官方 `~/.claude`；`/` 模糊匹配；主菜单循环（子入口 Esc 返回，根层 `q` 退出）；动作坞「预览即焦点」；能力包成员顶部提炼根目录 + 下方列对齐；写成功且已核验自动返回浏览；`--json` 与 `--format tsv`；`NO_COLOR` 非空生效。
 6. **运行时国际化与双语文档**：`crates/app/build.rs` 将 `crates/app/locales/{en,zh-CN}.toml` 编译为有序词表，运行时由 `crates/app/src/i18n.rs` 查找，默认英文，支持通过 `--lang`、`MO_LANG`、`~/.config/macops/config.toml` 及 `mo lang <en|zh>` 切换 `zh-CN`，由 `crates/app/tests/unit/i18n.rs` 保证双语键集合与占位符严格一致。文档默认提供英文版并在 `docs/zh-CN/` 维护一一对应的简体中文镜像。
-7. **防膨胀治理**：按[防膨胀预算](#防膨胀预算)控制规模；TLA+ 模型冻结，教训见[模型冻结与漂移教训](invariants-and-proofs.md#模型冻结与漂移教训)；每个缺陷与安全红线由真属性测试或契约测试保护，见[缺陷与属性测试映射](invariants-and-proofs.md#缺陷与属性测试映射)。
+7. **回归保护**。TLA+ 模型冻结，教训见[模型冻结与漂移教训](invariants-and-proofs.md#模型冻结与漂移教训)；每个缺陷与安全红线由真属性测试或契约测试保护，见[缺陷与属性测试映射](invariants-and-proofs.md#缺陷与属性测试映射)。
 
 ## 实施顺序
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| Phase 0 文档与构建收敛 | 裁剪文档至每种语言 < 120 KB，移除 `ratatui`，引入 `serde`/`toml`，配置 `[profile.release]` | 已完成 |
+| Phase 0 文档与构建收敛 | 移除 `ratatui`，引入 `serde`/`toml`，配置 `[profile.release]` | 已完成 |
 | Phase 1 止血修复与真属性测试 | 修复全部 12 个 P1、CE-F1..F7 与 3 处界面不符；恢复 `A26`；升级 `ddmin` 收缩器并消灭 10 项变异逃逸与重言式证明 | 已完成 |
 | Phase 2 依赖与解析器瘦身 | 删除 `json.rs`、`guide.rs`、`recommend.rs` 及手写解析器，全仓切换 `serde_json` / `toml` | 已完成 |
 | Phase 3 统一引擎与直读提速 | 抽出 `util` / `object` / `dispatch` / `terminal`，移除防御外壳与 `MO_*` 钩子，生产代码删减 > 53%，只读查询切换直读与并发 | 已完成 |
@@ -55,15 +54,7 @@
 
 真实入口场景与红线契约验收见[安全红线契约](verification.md#安全红线契约)和[真实入口场景](verification.md#真实入口场景)。
 
-## 防膨胀预算
-
-| 项目 | 上限 | 执行方式 |
-| --- | --- | --- |
-| 生产代码 `crates/app/src` + `crates/app/build.rs` | ≤ 13,000 行（含 i18n 与 7 个领域模块） | 由 `tools/check_health.py`（`dn health run`）自动检查 |
-| 单个源码文件 | ≤ 600 行 | 由 `tools/check_health.py` 强制门禁，超出须拆分 |
-| TLA+ 模型 | 冻结 | 不新增模型，不扩展现有模型 |
-| `docs/` Markdown（不含冻结的 `docs/development/models/`） | 每种语言 < 120 KB | 英文与 `docs/zh-CN/` 分别计预算；只写现行约定，不保留逐步历史 |
-| 依赖 | 已定决定所列 | 新增依赖须单独批准并通过 `cargo-deny` |
+新增依赖须单独批准并通过 `cargo-deny`。
 
 ## 待修缺陷
 

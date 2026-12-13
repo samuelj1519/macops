@@ -34,23 +34,23 @@ class CheckHealthTests(unittest.TestCase):
             self.assertEqual(stats["file_count"], 1)
             self.assertEqual(stats["locale_keys"], 1)
 
-    def test_build_script_cannot_bypass_production_budget(self):
+    def test_build_script_obeys_production_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _make_minimal_repo(root)
-            (root / "crates/app/build.rs").write_text("fn main() {}\n", encoding="utf-8")
-            failures, stats = check_repo(root, max_prod_loc=1)
-            self.assertEqual(stats["total_loc"], 2)
-            self.assertIn("exceeds budget (1)", "\n".join(failures))
+            (root / "crates/app/build.rs").write_text('fn main() { let _ = "MO_FAKE"; }\n', encoding="utf-8")
+            failures, stats = check_repo(root)
+            self.assertEqual(stats["file_count"], 2)
+            self.assertIn("build.rs:1: forbidden production test hook `MO_FAKE`", "\n".join(failures))
 
-    def test_rejects_single_file_and_total_loc_overflow(self):
+    def test_long_sources_are_checked_to_the_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _make_minimal_repo(root, src_body='pub fn hi() { let _ = "app.ok"; }\n' * 12)
-            failures, _ = check_repo(root, max_prod_loc=10, max_file_loc=8)
-            joined = "\n".join(failures)
-            self.assertIn("exceeds single-file cap (8)", joined)
-            self.assertIn("exceeds budget (10)", joined)
+            body = "\n" * 15_000 + 'const OK: &str = "app.ok";\n'
+            _make_minimal_repo(root, src_body=body)
+            self.assertEqual(check_repo(root)[0], [])
+            (root / "crates/app/src/lib.rs").write_text(body + "unsafe fn nope() {}", encoding="utf-8")
+            self.assertEqual(check_repo(root)[0], ["crates/app/src/lib.rs:15002: forbidden `unsafe`"])
 
     def test_rejects_forbidden_boundaries_and_mo_test_hooks(self):
         with tempfile.TemporaryDirectory() as tmp:

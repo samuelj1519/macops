@@ -21,7 +21,7 @@
   ],
   "healthCmds": [
     {
-      "name": "architecture-boundaries-and-budget",
+      "name": "architecture-and-locales",
       "cmd": ["python3", "-B", "tools/check_health.py"]
     },
     {

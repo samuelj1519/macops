@@ -60,6 +60,5 @@ chezmoi 的 `apply`、`add`、`edit`、`forget` 对持久状态库（默认 `~/.
 - 终端 Agent 只通过 mise 安装且只保留一份；Claude Code 仅维护官方 `~/.claude` 范围，见 [Claude Code 实例与配置范围](claude-code-instances.md)。
 - 原生工具缺某项能力时，界面只提供它已支持的操作，例如查看配置或打开 chezmoi 编辑器。
 - 每个动作先核对本机原生命令的参数、范围和结果；版本相关事实记在 [原生命令参考](../development/native-tools.md)。
-- 代码规模受 [防膨胀预算](../development/native-first-rebuild-plan.md#防膨胀预算) 约束。
 
 [界面与交互](interaction.md) · [终端视觉](terminal-ui.md) · [技术架构](architecture.md) · [技能与插件](skills-and-plugins.md) · [实施计划](../development/native-first-rebuild-plan.md)
