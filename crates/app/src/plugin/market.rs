@@ -1,12 +1,13 @@
 //! Marketplace inventory, targeting rules and native commands for one Codex home.
 use super::{Codex, Columns, CommandResult, Io, MANAGER, Res, invalid, read_cfg, report};
 use crate::cli::{self, Context};
-use crate::dispatch::{self, Operation};
-use crate::i18n::{t, tf1, tf2};
+use crate::dispatch::{self, Operation, ReadbackOutcome};
+use crate::i18n::{self, t, tf1, tf2};
 use crate::object::ObjectKey;
 use crate::terminal::operation::{stop, stop_code};
 use crate::terminal::{operation, picker, presentation::tty};
 use crate::util::{self, canon_or, disp, jarr, jstr, need, ok_t};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{io, process::ExitCode};
@@ -16,6 +17,15 @@ pub(super) enum Action<'a> {
     Add(&'a str),
     Refresh(&'a str),
     Remove(&'a str),
+}
+impl Action<'_> {
+    fn locale_key(self) -> &'static str {
+        match self {
+            Self::Add(_) => "marketplace.action.add",
+            Self::Refresh(_) => "marketplace.action.refresh",
+            Self::Remove(_) => "marketplace.action.remove",
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Market {
@@ -48,6 +58,7 @@ fn line(m: &Market) -> String {
     )
 }
 pub(crate) use crate::skill::vercel::native_value as valid_source;
+#[cfg(test)]
 pub(crate) fn source_key(s: &str) -> String {
     util::source_key(s).unwrap_or_default()
 }
@@ -91,6 +102,53 @@ pub(super) struct Markets {
     pub(super) verified: bool,
 }
 
+fn opt_str<'a>(obj: &'a Value, key: &str) -> Result<Option<&'a str>, ()> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_control) => {
+            Ok(Some(s.as_str()))
+        }
+        _ => Err(()),
+    }
+}
+fn parse_market_row(r: &Value) -> (Option<Market>, bool) {
+    let Some(name) = r.as_object().and_then(|_| jstr(r, "name")) else {
+        return (None, false);
+    };
+    let mut clean = true;
+    let def = || t("codex_plugin.market.native_default");
+    let (kind, source) = match r.get("marketplaceSource") {
+        None | Some(Value::Null) => (def(), None),
+        Some(src @ Value::Object(_)) => {
+            let k = match opt_str(src, "sourceType") {
+                Ok(Some(v)) => v,
+                Ok(None) => def(),
+                Err(()) => {
+                    clean = false;
+                    def()
+                }
+            };
+            let s = if let Ok(v) = opt_str(src, "source") {
+                v
+            } else {
+                clean = false;
+                None
+            };
+            (k, s)
+        }
+        Some(_) => {
+            clean = false;
+            (def(), None)
+        }
+    };
+    let root = if let Ok(v) = opt_str(r, "root") {
+        v.map(|p| canon_or(p.into()))
+    } else {
+        clean = false;
+        None
+    };
+    (Some(Market::new(name, kind, source, root)), clean)
+}
 impl Codex {
     pub(super) fn raw_markets(&self, strict: bool) -> Res<Markets> {
         let doc = self.query(&["plugin", "marketplace", "list", "--json"])?;
@@ -98,17 +156,16 @@ impl Codex {
         let mut out = Vec::new();
         let missing = "codex_plugin.err.market_missing_name";
         let rows = need(raw, "codex_plugin.err.markets_unverified")?;
+        let mut verified = true;
         for r in rows {
-            let Some(name) = jstr(r, "name") else {
-                continue;
-            };
-            let src = &r["marketplaceSource"];
-            let def = || t("codex_plugin.market.native_default");
-            let kind = jstr(src, "sourceType").unwrap_or_else(def);
-            let root = jstr(r, "root").map(|v| canon_or(v.into()));
-            out.push(Market::new(name, kind, jstr(src, "source"), root));
+            let (parsed, clean) = parse_market_row(r);
+            verified &= clean;
+            if let Some(m) = parsed {
+                out.push(m);
+            } else {
+                verified = false;
+            }
         }
-        let verified = rows.len() == out.len();
         if !verified {
             ok_t(!strict && !out.is_empty(), missing)?;
             let _ = operation::warning(&format!("codex · {}", t(missing)));
@@ -214,9 +271,12 @@ pub(super) fn run(scope: Option<&str>, action: Action<'_>, preview: bool, ctx: C
 }
 
 fn select(rows: Vec<Market>, act: Action<'_>, id: &str) -> CommandResult<Option<Market>> {
-    let key = matches!(act, Action::Add(_)).then(|| source_key(id));
+    let key = matches!(act, Action::Add(_)).then(|| util::source_key(id));
     let mut it = rows.into_iter().filter(|r| match &key {
-        Some(k) => r.source.as_deref().is_some_and(|v| source_key(v) == *k),
+        Some(Some(k)) => {
+            r.source.as_deref().and_then(util::source_key).as_deref() == Some(k.as_str())
+        }
+        Some(None) => false,
         None => r.name == id,
     });
     let first = it.next();
@@ -225,8 +285,8 @@ fn select(rows: Vec<Market>, act: Action<'_>, id: &str) -> CommandResult<Option<
     }
     Ok(first)
 }
-fn remove_impact(cx: &Codex, mname: &str, mut imp: String) -> String {
-    let affected = cx.market_installed_plugins(mname);
+fn remove_impact(cx: &Codex, mname: &str, root: Option<&Path>, mut imp: String) -> String {
+    let affected = cx.market_installed_plugins(mname, root);
     let (plugins, warn) = affected.unwrap_or_else(|e| (Vec::new(), Some(e)));
     if !plugins.is_empty() {
         let m = tf1(
@@ -242,32 +302,85 @@ fn remove_impact(cx: &Codex, mname: &str, mut imp: String) -> String {
     }
     imp
 }
+type MarketArg = (&'static str, String, Option<(PathBuf, dispatch::Identity)>);
+fn resolve_market_arg(act: Action<'_>, ctx: Context<'_>) -> CommandResult<MarketArg> {
+    match act {
+        Action::Add(s) => {
+            let raw_path = Path::new(s);
+            let rel = s.starts_with("./") || s.starts_with("../") || matches!(s, "." | "..");
+            if raw_path.is_absolute() || rel {
+                let p = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    dispatch::cwd(ctx).map_err(invalid)?.path.join(s)
+                };
+                let ue = |e: io::Error| {
+                    (
+                        4,
+                        tf1("marketplace.err.unreadable_path", "err", &e.to_string()),
+                    )
+                };
+                let canon = p.canonicalize().map_err(ue)?;
+                let pin = (p, dispatch::Identity::directory(&canon).map_err(invalid)?);
+                Ok(("add", disp(&canon), Some(pin)))
+            } else {
+                Ok(("add", s.into(), None))
+            }
+        }
+        Action::Refresh(x) => Ok(("upgrade", x.into(), None)),
+        Action::Remove(x) => Ok(("remove", x.into(), None)),
+    }
+}
+fn market_readback(
+    act: Action<'_>,
+    orig: Option<&Market>,
+    observed: Res<Option<Market>>,
+) -> ReadbackOutcome {
+    let obs = match observed {
+        Ok(v) => v,
+        Err(e) => return ReadbackOutcome::Unverified(e),
+    };
+    match act {
+        Action::Remove(_) => match obs {
+            None => ReadbackOutcome::Verified {
+                changed: true,
+                facts: t("marketplace.removed").into(),
+            },
+            Some(m) if Some(&m) == orig => ReadbackOutcome::Verified {
+                changed: false,
+                facts: line(&m),
+            },
+            Some(m) => ReadbackOutcome::Unverified(format!(
+                "{} · {}",
+                t("marketplace.err.changed"),
+                line(&m)
+            )),
+        },
+        Action::Refresh(_) | Action::Add(_) => match obs {
+            None => ReadbackOutcome::ConfirmedFailure {
+                exit_code: 5,
+                changed: matches!(act, Action::Refresh(_)),
+                facts: t("marketplace.err.cannot_verify").into(),
+            },
+            Some(m) => match m.check_action(act) {
+                Ok(()) => ReadbackOutcome::Verified {
+                    changed: Some(&m) != orig,
+                    facts: line(&m),
+                },
+                Err(e) => ReadbackOutcome::ConfirmedFailure {
+                    exit_code: 5,
+                    changed: true,
+                    facts: e,
+                },
+            },
+        },
+    }
+}
 impl Codex {
     fn write_market(&self, act: Action<'_>, preview: bool, ctx: Context<'_>) -> CommandResult<Io> {
         let launch = self.program()?;
-        let mut local_pin: Option<(PathBuf, dispatch::Identity)> = None;
-        let (title, verb, arg) = match act {
-            Action::Add(s) => {
-                let rel = s.starts_with("./") || s.starts_with("../") || matches!(s, "." | "..");
-                let a = if Path::new(s).is_absolute() || rel {
-                    let p = dispatch::cwd(ctx).map_err(invalid)?.path.join(s);
-                    let ue = |e: io::Error| {
-                        (
-                            4,
-                            tf1("marketplace.err.unreadable_path", "err", &e.to_string()),
-                        )
-                    };
-                    let canon = p.canonicalize().map_err(ue)?;
-                    local_pin = Some((p, dispatch::Identity::directory(&canon).map_err(invalid)?));
-                    disp(&canon)
-                } else {
-                    s.into()
-                };
-                (t("marketplace.action.add"), "add", a)
-            }
-            Action::Refresh(x) => (t("marketplace.action.refresh"), "upgrade", x.into()),
-            Action::Remove(x) => (t("marketplace.action.remove"), "remove", x.into()),
-        };
+        let (verb, arg, local_pin) = resolve_market_arg(act, ctx)?;
+        let title = t(act.locale_key());
         let args = ["plugin", "marketplace", verb, &arg].map(str::to_owned);
         let selected = || select(self.raw_markets(true).map_err(invalid)?.rows, act, &arg);
         let orig = selected()?;
@@ -281,32 +394,20 @@ impl Codex {
             .as_ref()
             .map_or_else(|| notes.into(), |m| format!("{notes} · {}", line(m)));
         if matches!(act, Action::Remove(_)) {
-            impact = remove_impact(self, &arg, impact);
+            let root = orig.as_ref().and_then(|m| m.root.as_deref());
+            impact = remove_impact(self, &arg, root, impact);
         }
         let key = ObjectKey::new(MANAGER, &arg, &disp(&self.home.path));
         let op = Operation::new(
             (title, &key, &impact),
             (launch, &self.cwd, &args),
             (true, &["CODEX_HOME"]),
-        );
+        )
+        .with_action_id(i18n::t_en(act.locale_key()));
         let observe = || -> Res<Option<Market>> {
             let record = selected().map_err(|(_, e)| e)?;
             self.check_home()?;
             Ok(record)
-        };
-        let read = || {
-            let obs = observe()?;
-            if let Some(m) = &obs {
-                m.check_action(act)?;
-            }
-            ok_t(
-                obs.is_some() || matches!(act, Action::Remove(_)),
-                "marketplace.err.cannot_verify",
-            )?;
-            let msg = obs
-                .as_ref()
-                .map_or_else(|| t("marketplace.removed").into(), line);
-            Ok((obs != orig, msg))
         };
         let check = || {
             ok_t(observe()? == orig, "marketplace.err.changed")?;
@@ -319,6 +420,8 @@ impl Codex {
             }
             Ok(())
         };
-        Ok(op.exec(preview, check, read))
+        Ok(op.exec_outcome(preview, check, || {
+            market_readback(act, orig.as_ref(), observe())
+        }))
     }
 }

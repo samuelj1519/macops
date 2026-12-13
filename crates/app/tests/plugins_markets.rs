@@ -2165,3 +2165,279 @@ esac
         },
     );
 }
+
+#[test]
+fn s5_market_add_unknown_sources_abs_path_whitespace_and_malformed_optional_fields() {
+    let env = TestEnv::new("s5-market-add");
+    let codex_home = env.home.join(".codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    let spaced = env.root.join("spaced market ");
+    fs::create_dir_all(spaced.join(".codex-plugin")).unwrap();
+    let markets_file = env.root.join("markets.json");
+    let writes = env.root.join("writes.log");
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = plugin ] && [ \"$2\" = marketplace ] && [ \"$3\" = list ]; then cat '{}'; exit 0; fi\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            markets_file.display(),
+            writes.display(),
+        ),
+    );
+    let run = |args: &[&str]| {
+        env.mo()
+            .env("CODEX_HOME", &codex_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Omitted optional fields (`root` null/absent, `source` absent) and two uncomparable sources never collide
+    fs::write(
+        &markets_file,
+        json!({"marketplaces": [
+            {"name": "default"},
+            {"name": "u1", "root": Value::Null, "marketplaceSource": {"sourceType": "git", "source": "a/../x"}},
+            {"name": "u2", "marketplaceSource": {"sourceType": "git", "source": "b/../y"}},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let unk_prev = run(&["market", "add", "c/../z", "--host", "codex", "--preview"]);
+    assert!(
+        unk_prev.status.success(),
+        "unknown source must not collide with existing unknown sources:\n{}",
+        text(&unk_prev)
+    );
+
+    // 2. Absolute path with trailing space ignores --caller-dir=- and preserves trailing space
+    let abs_prev = run(&[
+        "--caller-dir=-",
+        "market",
+        "add",
+        spaced.to_str().unwrap(),
+        "--host",
+        "codex",
+        "--preview",
+        "--json",
+    ]);
+    assert!(abs_prev.status.success(), "{}", text(&abs_prev));
+    let doc = plugin_json(&abs_prev).unwrap();
+    let argv = doc["argv"].as_array().unwrap();
+    assert_eq!(
+        argv.last().and_then(Value::as_str),
+        Some(spaced.canonicalize().unwrap().to_str().unwrap()),
+        "absolute path must preserve trailing space in argv:\n{doc}"
+    );
+    let rel_bad = run(&[
+        "--caller-dir=-",
+        "market",
+        "add",
+        "./spaced market ",
+        "--host",
+        "codex",
+        "--preview",
+    ]);
+    assert_eq!(rel_bad.status.code(), Some(4), "{}", text(&rel_bad));
+
+    // 3. Malformed optional field (`root`: 123) warns on list and blocks writes (exit 4)
+    fs::write(
+        &markets_file,
+        json!({"marketplaces": [
+            {"name": "ok", "root": Value::Null, "marketplaceSource": {"sourceType": "git", "source": "owner/ok"}},
+            {"name": "bad", "root": 123, "marketplaceSource": {"sourceType": "git", "source": "owner/bad"}},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let ls = run(&["market", "ls", "--host", "codex"]);
+    assert!(
+        ls.status.success() && !stderr(&ls).is_empty(),
+        "{}",
+        text(&ls)
+    );
+    let blocked = run(&["market", "remove", "ok", "--host", "codex", "--preview"]);
+    assert_eq!(blocked.status.code(), Some(4), "{}", text(&blocked));
+    assert!(
+        !writes.exists(),
+        "no writes allowed during previews/refusals"
+    );
+}
+
+fn seed_s5_readback_codex(
+    env: &TestEnv,
+    after_flag: &std::path::Path,
+    read_cnt: &std::path::Path,
+    mode_file: &std::path::Path,
+    wexit_file: &std::path::Path,
+) {
+    let git_mkt = json!({"marketplaces": [
+        {"name": "remote", "marketplaceSource": {"sourceType": "git", "source": "https://example.com/r.git"}}
+    ]})
+    .to_string();
+    let empty_mkt = r#"{"marketplaces":[]}"#;
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = plugin ] && [ "$2" = marketplace ] && [ "$3" = list ]; then
+  if [ -f '{flag}' ]; then
+    printf '1\n' >> '{cnt}'
+    mode=$(cat '{mode}' 2>/dev/null || echo same)
+    case "$mode" in
+      same) printf '%s\n' '{git}'; exit 0 ;;
+      gone) printf '%s\n' '{empty}'; exit 0 ;;
+      fail) echo 'list failed' >&2; exit 2 ;;
+    esac
+  fi
+  printf '%s\n' '{git}'; exit 0
+fi
+if [ "$1" = plugin ] && [ "$2" = list ]; then
+  printf '{{"installed":[],"available":[]}}\n'; exit 0
+fi
+touch '{flag}'
+exit "$(cat '{wexit}' 2>/dev/null || echo 0)"
+"#,
+            flag = after_flag.display(),
+            cnt = read_cnt.display(),
+            mode = mode_file.display(),
+            wexit = wexit_file.display(),
+            git = git_mkt,
+            empty = empty_mkt,
+        ),
+    );
+}
+
+#[test]
+fn s5_market_remove_and_refresh_readback_counterexamples_and_native_exit() {
+    let env = TestEnv::new("s5-market-readback");
+    let codex_home = env.home.join(".codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    let after_flag = env.root.join("did-write");
+    let read_cnt = env.root.join("read-cnt");
+    let mode_file = env.root.join("after-mode");
+    let wexit_file = env.root.join("write-exit");
+    seed_s5_readback_codex(&env, &after_flag, &read_cnt, &mode_file, &wexit_file);
+
+    let run_case = |sub: &str, mode: &str, wexit: &str| {
+        let _ = fs::remove_file(&after_flag);
+        let _ = fs::remove_file(&read_cnt);
+        fs::write(&mode_file, mode).unwrap();
+        fs::write(&wexit_file, wexit).unwrap();
+        let out = env
+            .mo()
+            .env("CODEX_HOME", &codex_home)
+            .args(["market", sub, "remote", "--host", "codex"])
+            .output()
+            .unwrap();
+        let reads = fs::read_to_string(&read_cnt)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        (out, reads)
+    };
+
+    // Remove: same -> 0 (1 read), gone -> 0 (1 read), fail -> 5 (2 reads), exit 23 -> 23
+    let (same, r1) = run_case("remove", "same", "0");
+    assert_eq!((same.status.code(), r1), (Some(0), 1), "{}", text(&same));
+    assert!(
+        text(&same).contains("no change observed")
+            && !text(&same).contains("Selected marketplace has been removed."),
+        "{}",
+        text(&same)
+    );
+    let (gone, r2) = run_case("remove", "gone", "0");
+    assert_eq!((gone.status.code(), r2), (Some(0), 1), "{}", text(&gone));
+    assert!(
+        text(&gone).contains("Selected marketplace has been removed."),
+        "{}",
+        text(&gone)
+    );
+    let (fail, r3) = run_case("remove", "fail", "0");
+    assert_eq!((fail.status.code(), r3), (Some(5), 2), "{}", text(&fail));
+    let (e23, _) = run_case("remove", "same", "23");
+    assert_eq!(e23.status.code(), Some(23), "{}", text(&e23));
+
+    // Refresh: confirmed missing from complete list -> 5 (1 read!), fail -> 5 (2 reads), exit 23 -> 23
+    let (rgone, r4) = run_case("refresh", "gone", "0");
+    assert_eq!((rgone.status.code(), r4), (Some(5), 1), "{}", text(&rgone));
+    let (rfail, r5) = run_case("refresh", "fail", "0");
+    assert_eq!((rfail.status.code(), r5), (Some(5), 2), "{}", text(&rfail));
+    let (re23, _) = run_case("refresh", "gone", "23");
+    assert_eq!(re23.status.code(), Some(23), "{}", text(&re23));
+}
+
+#[test]
+fn s5_plugin_relative_source_uses_market_root_and_zh_preview_keeps_english_action_id() {
+    let env = TestEnv::new("s5-plugin-rel");
+    let codex_home = env.home.join(".codex");
+    let market_root = env.root.join("mkt-root");
+    let rel_plug = market_root.join("plugins/demo");
+    let other_cwd = env.root.join("elsewhere");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&rel_plug).unwrap();
+    fs::create_dir_all(&other_cwd).unwrap();
+
+    let mkts = json!({"marketplaces": [
+        {"name": "side", "root": market_root, "marketplaceSource": {"sourceType": "local", "source": market_root}},
+        {"name": "gitm", "marketplaceSource": {"sourceType": "git", "source": "https://example.com/g.git"}},
+    ]})
+    .to_string();
+    let plugs = json!({"installed": [], "available": [{
+        "pluginId": "demo@side",
+        "marketplaceName": "side",
+        "installed": false,
+        "enabled": false,
+        "version": Value::Null,
+        "source": {"source": "local", "path": "plugins/demo"}
+    }]})
+    .to_string();
+    env.write_exec(
+        "bin/codex",
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"$2\" = marketplace ] && [ \"$3\" = list ]; then printf '%s\\n' '{mkts}'; exit 0; fi\nif [ \"$2\" = list ]; then printf '%s\\n' '{plugs}'; exit 0; fi\nexit 0\n"
+        ),
+    );
+
+    let pv_plug = env
+        .mo()
+        .current_dir(&other_cwd)
+        .env("CODEX_HOME", &codex_home)
+        .args([
+            "--lang",
+            "zh",
+            "plugin",
+            "install",
+            "demo@side",
+            "--host",
+            "codex",
+            "--preview",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pv_plug.status.success(), "{}", text(&pv_plug));
+    let j1 = plugin_json(&pv_plug).unwrap();
+    assert_eq!(j1["action"], "Install plugin", "{j1}");
+
+    let pv_mkt = env
+        .mo()
+        .current_dir(&other_cwd)
+        .env("CODEX_HOME", &codex_home)
+        .args([
+            "--lang",
+            "zh",
+            "market",
+            "remove",
+            "gitm",
+            "--host",
+            "codex",
+            "--preview",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pv_mkt.status.success(), "{}", text(&pv_mkt));
+    let j2 = plugin_json(&pv_mkt).unwrap();
+    assert_eq!(j2["action"], "Remove marketplace", "{j2}");
+}

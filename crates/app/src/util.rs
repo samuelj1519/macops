@@ -94,6 +94,13 @@ pub(crate) fn command_line(program: &Path, args: &[String]) -> String {
     parts.join(" ")
 }
 pub(crate) fn source_key(raw: &str) -> Option<String> {
+    if Path::new(raw).is_absolute() {
+        if raw.chars().any(char::is_control) || raw.split('/').any(|s| s == "..") {
+            return None;
+        }
+        let t = raw.trim_end_matches('/');
+        return (!t.is_empty()).then(|| t.into());
+    }
     let raw = raw.trim();
     let b = raw
         .strip_prefix("https://github.com/")

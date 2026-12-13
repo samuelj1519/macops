@@ -2,13 +2,14 @@
 use super::market::{self, Market};
 use super::{Codex, Columns, CommandResult, Io, MANAGER, Res, invalid, read_cfg, report};
 use crate::cli;
-use crate::dispatch::{self, Operation};
-use crate::i18n::{t, tf, tf1};
+use crate::dispatch::{self, Operation, ReadbackOutcome};
+use crate::i18n::{self, t, tf, tf1};
 use crate::object::ObjectKey;
 use crate::terminal::operation::{stop, stop_code};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::{operation, presentation::tty};
 use crate::util::{self, canon_or, disp, jbool, jstr, need, ok_t};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -70,11 +71,15 @@ impl Action {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn locale_key(self) -> &'static str {
         match self {
-            Self::Install => t("codex_plugin.action.install"),
-            Self::Remove => t("codex_plugin.action.remove"),
+            Self::Install => "codex_plugin.action.install",
+            Self::Remove => "codex_plugin.action.remove",
         }
+    }
+
+    fn title(self) -> &'static str {
+        t(self.locale_key())
     }
 
     fn button(self) -> ActionItem {
@@ -92,7 +97,11 @@ pub(crate) fn valid_id(id: &str) -> bool {
         .is_some_and(|(n, m)| dispatch::scalar(n) && dispatch::scalar(m))
 }
 
-pub(crate) fn parse_plugins(doc: &serde_json::Value, mname: &str) -> Res<Vec<Plugin>> {
+#[cfg(test)]
+pub(crate) fn parse_plugins(doc: &Value, mname: &str) -> Res<Vec<Plugin>> {
+    parse_plugins_at(doc, mname, None)
+}
+fn parse_plugins_at(doc: &Value, mname: &str, market_root: Option<&Path>) -> Res<Vec<Plugin>> {
     let installed = "codex_plugin.err.installed_state_unverified";
     ok_t(doc.get("installed").is_some(), installed)?;
     let mut out = Vec::new();
@@ -108,13 +117,45 @@ pub(crate) fn parse_plugins(doc: &serde_json::Value, mname: &str) -> Res<Vec<Plu
             let local = jstr(src, "source") == Some("local");
             ok_t(local, "codex_plugin.err.non_local_source")?;
             let p = need(jstr(src, "path"), "codex_plugin.err.source_path_unverified")?;
-            let source = Path::new(p).canonicalize().map_err(|e| e.to_string())?;
+            let raw_path = Path::new(p);
+            let joined = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                let base = need(
+                    market_root.filter(|d| d.is_dir()),
+                    "codex_plugin.err.source_path_unverified",
+                )?;
+                base.join(raw_path)
+            };
+            let source = joined.canonicalize().map_err(|e| e.to_string())?;
             ok_t(source.is_dir(), "codex_plugin.err.source_dir_missing")?;
             let inst = need(jbool(r, "installed"), installed)?;
             let enabled = "codex_plugin.err.enabled_state_unverified";
             let en = need(jbool(r, "enabled"), enabled)?;
-            let ver = jstr(r, "version").map(str::to_owned);
-            let def = jstr(r, "installPolicy") == Some("INSTALLED_BY_DEFAULT");
+            let ver = match r.get("version") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_control) => {
+                    Some(s.clone())
+                }
+                Some(_) => {
+                    let _ = operation::warning(&format!(
+                        "codex · {id} · {}",
+                        t("codex_plugin.err.invalid_json")
+                    ));
+                    None
+                }
+            };
+            let def = match r.get("installPolicy") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(s)) => s == "INSTALLED_BY_DEFAULT",
+                Some(_) => {
+                    let _ = operation::warning(&format!(
+                        "codex · {id} · {}",
+                        t("codex_plugin.err.invalid_json")
+                    ));
+                    false
+                }
+            };
             out.push(Plugin {
                 id: id.into(),
                 installed: inst,
@@ -131,8 +172,9 @@ impl Codex {
     pub(super) fn market_installed_plugins(
         &self,
         name: &str,
+        root: Option<&Path>,
     ) -> Res<(Vec<String>, Option<String>)> {
-        self.plugins(name)
+        self.plugins(name, root)
             .map(|ps| {
                 (
                     ps.into_iter()
@@ -151,7 +193,7 @@ impl Codex {
                 }
             })
     }
-    fn plugins(&self, mname: &str) -> Res<Vec<Plugin>> {
+    fn plugins(&self, mname: &str, root: Option<&Path>) -> Res<Vec<Plugin>> {
         let doc = self.query(&[
             "plugin",
             "list",
@@ -160,7 +202,7 @@ impl Codex {
             "--available",
             "--json",
         ])?;
-        parse_plugins(&doc, mname)
+        parse_plugins_at(&doc, mname, root)
     }
     fn by_id_strict(&self, id: &str, market_name: &str) -> CommandResult<Row> {
         let markets = self.raw_markets(true).map_err(invalid)?;
@@ -169,7 +211,9 @@ impl Codex {
             "codex_plugin.err.market_missing_or_ambiguous",
         )?;
         ok_t(market.is_local(), "codex_plugin.err.not_targetable_market").map_err(invalid)?;
-        let plugins = self.plugins(market_name).map_err(invalid)?;
+        let plugins = self
+            .plugins(market_name, market.root.as_deref())
+            .map_err(invalid)?;
         let plugin = unique(
             plugins.into_iter().filter(|p| p.id == id),
             "codex_plugin.err.plugin_missing_or_ambiguous",
@@ -240,7 +284,7 @@ impl Codex {
             if !m.is_local() {
                 continue;
             }
-            match self.plugins(name) {
+            match self.plugins(name, m.root.as_deref()) {
                 Err(e) => errs.push(format!("{name} · {e}")),
                 Ok(ps) => {
                     let mut counts = BTreeMap::new();
@@ -523,24 +567,26 @@ impl Codex {
             (action.title(), &key, &impact),
             (launch, &self.cwd, &args),
             (false, &["CODEX_HOME"]),
-        );
+        )
+        .with_action_id(i18n::t_en(action.locale_key()));
         let observe = || -> Res<Row> {
             let row = self.by_id_strict(id, market).map_err(|(_, e)| e)?;
             check_paths()?;
             Ok(row)
         };
-        let read = || {
-            let now = observe()?;
-            ok_t(
-                same_target(&now),
-                "codex_plugin.err.market_or_source_invalid",
-            )?;
-            Ok((
-                now.plugin.installed != before.plugin.installed,
-                facts(&now, self),
-            ))
+        let read = || match observe() {
+            Err(e) => ReadbackOutcome::Unverified(e),
+            Ok(now) if !same_target(&now) => ReadbackOutcome::ConfirmedFailure {
+                exit_code: 5,
+                changed: true,
+                facts: t("codex_plugin.err.market_or_source_invalid").into(),
+            },
+            Ok(now) => ReadbackOutcome::Verified {
+                changed: now.plugin.installed != before.plugin.installed,
+                facts: facts(&now, self),
+            },
         };
-        Ok(op.exec(preview, || ok_t(observe()? == before, changed), read))
+        Ok(op.exec_outcome(preview, || ok_t(observe()? == before, changed), read))
     }
 }
 fn skill_root(plugin: &Plugin, source: &Path) -> Option<PathBuf> {

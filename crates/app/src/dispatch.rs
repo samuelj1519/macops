@@ -305,6 +305,7 @@ impl<'a> Operation<'a> {
         self.action_id = Some(id);
         self
     }
+    #[cfg(test)]
     pub(crate) fn exec(
         &self,
         p: bool,
