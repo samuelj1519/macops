@@ -52,6 +52,7 @@ fn a_start_failure_never_calls_readback_and_preview_never_checks_or_launches()
     let after = Cell::new(0);
     let operation = Operation {
         action: "安装",
+        action_id: None,
         key: &key,
         launch: &launch,
         cwd: &cwd,
@@ -455,9 +456,13 @@ fn prop_readback_preserves_native_failure_and_only_retries_unknowns() {
                 let calls = Cell::new(0);
                 let read = || {
                     let i = calls.replace(calls.get() + 1);
-                    [first, second][i]
-                        .map(|c| (c, "observed".into()))
-                        .ok_or_else(|| "unknown".into())
+                    match [first, second][i] {
+                        Some(changed) => super::ReadbackOutcome::Verified {
+                            changed,
+                            facts: "observed".into(),
+                        },
+                        None => super::ReadbackOutcome::Unverified("unknown".into()),
+                    }
                 };
                 let (code, observed) =
                     super::readback(&key, ExitCode::from(status), status == 0, &read).unwrap();
@@ -470,6 +475,24 @@ fn prop_readback_preserves_native_failure_and_only_retries_unknowns() {
                 assert_eq!(observed, fact.map(|v| v && status == 0));
                 assert_eq!(calls.get(), if first.is_some() { 1 } else { 2 });
             }
+        }
+        // ConfirmedFailure must never retry and must preserve non-zero native status over exit_code.
+        for fail_code in [1u8, 5u8] {
+            let calls = Cell::new(0);
+            let read = || {
+                calls.set(calls.get() + 1);
+                super::ReadbackOutcome::ConfirmedFailure {
+                    exit_code: fail_code,
+                    changed: false,
+                    facts: "confirmed deviation".into(),
+                }
+            };
+            let (code, observed) =
+                super::readback(&key, ExitCode::from(status), status == 0, &read).unwrap();
+            let expected = if status == 0 { fail_code } else { status };
+            assert_eq!(code, ExitCode::from(expected));
+            assert_eq!(observed, Some(false));
+            assert_eq!(calls.get(), 1);
         }
     }
 }

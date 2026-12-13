@@ -7,22 +7,34 @@ use crate::util::{self, jstr, need, ok_t};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 type Opt<'a> = Option<&'a str>;
+pub(super) fn project_context(ctx: Context<'_>) -> Res<(Scope, dispatch::ProjectContext)> {
+    let home = dispatch::home()?;
+    let proj = dispatch::project_context(ctx, &home);
+    Ok((Scope::user(home), proj))
+}
 pub(super) fn resolve_scopes(val: Opt<'_>, ctx: Context<'_>) -> Res<(Vec<Scope>, Vec<String>)> {
     if let Some(v) = val {
         return Scope::resolve(v, ctx).map(|s| (vec![s], Vec::new()));
     }
-    let mut out = vec![Scope::resolve("user", ctx)?];
+    let (user, proj) = project_context(ctx)?;
+    let mut out = vec![user];
     let mut notices = Vec::new();
-    match Scope::resolve("project", ctx) {
-        Ok(sc) => out.push(sc),
-        Err(e) if ctx.project.is_some() => return Err(e),
-        Err(e) => match dispatch::cwd(ctx) {
-            Err(ce) if ctx.caller.is_some_and(|c| c != "-") => return Err(ce),
-            Ok(c) if dispatch::home().is_ok_and(|h| dispatch::has_git_marker(&c.path, &h.path)) => {
+    match proj {
+        dispatch::ProjectContext::OutsideRepo => {}
+        dispatch::ProjectContext::Verified(wt, start) => {
+            out.push(Scope::from_worktree(*wt, start));
+        }
+        dispatch::ProjectContext::Unverified(e) => {
+            if ctx.project.is_some() {
+                return Err(e);
+            }
+            if ctx.caller.is_some_and(|c| c != "-") && dispatch::cwd(ctx).is_err() {
+                return Err(e);
+            }
+            if ctx.caller != Some("-") {
                 notices.push(e);
             }
-            _ => {}
-        },
+        }
     }
     Ok((out, notices))
 }

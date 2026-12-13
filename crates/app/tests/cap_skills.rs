@@ -3866,3 +3866,330 @@ fn prop_removal_proves_both_the_directory_and_the_lock_are_gone() {
         )
     });
 }
+
+#[test]
+fn s1_unverified_include_project_blocks_implicit_install_while_explicit_user_succeeds()
+-> io::Result<()> {
+    let f = Fixture::new()?;
+    let repo = f.0.join("include-repo");
+    fs::create_dir_all(repo.join(".git/objects"))?;
+    fs::create_dir_all(repo.join(".git/refs"))?;
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    fs::write(
+        repo.join(".git/config"),
+        "[core]\n\tbare = false\n[include]\n\tpath = extra.cfg\n",
+    )?;
+    // Implicit scope preview inside a repo with `[include]` must stop with exit 4 (never infer `--global`).
+    let implicit = f
+        .command(&["pack", "install", "owner/pack", "--preview"])?
+        .current_dir(&repo)
+        .output()?;
+    assert_eq!(implicit.status.code(), Some(4), "{}", text(&implicit));
+    assert!(!text(&implicit).contains("--global"), "{}", text(&implicit));
+    assert!(!f.home().join("npx.log").exists());
+
+    // Non-TTY execution missing explicit scope or members exits 1 with zero writes.
+    let no_scope = f
+        .command(&["pack", "install", "owner/pack", "--member", "demo"])?
+        .current_dir(&repo)
+        .output()?;
+    assert_eq!(no_scope.status.code(), Some(1), "{}", text(&no_scope));
+    assert!(!f.home().join("npx.log").exists());
+
+    // Explicit `--scope user` still succeeds inside the `[include]` repo.
+    let explicit = f
+        .command(&[
+            "pack",
+            "install",
+            "owner/pack",
+            "--scope",
+            "user",
+            "--member",
+            "demo",
+        ])?
+        .current_dir(&repo)
+        .output()?;
+    assert_eq!(explicit.status.code(), Some(0), "{}", text(&explicit));
+    assert!(
+        text(&explicit).contains("· change observed ·"),
+        "{}",
+        text(&explicit)
+    );
+
+    // gh project multi-member subset is rejected with zero writes.
+    let valid_repo = f.0.join("valid-repo");
+    fs::create_dir_all(&valid_repo)?;
+    let init = Command::new("/usr/bin/git")
+        .args(["init", "--quiet"])
+        .env_clear()
+        .env("HOME", f.home())
+        .current_dir(&valid_repo)
+        .output()?;
+    assert!(init.status.success(), "{}", text(&init));
+    f.script(
+        "gh",
+        "#!/bin/sh\nif [ \"$2\" = install ] && [ \"$4\" = --dir ]; then printf 'alpha\\tdesc\\nbeta\\tdesc\\n'; exit 0; fi\necho \"$*\" >> \"$HOME/gh.log\"\n",
+    )?;
+    let subset = f
+        .command(&[
+            "pack",
+            "install",
+            "owner/pack",
+            "--manager",
+            "gh-skill",
+            "--scope",
+            "project",
+            "--member",
+            "alpha",
+            "--member",
+            "beta",
+        ])?
+        .current_dir(&valid_repo)
+        .output()?;
+    assert!(!subset.status.success(), "{}", text(&subset));
+    assert!(!f.home().join("gh.log").exists());
+    Ok(())
+}
+
+#[test]
+fn s1_fixed_root_confirmed_missing_and_all_members_read_once() -> io::Result<()> {
+    let f = Fixture::new()?;
+    // Fixed user root requesting alpha & beta when only beta is installed -> confirmed missing, 5, NO retry.
+    f.script(
+        "npx",
+        r#"#!/bin/sh
+set -eu
+mkdir -p "$HOME/.agents/skills/beta"
+printf '%s\n' '---' 'name: beta' '---' > "$HOME/.agents/skills/beta/SKILL.md"
+printf '%s' '{"version":3,"skills":{"beta":{"source":"owner/pack"}}}' > "$HOME/.agents/.skill-lock.json"
+"#,
+    )?;
+    let missing = f.mo(&[
+        "pack",
+        "install",
+        "owner/pack",
+        "--scope",
+        "user",
+        "--member",
+        "alpha",
+        "--member",
+        "beta",
+    ])?;
+    assert_eq!(missing.status.code(), Some(5), "{}", text(&missing));
+    assert!(text(&missing).contains("alpha"), "{}", text(&missing));
+    assert!(
+        !text(&missing).contains("Retrying read-only query"),
+        "confirmed missing member must not retry:\n{}",
+        text(&missing)
+    );
+
+    // Fixed user root `--all-members` with zero same-source records -> 5, no retry.
+    f.script(
+        "npx",
+        r#"#!/bin/sh
+set -eu
+rm -rf "$HOME/.agents/skills/beta"
+printf '{"version":3,"skills":{}}' > "$HOME/.agents/.skill-lock.json"
+"#,
+    )?;
+    let empty_all = f.mo(&[
+        "pack",
+        "install",
+        "owner/pack",
+        "--scope",
+        "user",
+        "--all-members",
+    ])?;
+    assert_eq!(empty_all.status.code(), Some(5), "{}", text(&empty_all));
+    assert!(
+        !text(&empty_all).contains("Retrying read-only query"),
+        "{}",
+        text(&empty_all)
+    );
+    Ok(())
+}
+
+#[test]
+fn s1_gh_install_conflict_retries_once_while_absent_reads_once() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let root = f.home().join(".agents/skills");
+    for (mode, expect_code, expect_reads) in [
+        ("recover", 0, 2usize),
+        ("conflict", 5, 2),
+        ("absent", 5, 1),
+        ("native23", 23, 1),
+    ] {
+        let _ = fs::remove_file(f.home().join("gh_reads"));
+        let _ = fs::remove_dir_all(root.join("alpha"));
+        f.skill("alpha")?;
+        f.script(
+            "gh",
+            &format!(
+                r#"#!/bin/sh
+set -eu
+case "$2" in
+  install)
+    if [ "$4" = --dir ]; then printf 'alpha\tdesc\n'; exit 0; fi
+    if [ "{mode}" = native23 ]; then exit 23; fi
+    ;;
+  list)
+    echo r >> "$HOME/gh_reads"
+    n=$(wc -l < "$HOME/gh_reads")
+    if [ "$n" -eq 1 ]; then printf '[]'; exit 0; fi
+    case "{mode}" in
+      absent|native23) printf '[]' ;;
+      conflict) printf '[{{"skillName":"alpha","sourceURL":"https://github.com/other/repo","path":"%s/alpha"}}]' "$HOME/.agents/skills" ;;
+      recover)
+        if [ "$n" -eq 2 ]; then
+          printf '[{{"skillName":"alpha","sourceURL":"https://github.com/other/repo","path":"%s/alpha"}}]' "$HOME/.agents/skills"
+        else
+          printf '[{{"skillName":"alpha","sourceURL":"https://github.com/owner/pack","path":"%s/alpha"}}]' "$HOME/.agents/skills"
+        fi
+        ;;
+    esac
+    ;;
+esac
+"#
+            ),
+        )?;
+        let out = f.mo(&[
+            "skill",
+            "install",
+            "alpha",
+            "--source",
+            "owner/pack",
+            "--manager",
+            "gh-skill",
+            "--scope",
+            "user",
+        ])?;
+        assert_eq!(
+            out.status.code(),
+            Some(expect_code),
+            "mode={mode}: {}",
+            text(&out)
+        );
+        // Subtract 1 pre-write `observed_gh` read.
+        let total_reads = fs::read_to_string(f.home().join("gh_reads"))?
+            .lines()
+            .count();
+        assert_eq!(
+            total_reads - 1,
+            expect_reads,
+            "mode={mode}: total_reads={total_reads}\n{}",
+            text(&out)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn s1_native_scope_choice_in_pty_never_merges_roots_and_reports_per_root_observations()
+-> io::Result<()> {
+    let f = Fixture::new()?;
+    let repo = f.0.join("repo");
+    fs::create_dir_all(repo.join(".agents/skills/beta"))?;
+    fs::write(
+        repo.join(".agents/skills/beta/SKILL.md"),
+        "---\nname: beta\n---\n",
+    )?;
+    fs::write(
+        repo.join("skills-lock.json"),
+        r#"{"version":1,"skills":{"beta":{"source":"owner/pack"}}}"#,
+    )?;
+    let init = Command::new("/usr/bin/git")
+        .args(["init", "--quiet"])
+        .env_clear()
+        .env("HOME", f.home())
+        .current_dir(&repo)
+        .output()?;
+    assert!(init.status.success(), "{}", text(&init));
+
+    // User root already has alpha; project root has beta.
+    f.skill("alpha")?;
+    f.lock(r#"{"version":3,"skills":{"alpha":{"source":"owner/pack"}}}"#)?;
+    f.script("npx", "#!/bin/sh\necho \"$*\" >> \"$HOME/npx.log\"\n")?;
+
+    let py = r#"
+import fcntl, os, pty, select, subprocess, sys, termios, time
+mo, home, path, cwd, *args = sys.argv[1:]
+m, s = pty.openpty()
+env = {"HOME": home, "PATH": path, "TERM": "xterm-256color", "NO_COLOR": "1"}
+p = subprocess.Popen(
+    [mo, *args], cwd=cwd, stdin=s, stdout=s, stderr=s,
+    start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0), env=env,
+)
+os.close(s)
+buf = bytearray()
+end = time.monotonic() + 8
+while time.monotonic() < end:
+    if select.select([m], [], [], 0.1)[0]:
+        try:
+            c = os.read(m, 8192)
+            if not c: break
+            buf.extend(c)
+        except OSError:
+            break
+    elif p.poll() is not None:
+        break
+rc = p.wait(timeout=2)
+os.close(m)
+sys.stdout.buffer.write(buf)
+sys.exit(rc)
+"#;
+    let path_env = format!("{}:/usr/bin:/bin", f.0.join("bin").display());
+
+    // 1. Native scope choice + explicit members (alpha, beta): MUST NOT pass --global, MUST NOT merge roots, exits 5!
+    let explicit = Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            py,
+            env!("CARGO_BIN_EXE_macops"),
+            f.home().to_str().unwrap(),
+            &path_env,
+            repo.to_str().unwrap(),
+            "pack",
+            "install",
+            "owner/pack",
+            "--member",
+            "alpha",
+            "--member",
+            "beta",
+        ])
+        .output()?;
+    assert_eq!(explicit.status.code(), Some(5), "{}", text(&explicit));
+    let log = fs::read_to_string(f.home().join("npx.log"))?;
+    assert!(
+        !log.contains("--global"),
+        "project default must omit --global: {log}"
+    );
+    assert!(
+        text(&explicit).contains("alpha") && text(&explicit).contains("beta"),
+        "must report per-root observations:\n{}",
+        text(&explicit)
+    );
+
+    // 2. Native scope choice + native member choice: exits 0 reporting per-root observations even with zero changes.
+    let native_both = Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            py,
+            env!("CARGO_BIN_EXE_macops"),
+            f.home().to_str().unwrap(),
+            &path_env,
+            repo.to_str().unwrap(),
+            "pack",
+            "install",
+            "owner/pack",
+        ])
+        .output()?;
+    assert_eq!(native_both.status.code(), Some(0), "{}", text(&native_both));
+    assert!(
+        text(&native_both).contains("alpha") && text(&native_both).contains("beta"),
+        "{}",
+        text(&native_both)
+    );
+    Ok(())
+}

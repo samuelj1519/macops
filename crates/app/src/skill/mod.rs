@@ -37,18 +37,31 @@ struct Scope {
     worktree: Option<Worktree>,
 }
 impl Scope {
+    fn user(home: Identity) -> Self {
+        let skills = home.path.join(".agents/skills");
+        Self {
+            cwd: home.clone(),
+            skills,
+            start: home,
+            worktree: None,
+        }
+    }
+    fn from_worktree(wt: Worktree, start: Identity) -> Self {
+        let skills = wt.root.path.join(".agents/skills");
+        Self {
+            cwd: wt.root.clone(),
+            skills,
+            start,
+            worktree: Some(wt),
+        }
+    }
     fn resolve(val: &str, ctx: Context<'_>) -> Res<Self> {
         let valid = matches!(val, "user" | "global" | "project") || Path::new(val).is_absolute();
         ok_or(valid, t("skill.err_invalid_scope"))?;
         let home = dispatch::home()?;
         let user = home.path.join(".agents/skills");
         if matches!(val, "user" | "global") || Path::new(val) == user {
-            return Ok(Self {
-                cwd: home.clone(),
-                skills: user,
-                start: home,
-                worktree: None,
-            });
+            return Ok(Self::user(home));
         }
         let start = dispatch::cwd(ctx)?;
         let wt = dispatch::worktree(&start.path, &home.path)?;
@@ -57,12 +70,7 @@ impl Scope {
             val == "project" || Path::new(val) == root,
             t("skill.err_scope_choices"),
         )?;
-        Ok(Self {
-            cwd: wt.root.clone(),
-            skills: root,
-            start,
-            worktree: Some(wt),
-        })
+        Ok(Self::from_worktree(wt, start))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

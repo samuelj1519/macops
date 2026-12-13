@@ -11,9 +11,28 @@ use std::process::{Command, ExitCode, Stdio};
 use std::{env, ffi::OsStr, fmt::Write as _};
 const GIT_ENV: &str = "GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX";
 type Res<T = ()> = Result<T, String>;
-type ReadFn<'a> = &'a dyn Fn() -> Res<(bool, String)>;
+type ReadFn<'a> = &'a dyn Fn() -> ReadbackOutcome;
 type Stat = (u64, u64, Option<(u64, i64, i64, i64, i64)>);
 type Out = io::Result<(ExitCode, Option<bool>)>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectContext {
+    OutsideRepo,
+    Verified(Box<Worktree>, Identity),
+    Unverified(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadbackOutcome {
+    Verified {
+        changed: bool,
+        facts: String,
+    },
+    ConfirmedFailure {
+        exit_code: u8,
+        changed: bool,
+        facts: String,
+    },
+    Unverified(String),
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
     pub(crate) path: PathBuf,
@@ -122,6 +141,19 @@ pub(crate) fn has_git_marker(dir: &Path, home: &Path) -> bool {
             .ancestors()
             .take_while(|c| *c != home)
             .any(|c| c.join(".git").symlink_metadata().is_ok() || git_dir(c).is_some())
+}
+pub(crate) fn project_context(ctx: crate::cli::Context<'_>, home: &Identity) -> ProjectContext {
+    let start = match cwd(ctx) {
+        Ok(dir) => dir,
+        Err(err) => return ProjectContext::Unverified(err),
+    };
+    match worktree(&start.path, &home.path) {
+        Ok(wt) => ProjectContext::Verified(Box::new(wt), start),
+        Err(err) if ctx.project.is_some() || has_git_marker(&start.path, &home.path) => {
+            ProjectContext::Unverified(err)
+        }
+        Err(_) => ProjectContext::OutsideRepo,
+    }
 }
 pub(crate) fn worktree(dir: &Path, home: &Path) -> Res<Worktree> {
     let bad = || t("dispatch.worktree_required").to_owned();
@@ -242,6 +274,7 @@ pub(crate) fn print(line: &str) -> io::Result<()> {
 }
 pub(crate) struct Operation<'a> {
     pub(crate) action: &'a str,
+    pub(crate) action_id: Option<&'a str>,
     pub(crate) key: &'a ObjectKey,
     pub(crate) launch: &'a Launch,
     pub(crate) cwd: &'a Path,
@@ -258,6 +291,7 @@ impl<'a> Operation<'a> {
         let ((action, key, impact), (launch, cwd, args)) = (h, r);
         Self {
             action,
+            action_id: None,
             key,
             launch,
             cwd,
@@ -267,14 +301,31 @@ impl<'a> Operation<'a> {
             impact,
         }
     }
+    pub(crate) fn with_action_id(mut self, id: &'a str) -> Self {
+        self.action_id = Some(id);
+        self
+    }
     pub(crate) fn exec(
         &self,
         p: bool,
         ok: impl FnOnce() -> Res,
         rd: impl Fn() -> Res<(bool, String)>,
     ) -> io::Result<ExitCode> {
-        self.run_plan(p, ok, Some(&rd)).map(|o| o.0)
+        let map = || match rd() {
+            Ok((changed, facts)) => ReadbackOutcome::Verified { changed, facts },
+            Err(err) => ReadbackOutcome::Unverified(err),
+        };
+        self.run_plan_outcome(p, ok, Some(&map)).map(|o| o.0)
     }
+    pub(crate) fn exec_outcome(
+        &self,
+        p: bool,
+        ok: impl FnOnce() -> Res,
+        rd: impl Fn() -> ReadbackOutcome,
+    ) -> io::Result<ExitCode> {
+        self.run_plan_outcome(p, ok, Some(&rd)).map(|o| o.0)
+    }
+    #[cfg(test)]
     pub(crate) fn run(
         &self,
         prev: bool,
@@ -282,16 +333,46 @@ impl<'a> Operation<'a> {
         read: impl Fn() -> Res<(bool, String)>,
         after: impl FnOnce(bool) -> io::Result<()>,
     ) -> io::Result<ExitCode> {
-        let (code, ver) = self.run_plan(prev, check, Some(&read))?;
+        let map = || match read() {
+            Ok((changed, facts)) => ReadbackOutcome::Verified { changed, facts },
+            Err(err) => ReadbackOutcome::Unverified(err),
+        };
+        self.run_outcome(prev, check, map, after)
+    }
+    pub(crate) fn run_outcome(
+        &self,
+        prev: bool,
+        check: impl FnOnce() -> Res,
+        read: impl Fn() -> ReadbackOutcome,
+        after: impl FnOnce(bool) -> io::Result<()>,
+    ) -> io::Result<ExitCode> {
+        let (code, ver) = self.run_plan_outcome(prev, check, Some(&read))?;
         if let Some(v) = ver {
             after(v)?;
         }
         Ok(code)
     }
     pub(crate) fn run_native(&self, p: bool, chk: impl FnOnce() -> Res) -> io::Result<ExitCode> {
-        self.run_plan(p, chk, None).map(|o| o.0)
+        self.run_plan_outcome(p, chk, None).map(|o| o.0)
     }
     pub(crate) fn run_plan(
+        &self,
+        p: bool,
+        ok: impl FnOnce() -> Res,
+        rd: Option<&dyn Fn() -> Res<(bool, String)>>,
+    ) -> Out {
+        let map = rd.map(|f| {
+            move || match f() {
+                Ok((changed, facts)) => ReadbackOutcome::Verified { changed, facts },
+                Err(err) => ReadbackOutcome::Unverified(err),
+            }
+        });
+        match &map {
+            Some(f) => self.run_plan_outcome(p, ok, Some(f)),
+            None => self.run_plan_outcome(p, ok, None),
+        }
+    }
+    pub(crate) fn run_plan_outcome(
         &self,
         p: bool,
         ok: impl FnOnce() -> Res,
@@ -365,7 +446,9 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
                 }
             }
         }
-        let act = i18n::canonical_label(plan.action);
+        let act = plan
+            .action_id
+            .unwrap_or_else(|| i18n::canonical_label(plan.action));
         let doc = serde_json::json!({"action":act,"action_label":plan.action,"preview":true,"manager":plan.key.manager,"id":plan.key.id,"scope":plan.key.scope,"cwd":util::disp(plan.cwd),"argv":full_argv,"env_diff":env_diff,"impact":plan.impact});
         return op::emit_json(&doc);
     }
@@ -412,9 +495,9 @@ fn show_preview(plan: &Operation<'_>) -> io::Result<()> {
 fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out {
     for attempt in 0..2 {
         match read() {
-            Ok((chg, facts)) => {
+            ReadbackOutcome::Verified { changed, facts } => {
                 let st = i18n::pick(
-                    chg,
+                    changed,
                     "dispatch.readback_unchanged",
                     "dispatch.readback_changed",
                 );
@@ -425,10 +508,39 @@ fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out 
                     ("facts", &facts),
                 ];
                 let raw = tf("dispatch.readback_ok", &vs);
-                (if ok && chg { op::changed } else { op::fact })(&sanitize(&raw, false))?;
-                return Ok((code, Some(ok && chg)));
+                (if ok && changed { op::changed } else { op::fact })(&sanitize(&raw, false))?;
+                return Ok((code, Some(ok && changed)));
             }
-            Err(r) => {
+            ReadbackOutcome::ConfirmedFailure {
+                exit_code,
+                changed,
+                facts,
+            } => {
+                if exit_code == 5 {
+                    let vs = [
+                        ("id", key.id.as_str()),
+                        ("scope", &key.scope),
+                        ("err", &facts),
+                    ];
+                    op::warning(&sanitize(&tf("dispatch.readback_unverified", &vs), false))?;
+                } else {
+                    let st = i18n::pick(
+                        changed,
+                        "dispatch.readback_unchanged",
+                        "dispatch.readback_changed",
+                    );
+                    let vs = [
+                        ("id", key.id.as_str()),
+                        ("scope", &key.scope),
+                        ("state", st),
+                        ("facts", &facts),
+                    ];
+                    op::fact(&sanitize(&tf("dispatch.readback_ok", &vs), false))?;
+                }
+                let final_code = if ok { ExitCode::from(exit_code) } else { code };
+                return Ok((final_code, Some(false)));
+            }
+            ReadbackOutcome::Unverified(r) => {
                 let vs = [("id", key.id.as_str()), ("scope", &key.scope), ("err", &r)];
                 op::warning(&sanitize(&tf("dispatch.readback_unverified", &vs), false))?;
                 if attempt == 0 {

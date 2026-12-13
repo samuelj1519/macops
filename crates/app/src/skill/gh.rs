@@ -3,8 +3,8 @@ use super::vercel::{read_head, same_source, skill_name};
 use super::{
     GH, Io, Member, Res, Scope, Skill, catalog, dest, gh_rows, launch, mutation_paths, query,
 };
-use crate::dispatch::{self, Identity, Operation};
-use crate::i18n::{t, tf1, tf2};
+use crate::dispatch::{self, Identity, Operation, ReadbackOutcome};
+use crate::i18n::{self, t, tf1, tf2};
 use crate::native_app::execution::Launch;
 use crate::object::ObjectKey;
 use crate::plugin::codex as codex_plugin;
@@ -90,7 +90,13 @@ fn member_origin(src: &str, actual: &str, (sel, name): &Member) -> bool {
     (!is_path(sel) || Path::new(src).join(id) == dir)
         && local_member(Path::new(src), dir).as_ref() == Ok(name)
 }
-fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Option<Skill>>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GhObserved {
+    Verified(Skill),
+    Missing(String),
+    Conflict(String),
+}
+fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<GhObserved>> {
     let rows = gh_rows(ln, sc, true)?;
     let by_name = super::unique_by(&rows, |r| &r.name);
     let by_path = super::unique_by(&rows, |r| &r.path);
@@ -98,13 +104,19 @@ fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Opt
         let n = &member.1;
         let path = sc.skills.join(n);
         dispatch::path_chain(&sc.cwd.path, &path.join("SKILL.md"))?;
-        match (by_name.get(n), by_path.get(&path)) {
+        let conflict =
+            || GhObserved::Conflict(tf1("skill.err_source_readback_ambiguous", "name", n));
+        Ok(match (by_name.get(n), by_path.get(&path)) {
             (Some(Some(a)), Some(Some(b))) if a == b => {
-                Ok(member_origin(src, &a.source, member).then(|| (*a).clone()))
+                if member_origin(src, &a.source, member) {
+                    GhObserved::Verified((*a).clone())
+                } else {
+                    conflict()
+                }
             }
-            (None, None | Some(Some(_))) | (Some(Some(_)), None) => Ok(None),
-            _ => Err(tf1("skill.err_source_readback_ambiguous", "name", n)),
-        }
+            (None, None) => GhObserved::Missing(n.clone()),
+            _ => conflict(),
+        })
     };
     ms.iter().map(read).collect()
 }
@@ -132,23 +144,51 @@ pub(super) fn install_gh(src: &str, sc: &Scope, reqs: &[String], all: bool, pv: 
     let tag = crate::i18n::pick(all, "skill.tag_member", "skill.tag_pack");
     let imp = format!("{tag} · {}", sels.join(", "));
     let hd = (t("skill.op_install_skill"), &key, imp.as_str());
-    let op = Operation::new(hd, (&ln, &sc.cwd.path, &args), (sc.worktree.is_some(), &[]));
+    let op = Operation::new(hd, (&ln, &sc.cwd.path, &args), (sc.worktree.is_some(), &[]))
+        .with_action_id(i18n::t_en("skill.op_install_skill"));
     let verify = || {
         let same = resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms;
         ok_t(same, "skill.err_preview_changed")
     };
     let read = || {
-        let cur = observed_gh(&ln, sc, src, &ms)?;
-        ok_t(
-            cur.iter().all(Option::is_some),
-            "cap_skills.err_readback_incomplete",
-        )?;
-        let tot = ms.len().to_string();
+        let cur = match observed_gh(&ln, sc, src, &ms) {
+            Ok(v) => v,
+            Err(e) => return ReadbackOutcome::Unverified(e),
+        };
         let chg = before.as_ref().is_some_and(|p| *p != cur);
+        let missing: Vec<_> = cur
+            .iter()
+            .filter_map(|o| match o {
+                GhObserved::Missing(n) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !missing.is_empty() {
+            let names = missing.join(t("cap_skills.list_sep"));
+            return ReadbackOutcome::ConfirmedFailure {
+                exit_code: 5,
+                changed: chg,
+                facts: tf1("cap_skills.err_missing_members", "names", &names),
+            };
+        }
+        let conflicts: Vec<_> = cur
+            .iter()
+            .filter_map(|o| match o {
+                GhObserved::Conflict(err) => Some(err.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !conflicts.is_empty() {
+            return ReadbackOutcome::Unverified(conflicts.join(" / "));
+        }
+        let tot = ms.len().to_string();
         let msg = tf2("skill.confirmed_ratio", "done", &tot, "total", &tot);
-        Ok((chg, msg))
+        ReadbackOutcome::Verified {
+            changed: chg,
+            facts: msg,
+        }
     };
-    Ok(op.run(pv, verify, read, |ok| match (ok, &local) {
+    Ok(op.run_outcome(pv, verify, read, |ok| match (ok, &local) {
         (true, Some(s)) => codex_plugin::hint(&s.path, &sels),
         _ => Ok(()),
     }))
