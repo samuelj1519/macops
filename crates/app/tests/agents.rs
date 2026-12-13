@@ -1024,3 +1024,45 @@ esac
         "invalid MISE_DATA_DIR diagnostic must be preserved on stderr"
     );
 }
+
+#[test]
+fn s3_brew_cask_codex_owns_its_caskroom_payload_launcher() {
+    let env = TestEnv::new("s3-cask-launcher");
+    let prefix = env.root.join("brew");
+    let cask_bin = prefix.join("Caskroom/codex/0.25.0/codex");
+    env.write_exec("brew/Caskroom/codex/0.25.0/codex", "#!/bin/sh\nexit 0\n");
+    env.write(
+        "brew/Caskroom/codex/.metadata/INSTALL_RECEIPT.json",
+        r#"{"source":{"tap":"homebrew/cask","version":"0.25.0"}}"#,
+    );
+    env.write(
+        "brew/Caskroom/codex/.metadata/0.25.0/20260101000000.000/Casks/codex.rb",
+        "# synthetic cask\n",
+    );
+    fs::create_dir_all(prefix.join("bin")).unwrap();
+    symlink(&cask_bin, prefix.join("bin/codex")).unwrap();
+    env.write_exec(
+        "brew/bin/brew",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in --cellar) echo '{}/Cellar';; --caskroom) echo '{}/Caskroom';; --prefix) echo '{}';; esac\n",
+            prefix.display(),
+            prefix.display(),
+            prefix.display()
+        ),
+    );
+    let path_brew = format!("{}:/usr/bin:/bin", prefix.join("bin").display());
+    let out = env
+        .mo()
+        .env("PATH", &path_brew)
+        .args(["app", "show", "codex", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Homebrew cask with its own Caskroom payload launcher must be unique:\n{}",
+        text(&out)
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["manager"], "homebrew", "{doc}");
+    assert_eq!(doc["id"], "homebrew/cask/codex", "{doc}");
+}

@@ -476,11 +476,13 @@ mod tests {
         let empty = snap("/fixture/repo/.agents/skills", &[]);
         let mut fixed_project_ok = 0usize;
         let mut native_choice_ok = 0usize;
+        let mut native_chosen_ok = 0usize;
         for u in subsets {
             for p in subsets {
                 let u_snap = snap("/fixture/home/.agents/skills", u);
                 let p_snap = snap("/fixture/repo/.agents/skills", p);
-                // Fixed project root: ONLY the 4 states where project has both alpha & beta pass.
+                // Fixed project root: ONLY the 4 states where project has both alpha & beta pass,
+                // and flipping user-root contents never alters the fixed-project verdict.
                 let fixed_res = evaluate_fixed(
                     &project,
                     "owner/repo",
@@ -508,15 +510,33 @@ mod tests {
                     &project,
                     MemberPlan::Explicit(&mems),
                     &(empty.clone(), empty.clone()),
-                    (Ok(u_snap), Ok(p_snap)),
+                    (Ok(u_snap.clone()), Ok(p_snap.clone())),
                 );
                 if matches!(native_res, ReadbackOutcome::Verified { .. }) {
                     native_choice_ok += 1;
                 }
                 assert!(matches!(native_res, ReadbackOutcome::Unverified(_)));
+                // Native-chosen members & scope: reports per-root observations without inferring completeness.
+                let chosen_res = evaluate_native_choice(
+                    &user,
+                    &project,
+                    MemberPlan::NativeChosen,
+                    &(empty.clone(), empty.clone()),
+                    (Ok(u_snap), Ok(p_snap)),
+                );
+                if let ReadbackOutcome::Verified { changed, .. } = chosen_res {
+                    native_chosen_ok += 1;
+                    assert_eq!(changed, !u.is_empty() || !p.is_empty());
+                } else {
+                    assert!(
+                        matches!(chosen_res, ReadbackOutcome::Verified { .. }),
+                        "NativeChosen expected Verified, got {chosen_res:?}"
+                    );
+                }
             }
         }
         assert_eq!(fixed_project_ok, 4);
         assert_eq!(native_choice_ok, 0);
+        assert_eq!(native_chosen_ok, 16);
     }
 }

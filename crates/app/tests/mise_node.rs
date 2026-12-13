@@ -1240,3 +1240,85 @@ esac
         }
     }
 }
+
+#[test]
+fn s4b_global_config_leaf_symlink_to_project_refused_and_env_active_preserved() {
+    let env = TestEnv::new("s4b-leaf-symlink-env");
+    let cfg_dir = env.root.join("mise-cfg");
+    let proj = env.root.join("proj");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    let proj_cfg = proj.join("mise.toml");
+    fs::write(&proj_cfg, "[tools]\nnode = \"22\"\n").unwrap();
+    let global_link = cfg_dir.join("config.toml");
+    symlink(&proj_cfg, &global_link).unwrap();
+
+    let writes = env.root.join("mise-writes.log");
+    env.write_exec(
+        "bin/mise",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  case "$a" in
+    unuse|uninstall|upgrade|use) printf '%s\n' "$*" >> "{log}"; exit 0 ;;
+  esac
+done
+case "$*" in
+  *"config ls --json"*)
+    printf '[{{"path":"{g}","tools":["node"],"override":false}}]\n'
+    ;;
+  *"ls --current --json node"*)
+    printf '[{{"source":{{"type":"env"}},"requested_version":"22","version":"22.14.0","installed":true,"active":true}}]\n'
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            log = writes.display(),
+            g = global_link.display(),
+        ),
+    );
+
+    // 1. Env-overridden active source (`type: "env"`, no `path`) must not abort `app ls`
+    let ls = env
+        .mo()
+        .env("MISE_CONFIG_DIR", &cfg_dir)
+        .env("MISE_GLOBAL_CONFIG_FILE", &global_link)
+        .args(["app", "ls", "--manager", "mise"])
+        .output()
+        .unwrap();
+    assert!(
+        ls.status.success(),
+        "env active source broke ls:\n{}",
+        text(&ls)
+    );
+
+    // 2. Global leaf symlink pointing to project/outside file must be refused with exit 4 and 0 writes
+    let refused = env
+        .mo()
+        .env("MISE_CONFIG_DIR", &cfg_dir)
+        .env("MISE_GLOBAL_CONFIG_FILE", &global_link)
+        .args([
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22",
+            "--scope",
+            "global",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused.status.code(),
+        Some(4),
+        "global leaf symlink to project must exit 4:\n{}",
+        text(&refused)
+    );
+    assert!(!writes.exists(), "refused leaf symlink must do 0 writes");
+    assert_eq!(
+        fs::read_to_string(&proj_cfg).unwrap(),
+        "[tools]\nnode = \"22\"\n"
+    );
+}

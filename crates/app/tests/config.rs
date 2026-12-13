@@ -1727,6 +1727,27 @@ fn s4c_home_alias_to_canonical_dest_supports_all_ops_and_rejects_escapes() {
         fs::read_to_string(real_home.join(".zshrc")).unwrap(),
         "export MO_S4C=1\n"
     );
+
+    // Custom non-HOME destDir accessed via a symlink alias to destDir also works
+    let custom_real = env.root.join("custom-dest-real");
+    let custom_alias = env.root.join("custom-dest-alias");
+    fs::create_dir_all(&custom_real).unwrap();
+    symlink(&custom_real, &custom_alias).unwrap();
+    let show_custom = env
+        .mo()
+        .env("FAKE_CHEZMOI_DEST", custom_real.canonicalize().unwrap())
+        .args([
+            "config",
+            "show",
+            custom_alias.join(".zshrc").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        show_custom.status.success(),
+        "custom destDir alias must work:\n{}",
+        text(&show_custom)
+    );
 }
 
 fn install_s4c_forget_chezmoi(env: &TestEnv, src: &Path, flag_file: &Path, count_file: &Path) {

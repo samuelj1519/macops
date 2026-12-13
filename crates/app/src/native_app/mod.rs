@@ -124,9 +124,13 @@ impl Snapshot {
             Kind::Formula => launcher.canonicalize().is_ok_and(|c| {
                 c.starts_with(rec.path.join("bin")) || c.starts_with(rec.path.join("sbin"))
             }),
-            Kind::Cask => launcher
-                .canonicalize()
-                .is_ok_and(|c| c.starts_with(&rec.path)),
+            Kind::Cask => {
+                let payload =
+                    util::canon_or(Path::new(&rec.key.scope).join(&rec.name).join(&rec.version));
+                launcher
+                    .canonicalize()
+                    .is_ok_and(|c| c.starts_with(&payload))
+            }
             Kind::Npm | Kind::Pnpm => node::owns_launcher(rec, launcher),
         }
     }

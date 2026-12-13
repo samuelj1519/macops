@@ -127,7 +127,15 @@ try:
     expected = 1 if scenario == "invalid" else 0
     assert process.wait(timeout=1) == expected, transcript.decode(errors="replace")
     while select.select([master], [], [], 0)[0]:
-        transcript.extend(os.read(master, 65536))
+        try:
+            chunk = os.read(master, 65536)
+        except OSError as error:
+            if error.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        transcript.extend(chunk)
     if scenario == "invalid":
         assert b"Manager must be skills or gh-skill" in transcript, transcript
     if scenario == "incomplete":
@@ -138,5 +146,5 @@ finally:
     if process.poll() is None:
         process.kill()
         process.wait()
-    os.close(slave)
     os.close(master)
+    os.close(slave)

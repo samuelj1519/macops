@@ -239,25 +239,34 @@ impl Session {
         let bad_f = || err(t("mise.err.active_source_format"));
         let mut cur = HashMap::<PathBuf, HashSet<&str>>::new();
         for r in val.as_array().ok_or_else(bad_f)? {
-            let p = r["source"]["path"].as_str().ok_or_else(bad_f)?;
-            let rv = r["requested_version"].as_str().unwrap_or("");
-            cur.entry(canon_or(p.into())).or_default().insert(rv);
+            let src = &r["source"];
+            if let Some(p) = src["path"].as_str() {
+                let rv = r["requested_version"].as_str().unwrap_or("");
+                cur.entry(canon_or(p.into())).or_default().insert(rv);
+            } else if !matches!(src["type"].as_str(), Some("env" | "cli")) {
+                return Err(bad_f());
+            }
         }
         let mut requests = Vec::new();
         let cdir = xdg_dir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config");
         let explicit = ep("MISE_GLOBAL_CONFIG_FILE");
-        let explicit_canon = explicit.as_ref().map(|p| canon_or(p.clone()));
+        let norm_entry = |p: &Path| {
+            p.parent().zip(p.file_name()).map_or_else(
+                || canon_or(p.to_path_buf()),
+                |(dir, f)| canon_or(dir.into()).join(f),
+            )
+        };
+        let explicit_norm = explicit.as_deref().map(norm_entry);
         let global_path = explicit
             .clone()
             .or_else(|| Some(cdir.as_ref()?.join("config.toml")));
         let in_cfg = |p: &Path| {
-            let pc = canon_or(p.to_path_buf());
-            let parent = pc.parent().map(|d| canon_or(d.into()));
+            let parent = p.parent().map(|dir| canon_or(dir.into()));
             parent
                 .zip(cdir.as_ref())
-                .is_some_and(|(d, c)| d.starts_with(c))
+                .is_some_and(|(dir, c)| dir.starts_with(c))
                 || explicit.as_deref() == Some(p)
-                || explicit_canon.as_deref() == Some(pc.as_path())
+                || explicit_norm.as_deref() == Some(norm_entry(p).as_path())
         };
         for row in &listed {
             if !row.declares_node() {

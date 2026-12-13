@@ -230,6 +230,14 @@ impl Session {
                 && let Ok(rel) = p.strip_prefix(dc)
             {
                 self.dest.join(rel)
+            } else if let Some(dc) = &self.dest_canon
+                && let Some(rel) = p.ancestors().skip(1).find_map(|anc| {
+                    (fs::canonicalize(anc).ok().as_deref() == Some(dc.as_path()))
+                        .then(|| p.strip_prefix(anc).ok())
+                        .flatten()
+                })
+            {
+                self.dest.join(rel)
             } else {
                 p.to_path_buf()
             }
