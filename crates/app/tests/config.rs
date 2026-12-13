@@ -1650,3 +1650,185 @@ fn prop_config_directory_actions_match_direct_previews_and_require_membership() 
         },
     );
 }
+
+#[test]
+fn s4c_home_alias_to_canonical_dest_supports_all_ops_and_rejects_escapes() {
+    let env = TestEnv::new("s4c-home-alias");
+    let real_home = env.root.join("real-home");
+    let alias_home = env.root.join("alias-home");
+    let src = env.root.join("chezmoi-src");
+    fs::create_dir_all(&real_home).unwrap();
+    symlink(&real_home, &alias_home).unwrap();
+    init_git_repo(&src);
+    let log = install_fake_chezmoi(&env, &real_home, &src);
+
+    fs::write(src.join("dot_zshrc"), "export MO_S4C=1\n").unwrap();
+    fs::create_dir_all(src.join("mydir")).unwrap();
+    fs::write(src.join("mydir/file"), "inside\n").unwrap();
+    fs::create_dir_all(real_home.join("mydir")).unwrap();
+    fs::write(real_home.join("mydir/file"), "inside\n").unwrap();
+
+    let run = |args: &[&str]| {
+        env.mo()
+            .env("HOME", &alias_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let show = run(&["config", "show", "~/.zshrc"]);
+    assert!(show.status.success(), "show ~/.zshrc:\n{}", text(&show));
+    let show_abs = run(&[
+        "config",
+        "show",
+        alias_home.join(".zshrc").to_str().unwrap(),
+    ]);
+    assert!(
+        show_abs.status.success(),
+        "show $HOME/.zshrc:\n{}",
+        text(&show_abs)
+    );
+
+    for verb in ["apply", "edit", "re-add", "forget"] {
+        let prev = run(&["config", verb, "~/.zshrc", "--preview"]);
+        assert!(
+            prev.status.success(),
+            "preview {verb} ~/.zshrc:\n{}",
+            text(&prev)
+        );
+    }
+    assert!(!log.exists(), "previews must do 0 writes");
+
+    // Out-of-root and directory apply/edit must be rejected with exit 4 and 0 writes
+    for args in [
+        &["config", "apply", "~/../escape"][..],
+        &["config", "apply", "/etc/hosts"][..],
+        &["config", "apply", "~/mydir"][..],
+        &["config", "edit", "~/mydir"][..],
+    ] {
+        let bad = run(args);
+        assert_eq!(
+            bad.status.code(),
+            Some(4),
+            "{args:?} must exit 4:\n{}",
+            text(&bad)
+        );
+    }
+    assert!(!log.exists(), "refused targets must do 0 writes");
+
+    // Real single-file apply via ~/ alias succeeds and creates file in real_home
+    let applied = run(&["config", "apply", "~/.zshrc"]);
+    assert!(
+        applied.status.success(),
+        "apply ~/.zshrc:\n{}",
+        text(&applied)
+    );
+    assert_eq!(
+        fs::read_to_string(real_home.join(".zshrc")).unwrap(),
+        "export MO_S4C=1\n"
+    );
+}
+
+fn install_s4c_forget_chezmoi(env: &TestEnv, src: &Path, flag_file: &Path, count_file: &Path) {
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+dest="{dest}"
+src="{src}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --destination) dest="$2"; shift 2 ;;
+    --destination=*) dest="${{1#--destination=}}"; shift ;;
+    --color=*|--no-pager) shift ;;
+    *) break ;;
+  esac
+done
+sub="${{1:-}}"
+[ $# -gt 0 ] && shift
+case "$sub" in
+  target-path)
+    if [ -f "{flag}" ]; then
+      printf '1\n' >> "{cnt}"
+      if [ "${{FAIL_AFTER:-0}}" = "1" ]; then
+        printf 'dest unreadable\n' >&2
+        exit 1
+      fi
+    fi
+    printf '%s\n' "$dest"
+    ;;
+  source-path)
+    if [ $# -eq 0 ]; then printf '%s\n' "$src"; else printf '%s/dot_keep\n' "$src"; fi
+    ;;
+  managed)
+    for a in "$@"; do
+      case "$a" in --include=dirs) exit 0 ;; esac
+    done
+    printf '%s/.keep\0' "$dest"
+    ;;
+  status) exit 0 ;;
+  forget)
+    touch "{flag}"
+    exit "${{FAKE_FORGET_EXIT:-0}}"
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+        dest = env.home.display(),
+        src = src.display(),
+        flag = flag_file.display(),
+        cnt = count_file.display(),
+    );
+    env.write_exec("bin/chezmoi", &script);
+}
+
+#[test]
+fn s4c_forget_readback_still_managed_vs_unreadable_and_native_exit() {
+    let env = TestEnv::new("s4c-forget-readback");
+    let src = env.root.join("chezmoi-src");
+    init_git_repo(&src);
+    fs::write(src.join("dot_keep"), "v1\n").unwrap();
+    fs::write(env.home.join(".keep"), "v1\n").unwrap();
+
+    let count_file = env.root.join("read-count");
+    let flag_file = env.root.join("did-forget");
+    install_s4c_forget_chezmoi(&env, &src, &flag_file, &count_file);
+
+    // 1. Native 0, target still managed -> exit 0, 1 post-write read, never says "Forgotten"
+    let still = env.run(&["config", "forget", "~/.keep"]);
+    assert_eq!(still.status.code(), Some(0), "{}", text(&still));
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+    assert!(
+        text(&still).contains("Still managed") && !text(&still).contains("Forgotten"),
+        "{}",
+        text(&still)
+    );
+    assert!(env.home.join(".keep").is_file());
+
+    // 2. Native 0, post-write root unreadable -> exit 5, 2 post-write reads, never says "Forgotten"
+    let _ = fs::remove_file(&count_file);
+    let _ = fs::remove_file(&flag_file);
+    let unreadable = env
+        .mo()
+        .env("FAIL_AFTER", "1")
+        .args(["config", "forget", "~/.keep"])
+        .output()
+        .unwrap();
+    assert_eq!(unreadable.status.code(), Some(5), "{}", text(&unreadable));
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+    assert!(
+        !text(&unreadable).contains("Forgotten"),
+        "{}",
+        text(&unreadable)
+    );
+
+    // 3. Native exit 23 -> exit 23 preserved
+    let _ = fs::remove_file(&count_file);
+    let _ = fs::remove_file(&flag_file);
+    let exit23 = env
+        .mo()
+        .env("FAKE_FORGET_EXIT", "23")
+        .args(["config", "forget", "~/.keep"])
+        .output()
+        .unwrap();
+    assert_eq!(exit23.status.code(), Some(23), "{}", text(&exit23));
+}

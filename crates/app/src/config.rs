@@ -2,7 +2,7 @@
 use crate::chezmoi::{self, AdapterError, DiffState, Entry, Kind, Session};
 use crate::cli::{self, ConfigCommand};
 use crate::dispatch::Operation;
-use crate::i18n::{t, tf1};
+use crate::i18n::{self, t, tf1};
 use crate::native_app::execution::Launch;
 use crate::terminal::operation::stop_code;
 use crate::terminal::picker::{self, ActionItem, Flow};
@@ -24,15 +24,27 @@ enum Verb {
     Forget,
 }
 impl Verb {
-    fn info(self) -> (&'static str, &'static str, char) {
+    fn locale_key(self) -> &'static str {
         match self {
-            Self::Show => ("show", t("config.verb.show"), 'v'),
-            Self::Diff => ("diff", t("config.verb.diff"), 'd'),
-            Self::Edit => ("edit", t("config.verb.edit"), 'e'),
-            Self::Apply => ("apply", t("config.verb.apply"), 'a'),
-            Self::ReAdd => ("re-add", t("config.verb.re_add"), 'r'),
-            Self::Add => ("add", t("config.verb.add"), '+'),
-            Self::Forget => ("forget", t("config.verb.forget"), 'f'),
+            Self::Show => "config.verb.show",
+            Self::Diff => "config.verb.diff",
+            Self::Edit => "config.verb.edit",
+            Self::Apply => "config.verb.apply",
+            Self::ReAdd => "config.verb.re_add",
+            Self::Add => "config.verb.add",
+            Self::Forget => "config.verb.forget",
+        }
+    }
+    fn info(self) -> (&'static str, &'static str, char) {
+        let lbl = t(self.locale_key());
+        match self {
+            Self::Show => ("show", lbl, 'v'),
+            Self::Diff => ("diff", lbl, 'd'),
+            Self::Edit => ("edit", lbl, 'e'),
+            Self::Apply => ("apply", lbl, 'a'),
+            Self::ReAdd => ("re-add", lbl, 'r'),
+            Self::Add => ("add", lbl, '+'),
+            Self::Forget => ("forget", lbl, 'f'),
         }
     }
     fn writes(self) -> bool {
@@ -295,7 +307,8 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         (action, &e.key, imp),
         (&launch, e.scope(), &args),
         (false, ek),
-    );
+    )
+    .with_action_id(i18n::t_en(verb.locale_key()));
     let check = || match chezmoi::verify_before_write(e) {
         Ok(true) => Ok(()),
         Ok(false) => Err(t("config.err.plan_stale").into()),

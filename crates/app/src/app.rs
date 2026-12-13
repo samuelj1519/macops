@@ -426,18 +426,11 @@ fn exec_item(v: &View, verb: Verb, item: &Item<'_>, prev: bool, pause: bool) -> 
     };
     let head = (verb.title(), item.key(), t("app.impact.mise"));
     let args = plan.argv();
-    let oper = dispatch::Operation::new(head, (&launch, &plan.directory, &args), (false, ek));
+    let oper = dispatch::Operation::new(head, (&launch, &plan.directory, &args), (false, ek))
+        .with_action_id(verb.title());
     let chk = || ses.recheck(&plan).map_err(|e| mise::reason(&e));
-    let rd = || {
-        let rm = ses.read_removed(&plan).map_err(|e| mise::reason(&e))?;
-        let (kept, gone) = if verb == Verb::Unuse {
-            ("app.verify.request_remains", "app.verify.request_removed")
-        } else {
-            ("app.verify.install_remains", "app.verify.install_removed")
-        };
-        Ok((rm, pick(rm, kept, gone).into()))
-    };
-    let (code, ver) = oper.run_plan(prev, chk, Some(&rd))?;
+    let rd = || ses.read_outcome(&plan);
+    let (code, ver) = oper.run_plan_outcome(prev, chk, Some(&rd))?;
     if pause {
         op::return_if_needed(ver.unwrap_or(prev))?;
     }

@@ -113,7 +113,9 @@ impl Entry {
 }
 pub(crate) struct Session {
     home: PathBuf,
+    home_canon: Option<PathBuf>,
     dest: PathBuf,
+    dest_canon: Option<PathBuf>,
     risky_source: bool,
 }
 
@@ -129,11 +131,19 @@ impl Session {
         let risky = scan_source(&src)?;
         let target = PathBuf::from(run_str(None, &["target-path"])?.trim_end_matches('\n'));
         ok_or(target.is_absolute(), t("chezmoi.err.invalid_target"))?;
+        let dest = lexical(&target);
+        let home_canon = fs::canonicalize(&home).ok();
+        let dest_canon = fs::canonicalize(&dest).ok();
         Ok(Self {
             home,
-            dest: lexical(&target),
+            home_canon,
+            dest,
+            dest_canon,
             risky_source: risky,
         })
+    }
+    fn home_matches_dest(&self) -> bool {
+        self.dest == self.home || (self.home_canon.is_some() && self.home_canon == self.dest_canon)
     }
     pub(crate) fn dest_dir(&self) -> &Path {
         &self.dest
@@ -199,12 +209,30 @@ impl Session {
     }
     pub(crate) fn open_path(&self, raw: &str) -> Res<Vec<Entry>> {
         ok_or(!raw.contains('\0'), t("chezmoi.err.nul_byte"))?;
+        let home_base = if self.home_matches_dest() {
+            &self.dest
+        } else {
+            &self.home
+        };
         let exp = if let Some(r) = raw.strip_prefix("~/") {
-            self.home.join(r.trim_start_matches('/'))
+            home_base.join(r.trim_start_matches('/'))
         } else if raw == "~" {
-            self.home.clone()
+            home_base.clone()
         } else if Path::new(raw).is_absolute() {
-            PathBuf::from(raw)
+            let p = Path::new(raw);
+            if p.starts_with(&self.dest) {
+                p.to_path_buf()
+            } else if self.home_matches_dest()
+                && let Ok(rel) = p.strip_prefix(&self.home)
+            {
+                self.dest.join(rel)
+            } else if let Some(dc) = &self.dest_canon
+                && let Ok(rel) = p.strip_prefix(dc)
+            {
+                self.dest.join(rel)
+            } else {
+                p.to_path_buf()
+            }
         } else {
             self.dest.join(raw)
         };
@@ -300,7 +328,7 @@ impl Session {
         let rel = d(path.strip_prefix(&self.dest).unwrap_or(path));
         Entry {
             path: path.into(),
-            display: if self.dest == self.home {
+            display: if self.home_matches_dest() {
                 format!("~/{rel}")
             } else {
                 d(path)

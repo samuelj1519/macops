@@ -5,7 +5,11 @@ pub(crate) mod node;
 use crate::i18n::{t, tf, tf1};
 use crate::terminal::operation::{stop, stop_code};
 use crate::util::{self, ok_or as ensure};
-use crate::{dispatch::Operation, object::ObjectKey, terminal::operation as op};
+use crate::{
+    dispatch::{Operation, ReadbackOutcome},
+    object::ObjectKey,
+    terminal::operation as op,
+};
 use execution::{Launch, Workspace, physical};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -289,7 +293,8 @@ impl Inventory {
             || cur.issue(&sc.0, nm).is_some()
             || hits.next() != old
             || hits.next().is_some()
-            || (plan.action == Action::Install && util::present(&sc.0.join(&plan.name))?);
+            || (plan.action == Action::Install
+                && brew_install_occupied(plan.before.manager, &sc.0, &plan.name)?);
         ensure(!bad, t("native_app.err.changed_after_preview"))
     }
     fn cwd(&self, plan: &Plan) -> Result<PathBuf> {
@@ -324,13 +329,21 @@ impl Inventory {
             env.push("HOMEBREW_PREFIX");
         }
         let head = (act, &pl.key, pl.effects());
-        let oper = Operation::new(head, (&pl.before.launch, &cwd, &pl.args), (false, &env));
+        let oper = Operation::new(head, (&pl.before.launch, &cwd, &pl.args), (false, &env))
+            .with_action_id(act);
         let chk = || pl.warning.clone().map_or_else(|| self.recheck(pl), Err);
         let obs = || {
-            let ws = self.ws(pl.before.manager)?;
-            observe_plan(pl, &inspect(pl.before.manager, &pl.before.entry, ws)?)
+            let ws = match self.ws(pl.before.manager) {
+                Ok(w) => w,
+                Err(e) => return ReadbackOutcome::Unverified(e),
+            };
+            let snap = match inspect(pl.before.manager, &pl.before.entry, ws) {
+                Ok(s) => s,
+                Err(e) => return ReadbackOutcome::Unverified(e),
+            };
+            observe_plan_outcome(pl, &snap)
         };
-        let (code, ver) = oper.run_plan(prev, chk, Some(&obs))?;
+        let (code, ver) = oper.run_plan_outcome(prev, chk, Some(&obs))?;
         if pause {
             op::return_if_needed(ver.unwrap_or(prev))?;
         }
@@ -455,6 +468,13 @@ impl Plan {
         }
     }
 }
+fn brew_install_occupied(manager: Manager, scope_root: &Path, name: &str) -> Result<bool> {
+    if manager == Manager::Brew {
+        util::present(&scope_root.join(name))
+    } else {
+        Ok(false)
+    }
+}
 fn prepare_plan(
     b: &Arc<Snapshot>,
     act: Action,
@@ -475,8 +495,7 @@ fn prepare_plan(
     let mut hits = b.matches(sc, nm);
     let first = hits.next();
     ensure(hits.next().is_none(), t("native_app.limit.multi_install"))?;
-    let disk =
-        act == Action::Install && b.manager == Manager::Brew && util::present(&sc.0.join(nm))?;
+    let disk = act == Action::Install && brew_install_occupied(b.manager, &sc.0, nm)?;
     match (act, first) {
         (Action::Install, Some(_)) => return Err(t("native_app.err.target_exists").into()),
         (Action::Install, None) if disk => return Err(t("native_app.err.target_exists").into()),
@@ -508,10 +527,22 @@ fn prepare_plan(
         warning,
     })
 }
+#[cfg(test)]
 fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
-    let sc = after.scope(&plan.key)?;
+    match observe_plan_outcome(plan, after) {
+        ReadbackOutcome::Verified { changed, facts } => Ok((changed, facts)),
+        ReadbackOutcome::ConfirmedFailure { facts, .. } | ReadbackOutcome::Unverified(facts) => {
+            Err(facts)
+        }
+    }
+}
+fn observe_plan_outcome(plan: &Plan, after: &Snapshot) -> ReadbackOutcome {
+    let sc = match after.scope(&plan.key) {
+        Ok(s) => s,
+        Err(e) => return ReadbackOutcome::Unverified(e),
+    };
     if let Some(r) = after.issue(&sc.0, Some(&plan.name)) {
-        return Err(r.into());
+        return ReadbackOutcome::Unverified(r.into());
     }
     let mut hits = after.matches(sc, &plan.name);
     let row = hits.next();
@@ -519,18 +550,28 @@ fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
         !matches!(sc.1, Kind::Formula | Kind::Cask) || row.is_none_or(|r| r.key.id == plan.key.id);
     let ok =
         hits.next().is_none() && id_ok && row.is_none_or(|r| r.members == 1 && r.blocked.is_none());
-    ensure(ok, t("native_app.err.instance_unverified"))?;
+    if !ok {
+        return ReadbackOutcome::Unverified(t("native_app.err.instance_unverified").into());
+    }
     let old = plan.selected.map(|i| &plan.before.records[i]);
-    Ok(match (plan.action, old, row) {
+    match (plan.action, old, row) {
         (Action::Uninstall, Some(o), None) => {
             let p = matches!(o.kind, Kind::Formula | Kind::Cask)
                 .then(|| sc.0.join(&o.name))
                 .unwrap_or_else(|| o.path.clone());
-            if util::present(&p)? {
-                (false, t("native_app.obs.record_removed_path_exists").into())
-            } else {
-                let k = ["native_app.obs.removed", "native_app.obs.cask_removed"];
-                (true, t(k[usize::from(sc.1 == Kind::Cask)]).into())
+            match util::present(&p) {
+                Err(e) => ReadbackOutcome::Unverified(e),
+                Ok(true) => ReadbackOutcome::Verified {
+                    changed: false,
+                    facts: t("native_app.obs.record_removed_path_exists").into(),
+                },
+                Ok(false) => {
+                    let k = ["native_app.obs.removed", "native_app.obs.cask_removed"];
+                    ReadbackOutcome::Verified {
+                        changed: true,
+                        facts: t(k[usize::from(sc.1 == Kind::Cask)]).into(),
+                    }
+                }
             }
         }
         (Action::Install, _, Some(r)) => {
@@ -539,12 +580,22 @@ fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
                 && r.version != want
             {
                 let vs = [("want", want), ("got", r.version.as_str())];
-                return Err(tf("native_app.err.version_mismatch", &vs));
+                return ReadbackOutcome::ConfirmedFailure {
+                    exit_code: 5,
+                    changed: true,
+                    facts: tf("native_app.err.version_mismatch", &vs),
+                };
             }
             let d = r.details();
-            (true, tf1("native_app.obs.installed", "details", &d))
+            ReadbackOutcome::Verified {
+                changed: true,
+                facts: tf1("native_app.obs.installed", "details", &d),
+            }
         }
-        (Action::Install, _, None) => (false, t("native_app.obs.install_missing").into()),
+        (Action::Install, _, None) => ReadbackOutcome::Verified {
+            changed: false,
+            facts: t("native_app.obs.install_missing").into(),
+        },
         (Action::Upgrade { .. }, Some(o), Some(r)) if o.version != r.version => {
             let det = r.details();
             let vs = [
@@ -552,15 +603,27 @@ fn observe_plan(plan: &Plan, after: &Snapshot) -> Result<(bool, String)> {
                 ("new", &r.version),
                 ("details", &det),
             ];
-            (true, tf("native_app.obs.upgraded", &vs))
+            ReadbackOutcome::Verified {
+                changed: true,
+                facts: tf("native_app.obs.upgraded", &vs),
+            }
         }
         (Action::Upgrade { .. }, _, Some(r)) => {
             let d = r.details();
-            (false, tf1("native_app.obs.unchanged", "details", &d))
+            ReadbackOutcome::Verified {
+                changed: false,
+                facts: tf1("native_app.obs.unchanged", "details", &d),
+            }
         }
-        (Action::Upgrade { .. }, _, None) => (false, t("native_app.obs.upgrade_missing").into()),
-        (Action::Uninstall, _, _) => (false, t("native_app.obs.still_present").into()),
-    })
+        (Action::Upgrade { .. }, _, None) => ReadbackOutcome::Verified {
+            changed: false,
+            facts: t("native_app.obs.upgrade_missing").into(),
+        },
+        (Action::Uninstall, _, _) => ReadbackOutcome::Verified {
+            changed: false,
+            facts: t("native_app.obs.still_present").into(),
+        },
+    }
 }
 fn is_exec(p: &Path) -> Result<()> {
     let m = p.metadata().map_err(|e| e.to_string())?;

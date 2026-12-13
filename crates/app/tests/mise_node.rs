@@ -1027,3 +1027,216 @@ fi
         },
     );
 }
+
+fn seed_s4b_equiv_mise(
+    env: &TestEnv,
+    write_log: &Path,
+    g_real: &Path,
+    p_real: &Path,
+    p_alias: &Path,
+    py: &Path,
+) {
+    let fake_mise = format!(
+        r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  case "$a" in
+    unuse)
+      printf '%s\n' "$*" >> "{log}"
+      case "$*" in
+        *"--global"*) printf '[tools]\n' > "{g_real}" ;;
+        *) printf '[tools]\n' > "{p_real}" ;;
+      esac
+      exit 0
+      ;;
+  esac
+done
+case "$*" in
+  *"config ls --json"*)
+    if [ -n "${{MISE_CEILING_PATHS:-}}" ]; then
+      printf '[{{"path":"{g_real}","tools":["node"],"override":false}}]\n'
+    else
+      printf '[{{"path":"{p_alias}","tools":["node"],"override":false}},{{"path":"{py}","tools":["python"],"override":false}},{{"path":"{g_real}","tools":["node"],"override":false}}]\n'
+    fi
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+        log = write_log.display(),
+        g_real = g_real.display(),
+        p_real = p_real.display(),
+        p_alias = p_alias.display(),
+        py = py.display(),
+    );
+    env.write_exec("bin/mise", &fake_mise);
+}
+
+#[test]
+fn s4b_equivalent_config_and_entry_paths_ignore_unrelated_python_and_node_options() {
+    let env = TestEnv::new("s4b-equiv-paths");
+    let (real_cfg_dir, alias_cfg_dir) = (
+        env.root.join("real-mise-cfg"),
+        env.root.join("alias-mise-cfg"),
+    );
+    fs::create_dir_all(&real_cfg_dir).unwrap();
+    symlink(&real_cfg_dir, &alias_cfg_dir).unwrap();
+    let (real_global, alias_global) = (
+        real_cfg_dir.join("config.toml"),
+        alias_cfg_dir.join("config.toml"),
+    );
+    fs::write(&real_global, "[tools]\nnode = \"22\"\n").unwrap();
+
+    let (real_proj, alias_proj) = (env.root.join("real-proj"), env.root.join("alias-proj"));
+    fs::create_dir_all(&real_proj).unwrap();
+    symlink(&real_proj, &alias_proj).unwrap();
+    let (real_proj_cfg, alias_proj_cfg) =
+        (real_proj.join("mise.toml"), alias_proj.join("mise.toml"));
+    fs::write(&real_proj_cfg, "[tools]\nnode = \"22\"\n").unwrap();
+    let py_file = real_proj.join(".python-version");
+    fs::write(&py_file, "latest\n").unwrap();
+
+    let write_log = env.root.join("mise-writes.log");
+    seed_s4b_equiv_mise(
+        &env,
+        &write_log,
+        &real_global,
+        &real_proj_cfg,
+        &alias_proj_cfg,
+        &py_file,
+    );
+
+    let run = |args: &[&str]| {
+        env.mo()
+            .current_dir(&alias_proj)
+            .env("MISE_CONFIG_DIR", &real_cfg_dir)
+            .env("MISE_GLOBAL_CONFIG_FILE", &alias_global)
+            .env("NODE_OPTIONS", "--inspect")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run(&["app", "ls", "--manager", "mise"]).status.success());
+    let proj_s = alias_proj.to_str().unwrap();
+    for scope in ["global", "project"] {
+        let prev = run(&[
+            "app",
+            "unuse",
+            "--manager",
+            "mise",
+            "--id",
+            "node@22",
+            "--scope",
+            scope,
+            "--project-dir",
+            proj_s,
+            "--preview",
+        ]);
+        assert!(prev.status.success(), "{scope} preview:\n{}", text(&prev));
+    }
+    assert!(!write_log.exists(), "previews must not write");
+
+    let unuse = run(&[
+        "app",
+        "unuse",
+        "--manager",
+        "mise",
+        "--id",
+        "node@22",
+        "--scope",
+        "project",
+        "--project-dir",
+        proj_s,
+    ]);
+    assert!(unuse.status.success(), "project unuse:\n{}", text(&unuse));
+    assert_eq!(fs::read_to_string(&write_log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn s4b_unuse_multiplicity_readback_counterexamples_and_native_exit() {
+    for (mode, expected_code, expect_retry, expect_24_missing, expect_unchanged) in [
+        ("reduce_sibling", 5, false, true, false),
+        ("exact", 0, false, false, false),
+        ("unchanged", 0, false, false, true),
+        ("corrupt", 5, true, false, false),
+        ("exit23", 23, false, false, false),
+    ] {
+        let env = TestEnv::new(&format!("s4b-mult-{mode}"));
+        let proj = env.root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let cfg = proj.join("mise.toml");
+        fs::write(&cfg, "[tools]\nnode = [\"22\", \"24\", \"24\"]\n").unwrap();
+
+        let fake_mise = format!(
+            r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  case "$a" in
+    unuse)
+      case "$MODE" in
+        reduce_sibling) printf '[tools]\nnode = ["24"]\n' > "{cfg}"; exit 0 ;;
+        exact) printf '[tools]\nnode = ["24", "24"]\n' > "{cfg}"; exit 0 ;;
+        unchanged) exit 0 ;;
+        corrupt) printf '[tools\nnode = [\n' > "{cfg}"; exit 0 ;;
+        exit23) printf '[tools]\nnode = ["24"]\n' > "{cfg}"; exit 23 ;;
+      esac
+      ;;
+  esac
+done
+case "$*" in
+  *"config ls --json"*)
+    if [ -n "${{MISE_CEILING_PATHS:-}}" ]; then
+      printf '[]\n'
+    else
+      printf '[{{"path":"{cfg}","tools":["node"],"override":false}}]\n'
+    fi
+    ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            cfg = cfg.display(),
+        );
+        env.write_exec("bin/mise", &fake_mise);
+
+        let out = env
+            .mo()
+            .current_dir(&proj)
+            .env("MODE", mode)
+            .args([
+                "app",
+                "unuse",
+                "--manager",
+                "mise",
+                "--id",
+                "node@22",
+                "--scope",
+                "project",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "mode={mode} expected exit {expected_code}:\n{}",
+            text(&out)
+        );
+        let combined = text(&out);
+        let retried = combined.contains("Retrying read-only query");
+        assert_eq!(
+            retried, expect_retry,
+            "mode={mode} retry mismatch (expected {expect_retry}):\n{combined}",
+        );
+        if expect_24_missing {
+            assert!(
+                combined.contains("24 (1/2)"),
+                "mode={mode} must name reduced sibling 24 (1/2):\n{combined}"
+            );
+        }
+        if expect_unchanged {
+            assert!(
+                combined.contains("no change observed"),
+                "mode={mode} must report no change observed:\n{combined}"
+            );
+        }
+    }
+}

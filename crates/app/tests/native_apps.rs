@@ -2177,3 +2177,242 @@ esac
         },
     );
 }
+
+#[allow(clippy::unwrap_used, reason = "integration test fixture helper")]
+fn seed_s4a_share_stubs(
+    env: &TestEnv,
+    npm_prefix: &Path,
+    pnpm_home: &Path,
+    brew_prefix: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+) {
+    fs::create_dir_all(npm_prefix.join("share")).unwrap();
+    seed_npm_pkg(npm_prefix, "npm", "10.0.0");
+    let pnpm_global = pnpm_home.join("global/v11");
+    fs::create_dir_all(pnpm_home.join("bin")).unwrap();
+    fs::create_dir_all(pnpm_global.join("share")).unwrap();
+    fs::create_dir_all(brew_prefix.join("Cellar/share")).unwrap();
+
+    let (npm_log, pnpm_log, brew_log) = (
+        env.root.join("npm-writes.log"),
+        env.root.join("pnpm-writes.log"),
+        env.root.join("brew-writes.log"),
+    );
+    env.write_exec("bin/node", "#!/bin/sh\nexec \"$@\"\n");
+    env.write_exec(
+        "bin/npm",
+        &format!(
+            "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *--version*) printf '10.0.0\\n' ;;\n  *install*) printf '%s\\n' \"$*\" >> \"{}\" ; mkdir -p \"{}/lib/node_modules/share\" ; printf '{{\"name\":\"share\",\"version\":\"1.0.0\"}}\\n' > \"{}/lib/node_modules/share/package.json\" ;;\n  *) exit 91 ;;\nesac\n",
+            npm_log.display(),
+            npm_prefix.display(),
+            npm_prefix.display(),
+        ),
+    );
+    env.write_exec(
+        "bin/pnpm",
+        &format!(
+            "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *--version*) printf '11.0.0\\n' ;;\n  *add*) printf '%s\\n' \"$*\" >> \"{}\" ; mkdir -p \"{}/g-share/node_modules/share\" ; printf '{{\"name\":\"share\",\"version\":\"1.0.0\"}}\\n' > \"{}/g-share/node_modules/share/package.json\" ; printf '{{\"dependencies\":{{\"share\":\"1.0.0\"}}}}\\n' > \"{}/g-share/package.json\" ; ln -s g-share \"{}/share-link\" ;;\n  *) exit 92 ;;\nesac\n",
+            pnpm_log.display(),
+            pnpm_global.display(),
+            pnpm_global.display(),
+            pnpm_global.display(),
+            pnpm_global.display(),
+        ),
+    );
+    env.write_exec(
+        "brew-prefix/bin/brew",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            brew_log.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        env.root.join("bin").display(),
+        brew_prefix.join("bin").display(),
+    );
+    (npm_log, pnpm_log, brew_log, path)
+}
+
+#[test]
+fn s4a_npm_and_pnpm_install_share_ignores_plain_dir_while_brew_blocks() {
+    let env = TestEnv::new("s4a-share-dir");
+    let npm_prefix = env.root.join("npm-prefix");
+    let pnpm_home = env.root.join("pnpm-home");
+    let brew_prefix = env.root.join("brew-prefix");
+    let (npm_log, pnpm_log, brew_log, path) =
+        seed_s4a_share_stubs(&env, &npm_prefix, &pnpm_home, &brew_prefix);
+
+    for (mgr, log) in [("npm", &npm_log), ("pnpm", &pnpm_log)] {
+        let preview = env
+            .mo()
+            .env("PATH", &path)
+            .env("NPM_CONFIG_PREFIX", &npm_prefix)
+            .env("PNPM_HOME", &pnpm_home)
+            .args([
+                "app",
+                "install",
+                "--manager",
+                mgr,
+                "--id",
+                "share",
+                "--scope",
+                "global",
+                "--preview",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            preview.status.success(),
+            "{mgr} preview failed:\n{}",
+            text(&preview)
+        );
+        assert!(!log.exists(), "{mgr} preview must not write");
+
+        let run = env
+            .mo()
+            .env("PATH", &path)
+            .env("NPM_CONFIG_PREFIX", &npm_prefix)
+            .env("PNPM_HOME", &pnpm_home)
+            .args([
+                "app",
+                "install",
+                "--manager",
+                mgr,
+                "--id",
+                "share",
+                "--scope",
+                "global",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{mgr} install failed:\n{}",
+            text(&run)
+        );
+        assert_eq!(
+            fs::read_to_string(log).unwrap().lines().count(),
+            1,
+            "{mgr} must execute exactly 1 write"
+        );
+    }
+
+    for extra in [&["--preview"][..], &[][..]] {
+        let out = env
+            .mo()
+            .env("PATH", &path)
+            .args([
+                "app",
+                "install",
+                "--manager",
+                "homebrew",
+                "--id",
+                "homebrew/core/share",
+                "--scope",
+                "global",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "brew occupied Cellar/share ({extra:?}) must exit 4:\n{}",
+            text(&out)
+        );
+    }
+    assert!(!brew_log.exists(), "refused brew install must do 0 writes");
+}
+
+#[test]
+fn s4a_npm_exact_version_mismatch_fails_in_single_read_and_preserves_native_exit() {
+    let env = TestEnv::new("s4a-npm-version-mismatch");
+    let npm_prefix = env.root.join("npm-prefix");
+    fs::create_dir_all(npm_prefix.join("lib/node_modules/npm")).unwrap();
+    fs::write(
+        npm_prefix.join("lib/node_modules/npm/package.json"),
+        r#"{"name":"npm","version":"10.0.0"}"#,
+    )
+    .unwrap();
+    env.write_exec("bin/node", "#!/bin/sh\nexec \"$@\"\n");
+    env.write_exec(
+        "bin/npm",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+  *"--version"*) printf '10.0.0\n' ;;
+  *"install"*)
+    mkdir -p "{prefix}/lib/node_modules/demo"
+    printf '{{"name":"demo","version":"2.0.0"}}\n' > "{prefix}/lib/node_modules/demo/package.json"
+    exit "${{FAKE_NPM_EXIT:-0}}"
+    ;;
+  *) exit 93 ;;
+esac
+"#,
+            prefix = npm_prefix.display(),
+        ),
+    );
+
+    // Native 0 installing wrong version -> exit 5, 1 read (no retry), mentions both versions
+    let mismatch = env
+        .mo()
+        .env("NPM_CONFIG_PREFIX", &npm_prefix)
+        .args([
+            "app",
+            "install",
+            "--manager",
+            "npm",
+            "--id",
+            "demo@1.2.3",
+            "--scope",
+            "global",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        mismatch.status.code(),
+        Some(5),
+        "exact npm version mismatch must exit 5:\n{}",
+        text(&mismatch)
+    );
+    let combined = text(&mismatch);
+    assert!(
+        combined.contains("1.2.3") && combined.contains("2.0.0"),
+        "output must report requested and actual versions:\n{combined}",
+    );
+    assert!(
+        !combined.contains("Retrying read-only query"),
+        "confirmed version mismatch must not retry readback:\n{combined}",
+    );
+
+    // Reset and test native exit 23 -> exit 23 preserved
+    fs::remove_dir_all(npm_prefix.join("lib/node_modules/demo")).unwrap();
+    let exit23 = env
+        .mo()
+        .env("NPM_CONFIG_PREFIX", &npm_prefix)
+        .env("FAKE_NPM_EXIT", "23")
+        .args([
+            "app",
+            "install",
+            "--manager",
+            "npm",
+            "--id",
+            "demo@1.2.3",
+            "--scope",
+            "global",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit23.status.code(),
+        Some(23),
+        "native non-zero exit 23 must be preserved:\n{}",
+        text(&exit23)
+    );
+}

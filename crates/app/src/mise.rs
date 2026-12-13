@@ -1,5 +1,6 @@
 //! mise adapter: read-only queries invoke native mise or read its data directory directly; writes verify before execution.
-use crate::i18n::{t, tf1, tf2};
+use crate::dispatch::ReadbackOutcome;
+use crate::i18n::{pick, t, tf1, tf2};
 use crate::object::ObjectKey;
 use crate::util::{self, canon_or, disp as d, env_path as ep};
 use source::Listed;
@@ -223,10 +224,16 @@ impl Session {
             vec![]
         };
         let listed = self.config_ls()?;
-        // Reject dynamic inputs before evaluating current versions. Read the
-        // selected declarations again after the last external query.
+        // Reject dynamic inputs before evaluating current versions. Only parse Node
+        // requests for configs that actually declare Node so unrelated Python configs
+        // cannot invalidate verified Node declarations.
         for l in &listed {
-            l.requests(&l.entry.canonicalize().map_err(unverified)?)?;
+            let canon = l.entry.canonicalize().map_err(unverified)?;
+            if l.declares_node() {
+                l.requests(&canon)?;
+            } else {
+                l.check_dynamic(&canon)?;
+            }
         }
         let val = self.json(&["ls", "--current", "--json", "node"])?;
         let bad_f = || err(t("mise.err.active_source_format"));
@@ -239,22 +246,21 @@ impl Session {
         let mut requests = Vec::new();
         let cdir = xdg_dir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config");
         let explicit = ep("MISE_GLOBAL_CONFIG_FILE");
+        let explicit_canon = explicit.as_ref().map(|p| canon_or(p.clone()));
         let global_path = explicit
             .clone()
             .or_else(|| Some(cdir.as_ref()?.join("config.toml")));
         let in_cfg = |p: &Path| {
-            let parent = p.parent().map(|d| canon_or(d.into()));
+            let pc = canon_or(p.to_path_buf());
+            let parent = pc.parent().map(|d| canon_or(d.into()));
             parent
                 .zip(cdir.as_ref())
                 .is_some_and(|(d, c)| d.starts_with(c))
                 || explicit.as_deref() == Some(p)
+                || explicit_canon.as_deref() == Some(pc.as_path())
         };
         for row in &listed {
-            if !row
-                .tools
-                .iter()
-                .any(|s| matches!(s.as_str(), "node" | "core:node" | "nodejs"))
-            {
+            if !row.declares_node() {
                 continue;
             }
             let id = file_id(&row.entry).ok_or_else(|| unverified(d(&row.entry)))?;
@@ -328,37 +334,87 @@ impl Session {
         }
     }
 
-    pub(crate) fn read_removed(&self, plan: &NodePlan<'_>) -> Res<bool> {
+    pub(crate) fn read_outcome(&self, plan: &NodePlan<'_>) -> ReadbackOutcome {
         match &plan.target {
             NodeTarget::Unuse { request, neighbors } => {
                 let path = &request.canonical;
                 let after = match fs::read_to_string(path) {
-                    Ok(txt) => node_requests(path, path, &txt)?,
+                    Ok(txt) => match node_requests(path, path, &txt) {
+                        Ok(v) => v,
+                        Err(e) => return ReadbackOutcome::Unverified(reason(&e)),
+                    },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                    Err(e) => return Err(rb_err(&read_file_msg(path, &e))),
+                    Err(e) => {
+                        return ReadbackOutcome::Unverified(reason(&rb_err(&read_file_msg(
+                            path, &e,
+                        ))));
+                    }
                 };
                 let remaining = request_counts(&after);
-                let lost =
-                    |(s, n): &(String, usize)| remaining.get(s.as_str()).is_none_or(|m| m < n);
-                if neighbors.borrow().iter().any(lost) {
-                    return Err(rb_err(t("mise.err.neighbor_changed")));
+                let reduced: Vec<String> = neighbors
+                    .borrow()
+                    .iter()
+                    .filter_map(|(s, n)| {
+                        let got = remaining.get(s.as_str()).copied().unwrap_or(0);
+                        (got < *n).then(|| format!("{s} ({got}/{n})"))
+                    })
+                    .collect();
+                if !reduced.is_empty() {
+                    let msg = format!(
+                        "{} · {}",
+                        t("mise.err.neighbor_changed"),
+                        reduced.join(", ")
+                    );
+                    return ReadbackOutcome::ConfirmedFailure {
+                        exit_code: 5,
+                        changed: true,
+                        facts: msg,
+                    };
                 }
-                Ok(!remaining.contains_key(request.literal.as_str()))
+                let removed = !remaining.contains_key(request.literal.as_str());
+                let facts = pick(
+                    removed,
+                    "app.verify.request_remains",
+                    "app.verify.request_removed",
+                );
+                ReadbackOutcome::Verified {
+                    changed: removed,
+                    facts: facts.into(),
+                }
             }
             NodeTarget::Uninstall(target) => {
                 let path = &target.canonical;
                 match fs::symlink_metadata(path) {
-                    Ok(_) => return Ok(false),
+                    Ok(_) => {
+                        return ReadbackOutcome::Verified {
+                            changed: false,
+                            facts: t("app.verify.install_remains").into(),
+                        };
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(rb_err(&read_file_msg(path, &e))),
+                    Err(e) => {
+                        return ReadbackOutcome::Unverified(reason(&rb_err(&read_file_msg(
+                            path, &e,
+                        ))));
+                    }
                 }
-                let rows = self
-                    .installed_node_checked()
-                    .map_err(|e| rb_err(&reason(&e)))?;
+                let rows = match self.installed_node_checked() {
+                    Ok(v) => v,
+                    Err(e) => return ReadbackOutcome::Unverified(reason(&rb_err(&reason(&e)))),
+                };
                 let expected = canon_or(path.clone());
-                Ok(!rows
+                let removed = !rows
                     .iter()
-                    .any(|i| i.installed && i.version == target.version && i.canonical == expected))
+                    .any(|i| i.installed && i.version == target.version && i.canonical == expected);
+                let facts = pick(
+                    removed,
+                    "app.verify.install_remains",
+                    "app.verify.install_removed",
+                );
+                ReadbackOutcome::Verified {
+                    changed: removed,
+                    facts: facts.into(),
+                }
             }
         }
     }

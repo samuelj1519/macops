@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     i18n::{t, tf1, tf2},
-    util::disp as d,
+    util::{canon_or, disp as d},
 };
 use serde::Deserialize;
 use std::{
@@ -21,6 +21,29 @@ pub(super) struct Listed {
     pub(super) override_flag: bool,
 }
 impl Listed {
+    pub(super) fn declares_node(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|s| matches!(s.as_str(), "node" | "core:node" | "nodejs"))
+    }
+    pub(super) fn check_dynamic(&self, canon: &Path) -> Res<()> {
+        if !is_toml(canon) {
+            return Ok(());
+        }
+        let text = read_config(canon)?;
+        let path = d(&self.entry);
+        let doc = toml::from_str(&text).ok();
+        if let Some(r) = dynamic_reason_in(&text, doc.as_ref()) {
+            return Err(err(tf2(
+                "mise.err.dynamic_config",
+                "reason",
+                r,
+                "path",
+                &path,
+            )));
+        }
+        Ok(())
+    }
     pub(super) fn requests(&self, canon: &Path) -> Res<(Vec<String>, bool)> {
         let text = read_config(canon)?;
         let path = d(&self.entry);
@@ -72,12 +95,20 @@ impl Session {
             return (Class::VersionFile, None);
         }
         if let Some(p) = &self.project {
+            let entry_dir = l.entry.parent().map(|d| canon_or(d.into()));
             let mut parents = p.ancestors().take_while(|a| !cs.iter().any(|c| c == a));
-            if parents.any(|a| l.entry.starts_with(a) && canon.starts_with(a)) {
+            if parents.any(|a| {
+                entry_dir.as_deref().is_some_and(|d| d.starts_with(a)) && canon.starts_with(a)
+            }) {
+                let same_file = entry_dir
+                    .as_ref()
+                    .zip(l.entry.file_name())
+                    .map(|(d, f)| d.join(f))
+                    .as_deref()
+                    == Some(canon);
                 let same_layer =
-                    l.entry.parent() == canon.parent() && is_toml(&l.entry) && is_toml(canon);
-                let blk =
-                    (l.entry != canon && !same_layer).then(|| t("mise.note.symlink_mismatch"));
+                    entry_dir.as_deref() == canon.parent() && is_toml(&l.entry) && is_toml(canon);
+                let blk = (!same_file && !same_layer).then(|| t("mise.note.symlink_mismatch"));
                 return (Class::Project, blk);
             }
         }
