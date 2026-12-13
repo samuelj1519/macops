@@ -3,8 +3,8 @@
 //!
 //! Override the seed via `MO_PROP_SEED=<u64|0xHEX>` to replay or explore.
 
-use crate::plugin::{claude as claude_plugin, codex as codex_plugin, market as marketplace};
-use crate::skill::{self, hosted as hosted_pack, invocation as claude_drift, vercel as cap};
+use crate::plugin::{codex as codex_plugin, market as marketplace};
+use crate::skill::{self, hosted as hosted_pack, vercel as cap};
 use crate::{
     catalog, chezmoi, dispatch, help, mise, native_app, output, terminal::presentation, util,
 };
@@ -356,7 +356,7 @@ fn prop_dispatch_path_chain_blocks_traversal_past_missing_ancestors_and_symlinks
 }
 
 #[test]
-fn prop_dispatch_scalar_and_claude_valid_id_reject_adversarial_and_accept_valid() {
+fn prop_dispatch_scalar_and_plugin_id_reject_adversarial_and_accept_valid() {
     // Kills Mutation M2: tests BOTH positive completeness on valid generated IDs
     // AND rejection of adversarial flags/traversal/multi-at/control chars!
     let safe_first: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._"
@@ -394,7 +394,7 @@ fn prop_dispatch_scalar_and_claude_valid_id_reject_adversarial_and_accept_valid(
                 return Err(format!("valid market scalar rejected: {market:?}"));
             }
             let id = format!("{name}@{market}");
-            if !claude_plugin::valid_id(&id) {
+            if !codex_plugin::valid_id(&id) {
                 return Err(format!("M2 violation: valid plugin id rejected: {id:?}"));
             }
             Ok(())
@@ -419,7 +419,7 @@ fn prop_dispatch_scalar_and_claude_valid_id_reject_adversarial_and_accept_valid(
                     return Err(format!("scalar accepted unsafe char in {raw:?}"));
                 }
             }
-            if claude_plugin::valid_id(raw) {
+            if codex_plugin::valid_id(raw) {
                 let parts: Vec<&str> = raw.split('@').collect();
                 if parts.len() != 2 || !dispatch::scalar(parts[0]) || !dispatch::scalar(parts[1]) {
                     return Err(format!("valid_id accepted malformed {raw:?}"));
@@ -663,7 +663,8 @@ fn prop_mise_dynamic_reason_catches_all_toml10_forms_and_resolve_rejects_empty_p
         let ver = *rng.pick(&safe_vers);
         let safe_prefix = format!("[tools]\nnode = \"{ver}\"\n[env]\nFOO = \"bar_{case}\"\n");
         assert!(
-            mise::dynamic_reason(&safe_prefix).is_none(),
+            mise::dynamic_reason_in(&safe_prefix, toml::from_str(&safe_prefix).ok().as_ref())
+                .is_none(),
             "false positive on clean config:\n{safe_prefix}"
         );
         let dyn_snip = *rng.pick(&dynamic_forms);
@@ -673,7 +674,7 @@ fn prop_mise_dynamic_reason_catches_all_toml10_forms_and_resolve_rejects_empty_p
             format!("{safe_prefix}\n{dyn_snip}\n")
         };
         assert!(
-            mise::dynamic_reason(&combined).is_some(),
+            mise::dynamic_reason_in(&combined, toml::from_str(&combined).ok().as_ref()).is_some(),
             "CE-C3 bypass on:\n{combined}"
         );
     }
@@ -1086,14 +1087,14 @@ fn prop_codex_local_checkouts_and_corresponds_skill_md() {
             r#"{"skills":"skills"}"#,
         )
         .unwrap();
-        let plugin = codex_plugin::Plugin(
-            format!("p{case}@m"),
-            false,
-            true,
-            Some("1.0".into()),
-            src.clone(),
-            true,
-        );
+        let plugin = codex_plugin::Plugin {
+            id: format!("p{case}@m"),
+            installed: false,
+            enabled: true,
+            version: Some("1.0".into()),
+            source: src.clone(),
+            installed_by_default: true,
+        };
         assert!(
             codex_plugin::corresponds(&plugin, &src, &format!("skills/{sk_name}/SKILL.md")),
             "CE-D7: exact SKILL.md member path failed"
@@ -1104,115 +1105,53 @@ fn prop_codex_local_checkouts_and_corresponds_skill_md() {
 }
 
 // ===========================================================================
-// 11. Claude Plugin Parser, Profile Matching & Drift Lattice (A25, A28, C9)
-// ===========================================================================
+// 11. Native plugin records and skill frontmatter
 
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "self-contained property generator and shrinking suite"
-)]
-fn prop_claude_plugin_parser_profile_matching_and_drift_invariants() {
+fn prop_codex_records_require_consistent_market_and_typed_state() {
+    use serde_json::json;
+    let tmp = TempDir::new("plugin-records");
+    let root = tmp.path().canonicalize().unwrap();
     let mut rng = Rng::from_salt(1101);
-    let ids = ["demo@mkt", "review@corp", "a_b@c-d"];
-    let scopes = ["user", "project", "local"];
-
-    // A25: parse_plugins rejects malformed JSON or missing/non-bool `enabled`.
-    for _ in 0..100 {
-        let id = *rng.pick(&ids);
-        let scope = *rng.pick(&scopes);
-        let enabled = rng.bool();
-        let valid = format!(r#"[{{"id":"{id}","scope":"{scope}","enabled":{enabled}}}]"#);
-        let parsed = claude_plugin::parse_plugins(&valid).unwrap();
+    for _ in 0..80 {
+        let market = format!("m{}", rng.range(1000));
+        let id = format!("plugin-{}@{market}", rng.range(1000));
+        let (installed, enabled) = (rng.bool(), rng.bool());
+        let bucket = if installed { "installed" } else { "available" };
+        let record = json!({
+            "pluginId":id, "marketplaceName":market, "installed":installed, "enabled":enabled,
+            "source":{"source":"local","path":root}
+        });
+        let mut doc = json!({"installed":[], "available":[]});
+        doc[bucket] = json!([record]);
+        let parsed = codex_plugin::parse_plugins(&doc, &market).unwrap();
         assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, id);
+        assert_eq!(parsed[0].installed, installed);
         assert_eq!(parsed[0].enabled, enabled);
-
-        for bad in [
-            format!(r#"[{{"id":"{id}","scope":"{scope}"}}]"#),
-            format!(r#"[{{"id":"{id}","scope":"{scope}","enabled":"false"}}]"#),
-            format!(r#"[{{"id":"{id}","scope":"{scope}","enabled":null}}]"#),
-            format!(r#"{{"id":"{id}"}}"#),
-        ] {
-            assert!(
-                claude_plugin::parse_plugins(&bad).is_err(),
-                "A25 accepted malformed plugin entry: {bad}"
-            );
-        }
-    }
-
-    // Migrated from multi-profile `profile_name_matches`: official `~/.claude` only.
-    // Protected behavior: `config_dir` accepts official aliases and rejects custom `.claude-*` profiles.
-    for ok_alias in ["claude", "default", "user"] {
-        assert!(
-            claude_plugin::config_dir(Some(ok_alias)).is_ok(),
-            "official alias {ok_alias} rejected"
-        );
-    }
-    for custom in ["claude-kimi", "claude-mi", "kimi", "/tmp/.claude-glm"] {
-        assert!(
-            claude_plugin::config_dir(Some(custom)).is_err(),
-            "custom profile {custom} must be rejected"
-        );
-    }
-
-    // C9: claude_drift::overrides (cross-layer override + sticky unknown) on official `~/.claude`.
-    let valid_modes = ["on", "name-only", "user-invocable-only", "off"];
-    let bad_payloads = [
-        "{broken json",
-        r#"{"skillOverrides":"not-object"}"#,
-        r#"{"skillOverrides":{"demo":"bogus-mode"}}"#,
-        r#"{"skillOverrides":{"demo":{"mode":123}}}"#,
-    ];
-    for case in 0..80 {
-        let tmp = TempDir::new(&format!("drift-{case}"));
-        let claude_dir = tmp.path().join(".claude");
-        let proj_dir = tmp.path().join("proj");
-        fs::create_dir_all(&claude_dir).unwrap();
-        fs::create_dir_all(proj_dir.join(".claude")).unwrap();
-        let layer_paths = [
-            claude_dir.join("settings.json"),
-            proj_dir.join(".claude/settings.json"),
-            proj_dir.join(".claude/settings.local.json"),
-        ];
-        let mut expected_mode: Option<String> = None;
-        let mut expected_unk = false;
-        for lp in &layer_paths {
-            match rng.range(4) {
-                0 => {} // absent layer
-                1 => {
-                    // Valid override
-                    let m = *rng.pick(&valid_modes);
-                    let body = if rng.bool() {
-                        format!(r#"{{"skillOverrides":{{"demo":"{m}"}}}}"#)
-                    } else {
-                        format!(r#"{{"skillOverrides":{{"demo":{{"mode":"{m}"}}}}}}"#)
-                    };
-                    fs::write(lp, body).unwrap();
-                    expected_mode = Some(m.into());
-                }
-                2 => {
-                    // Valid settings without this skill
-                    fs::write(lp, r#"{"skillOverrides":{"other":"off"}}"#).unwrap();
-                }
-                _ => {
-                    // Broken / unknown layer -> MUST make unk sticky!
-                    fs::write(lp, rng.pick(&bad_payloads)).unwrap();
-                    expected_unk = true;
-                }
+        assert_eq!(parsed[0].source, root);
+        assert!(codex_plugin::parse_plugins(&doc, "other").is_err());
+        for key in ["enabled", "installed"] {
+            for bad in [json!(null), json!("false"), json!(0)] {
+                let mut mutated = doc.clone();
+                mutated[bucket][0][key] = bad;
+                assert!(
+                    codex_plugin::parse_plugins(&mutated, &market).is_err(),
+                    "{mutated}"
+                );
             }
         }
-        let (mode, _raw, unk) =
-            claude_drift::claude_overrides(&claude_dir, Some(&proj_dir), "demo");
-        assert_eq!(unk, expected_unk, "C9 sticky-unknown mismatch case {case}");
-        if !expected_unk {
-            assert_eq!(
-                mode, expected_mode,
-                "C9 cross-layer override mismatch case {case}"
-            );
-        }
+        let mut other = doc.clone();
+        other[bucket][0]["marketplaceName"] = json!("other");
+        assert!(codex_plugin::parse_plugins(&other, &market).is_err());
+        doc[bucket][0]["pluginId"] = json!("demo@other");
+        assert!(codex_plugin::parse_plugins(&doc, &market).is_err());
     }
+}
 
-    // Regression property for frontmatter_mode (`--mode auto|manual` & Issue #5b/#6a):
+#[test]
+fn prop_skill_frontmatter_mode_handles_all_supported_spellings() {
+    let mut rng = Rng::from_salt(1102);
     let keys = [
         "disable-model-invocation",
         "disableModelInvocation",
@@ -1734,7 +1673,7 @@ fn prop_builtin_agent_catalog_rejects_traversal_and_collisions() {
             serde_json::from_str(include_str!("../../catalog/agents.json")).unwrap();
         let arr = doc["agents"].as_array_mut().unwrap();
         let idx = rng.range(arr.len());
-        match rng.range(4) {
+        match rng.range(6) {
             0 => {
                 // Inject bad executable
                 arr[idx]["executable"] = serde_json::Value::String((*rng.pick(&bad_execs)).into());
@@ -1750,6 +1689,13 @@ fn prop_builtin_agent_catalog_rejects_traversal_and_collisions() {
                 // Inject bad mise_directory
                 arr[idx]["mise_directory"] =
                     serde_json::Value::String((*rng.pick(&bad_dirs)).into());
+            }
+            3 => {
+                let hosts = doc["skill_hosts"]["shared"].as_array_mut().unwrap();
+                hosts.push(hosts[rng.range(hosts.len())].clone());
+            }
+            4 => {
+                doc["skill_hosts"]["shared"][0]["agent"] = serde_json::json!("missing-tool");
             }
             _ => {
                 // Corrupt schema version
@@ -1793,14 +1739,14 @@ fn prop_agent_launcher_skips_shims_and_resolves_first_real_executable() {
             };
             let dir = case_dir.join(format!("s{i}/{sub}"));
             fs::create_dir_all(&dir).unwrap();
-            let bin = dir.join("claude");
+            let bin = dir.join("grok");
             fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
             if rng.bool() {
                 // Also test a normal dir containing a symlink pointing into the shim dir
                 let alias_dir = case_dir.join(format!("alias-{i}/bin"));
                 fs::create_dir_all(&alias_dir).unwrap();
-                symlink(&bin, alias_dir.join("claude")).unwrap();
+                symlink(&bin, alias_dir.join("grok")).unwrap();
                 entries.push((alias_dir, false));
             }
             entries.push((dir, false));
@@ -1809,7 +1755,7 @@ fn prop_agent_launcher_skips_shims_and_resolves_first_real_executable() {
         for i in 0..real_count {
             let dir = case_dir.join(format!("r{i}/{}/bin", rng.pick(&prefixes)));
             fs::create_dir_all(&dir).unwrap();
-            let bin = dir.join("claude");
+            let bin = dir.join("grok");
             fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
             entries.push((dir, true));
@@ -1825,8 +1771,8 @@ fn prop_agent_launcher_skips_shims_and_resolves_first_real_executable() {
         let expected = entries
             .iter()
             .find(|(_, is_real)| *is_real)
-            .map(|(d, _)| d.join("claude"));
-        let actual = mise::agents::launcher_in(&joined, "claude");
+            .map(|(d, _)| d.join("grok"));
+        let actual = mise::agents::launcher_in(&joined, "grok");
         assert_eq!(
             actual, expected,
             "case {case}: launcher_in mismatch for entries={entries:?}"

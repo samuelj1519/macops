@@ -139,6 +139,12 @@ impl ActionItem {
             ..Self::default()
         }
     }
+    fn display_label(&self) -> String {
+        self.key.map_or_else(
+            || self.label.clone(),
+            |key| format!("{key}  {}", self.label),
+        )
+    }
     pub(crate) fn key(mut self, key: char) -> Self {
         self.key = Some(key);
         self
@@ -157,8 +163,14 @@ pub(crate) enum Flow {
     Stay,
     Reload,
 }
-#[derive(Clone, Copy)]
-struct Spec<'a>(&'a str, &'a [String], &'a [ActionItem], bool, bool);
+#[derive(Clone, Copy, Default)]
+struct Spec<'a> {
+    prompt: &'a str,
+    notes: &'a [String],
+    actions: &'a [ActionItem],
+    multi: bool,
+    root: bool,
+}
 pub(crate) fn browse_table<T>(
     p: &str,
     h: Hdr<'_>,
@@ -167,7 +179,13 @@ pub(crate) fn browse_table<T>(
     row: impl Fn(&T) -> Row,
     mut open: impl FnMut(&T) -> Res<Flow>,
 ) -> Res<()> {
-    let (mut items, mut focus, cfg) = (load()?, 0, Spec(p, &[], &[], false, root));
+    let mut items = load()?;
+    let mut focus = 0;
+    let cfg = Spec {
+        prompt: p,
+        root,
+        ..Spec::default()
+    };
     while !items.is_empty() {
         let rows: Vec<_> = items.iter().map(&row).collect();
         let Some(idx) = pick_table(h, &rows, cfg, focus, &[])? else {
@@ -175,27 +193,37 @@ pub(crate) fn browse_table<T>(
         };
         focus = idx;
         if open(&items[idx])? == Flow::Reload {
-            (items, focus) = (load()?, focus.min(items.len().saturating_sub(1)));
+            items = load()?;
         }
     }
     Ok(())
 }
 pub(crate) fn choose_one(hdr: Hdr<'_>, rows: &[Row], prompt: &str, init: usize) -> Opt {
-    pick_table(hdr, rows, Spec(prompt, &[], &[], false, false), init, &[])
+    pick_table(
+        hdr,
+        rows,
+        Spec {
+            prompt,
+            ..Spec::default()
+        },
+        init,
+        &[],
+    )
 }
 pub(crate) fn choose_row(hdr: Hdr<'_>, rows: &[Row], prompt: &str) -> Opt {
     choose_one(hdr, rows, prompt, 0)
 }
 pub(crate) fn dock(notes: &[String], actions: &[ActionItem], prompt: &str) -> Opt {
     let pick = |acts: &[ActionItem]| -> Opt {
-        let fmt = |a: &ActionItem| {
-            a.key
-                .map_or_else(|| a.label.clone(), |k| format!("{k}  {}", a.label))
+        let labels: Row = acts.iter().map(ActionItem::display_label).collect();
+        let cfg = Spec {
+            prompt,
+            notes,
+            actions: acts,
+            ..Spec::default()
         };
-        let labels: Row = acts.iter().map(fmt).collect();
-        let cfg = Spec(prompt, notes, acts, false, false);
         let sc = |i: usize, q: &str| fuzzy_score(q, &acts[i].label);
-        let got = run_picker(&labels, (&cfg, None, 0), None, &sc)?;
+        let got = run_picker(&labels, &cfg, None, 0, None, &sc)?;
         Ok(got.into_iter().next())
     };
     let (w, h) = ui::size();
@@ -223,9 +251,13 @@ pub fn select(
     p: &str,
     sh: impl Fn(&str) -> Option<Ids>,
 ) -> Res<Ids> {
-    let cfg = Spec(p, &[], &[], mult, false);
+    let cfg = Spec {
+        prompt: p,
+        multi: mult,
+        ..Spec::default()
+    };
     let sc = |i: usize, q: &str| fuzzy_score(q, &ls[i]);
-    run_picker(ls, (&cfg, None, init), Some(&sh), &sc)
+    run_picker(ls, &cfg, None, init, Some(&sh), &sc)
 }
 type NotePair = (String, String);
 pub(crate) fn rows_with_notices(
@@ -254,20 +286,18 @@ pub(crate) fn rows_with_notices(
     all.push(vec![status_lbl.into()]);
     let cnt = ns.len().to_string();
     let note = [tf1("picker.incomplete_queries", "count", &cnt)];
-    while let Some(i) = pick_table(h, &all, Spec(p, &note, &[], false, false), at, &[])? {
+    let cfg = Spec {
+        prompt: p,
+        notes: &note,
+        ..Spec::default()
+    };
+    while let Some(i) = pick_table(h, &all, cfg, at, &[])? {
         if i < rs.len() {
             return Ok(Some(i));
         }
         show()?;
     }
     Ok(None)
-}
-pub(crate) fn table_notes(hdr: Hdr<'_>, rows: &[Row], min: &[usize], show: bool) -> Row {
-    let lim = usize::from(ui::size().0.saturating_sub(3));
-    ui::wrapped_table(hdr, rows, lim, min, show)
-        .lines()
-        .map(str::to_owned)
-        .collect()
 }
 pub(crate) fn field_notes(fields: &[(&str, String)]) -> Row {
     let lim = usize::from(ui::size().0.saturating_sub(3));
@@ -312,158 +342,233 @@ pub(crate) fn message(title: &str, notes: &[String]) -> Res<()> {
     Ok(())
 }
 #[derive(Default)]
-struct State(usize, Ids, usize, usize, Ids, String, Option<String>, bool);
-fn page_rows(st: &State) -> usize {
-    st.3.saturating_sub(usize::from(st.6.is_some())).max(1)
+struct State {
+    total: usize,
+    visible: Ids,
+    // Focus indexes the filtered view. Marks always refer to the original rows.
+    focus: usize,
+    capacity: usize,
+    marked: Ids,
+    shortcut: String,
+    query: Option<String>,
+    invalid_shortcut: bool,
 }
+
+impl State {
+    fn new(total: usize, initial: usize) -> Self {
+        Self {
+            total,
+            visible: (0..total).collect(),
+            focus: initial.min(total.saturating_sub(1)),
+            capacity: 1,
+            ..Self::default()
+        }
+    }
+
+    fn selected(&self) -> Option<usize> {
+        self.visible.get(self.focus).copied()
+    }
+
+    fn page_rows(&self) -> usize {
+        self.capacity
+            .saturating_sub(usize::from(self.query.is_some()))
+            .max(1)
+    }
+
+    fn move_to(&mut self, index: usize) {
+        self.shortcut.clear();
+        self.focus = index.min(self.visible.len().saturating_sub(1));
+    }
+
+    fn unfilter(&mut self, index: usize) {
+        self.query = None;
+        self.visible = (0..self.total).collect();
+        self.move_to(index);
+    }
+
+    fn toggle(&mut self, row: usize) {
+        if let Some(pos) = self.marked.iter().position(|&i| i == row) {
+            self.marked.remove(pos);
+        } else {
+            self.marked.push(row);
+        }
+    }
+}
+
+fn num_shortcut(n: usize) -> impl Fn(&str) -> Option<Ids> {
+    move |v: &str| {
+        let i = v.parse::<usize>().ok()?.checked_sub(1)?;
+        (i < n).then(|| vec![i])
+    }
+}
+
 fn pick_table(hdr: Hdr<'_>, rows: &[Row], cfg: Spec<'_>, init: usize, min: &[usize]) -> Opt {
     let (head, labels) = ui::picker_labels(hdr, rows, ui::columns().saturating_sub(7), min);
     let score = |i: usize, q: &str| {
         let cells = rows[i].iter().filter_map(|c| fuzzy_score(q, c));
         cells.chain(fuzzy_score(q, &rows[i].join(" "))).max()
     };
-    let got = run_picker(&labels, (&cfg, Some(&head), init), None, &score)?;
+    let got = run_picker(&labels, &cfg, Some(&head), init, None, &score)?;
     Ok(got.into_iter().next())
 }
-type PickCfg<'a> = (&'a Spec<'a>, Option<&'a str>, usize);
 fn run_picker(
     ls: &[String],
-    (cfg, hd, init): PickCfg<'_>,
+    cfg: &Spec<'_>,
+    hd: Option<&str>,
+    init: usize,
     sh: Option<ShortFn<'_>>,
     sc: ScoreFn<'_>,
 ) -> Res<Ids> {
     if ls.is_empty() {
         return Ok(vec![]);
     }
-    let n = ls.len();
-    let mut st = State::default();
-    (st.0, st.1, st.2, st.3) = (n, (0..n).collect(), init.min(n - 1), 1);
-    let num = |v: &str| {
-        let i = v.parse::<usize>().ok()?.checked_sub(1)?;
-        (i < n).then(|| vec![i])
-    };
+    let mut st = State::new(ls.len(), init);
+    let num = num_shortcut(ls.len());
     let sh = sh.unwrap_or(&num);
     let got = session(|sz, key| {
         if let Some(code) = key {
             match handle_key(&mut st, code, cfg, sh, sc) {
-                None => return (None, None),
-                Some(Some(done)) => return (None, Some(done)),
-                Some(None) => {}
+                Step::Ignore => return (None, None),
+                Step::Done(done) => return (None, Some(done)),
+                Step::Redraw => {}
             }
         }
-        (Some(render_picker(ls, &mut st, (cfg, hd), sz)), None)
+        (Some(render_picker(ls, &mut st, cfg, hd, sz)), None)
     })?;
     Ok(got.unwrap_or_default())
 }
-type OptStep = Option<Option<Ids>>;
-fn handle_key(st: &mut State, k: Key, c: &Spec<'_>, sh: ShortFn<'_>, sc: ScoreFn<'_>) -> OptStep {
-    let (len, sel, page) = (st.1.len(), st.1.get(st.2).copied(), page_rows(st));
-    let (any, end) = (len > 0, len.saturating_sub(1));
-    let idle = st.6.is_none() && st.5.is_empty();
-    let mv = |s: &mut State, n: usize| {
-        s.5.clear();
-        s.2 = n;
-    };
-    let reset = |s: &mut State, n: usize| {
-        s.1 = (0..s.0).collect();
-        s.2 = n;
-    };
-    st.7 = false;
-    match k {
-        Key::Up | Key::Char('k') if any && (idle || k == Key::Up) => mv(st, st.2.saturating_sub(1)),
-        Key::Down | Key::Tab | Key::Char('j') if any && (idle || k != Key::Char('j')) => {
-            mv(st, (st.2 + 1).min(end));
-        }
-        Key::Home | Key::Char('g') if any && (idle || k == Key::Home) => mv(st, 0),
-        Key::End | Key::Char('G') if any && (idle || k == Key::End) => mv(st, end),
-        Key::PageUp if any => mv(st, st.2.saturating_sub(page)),
-        Key::PageDown if any => mv(st, (st.2 + page).min(end)),
-        Key::Esc if st.6.take().is_some() => reset(st, sel.unwrap_or(0)),
-        Key::Esc if !st.5.is_empty() => st.5.clear(),
-        Key::Esc | Key::Left if st.6.is_none() => return Some(Some(vec![])),
-        Key::Char(ch) if idle && let Some(i) = c.2.iter().position(|a| a.key == Some(ch)) => {
-            if sel == Some(i) {
-                return Some(Some(vec![i]));
-            }
-            reset(st, i);
-        }
-        Key::Char('q') if idle => return Some(Some(vec![])),
-        Key::Char('/') if st.6.is_none() => (st.5.clear(), st.6 = Some(String::new())).0,
-        Key::Enter | Key::Right if !any => return None,
-        Key::Enter if !st.5.is_empty() => {
-            if let Some(ids) = sh(&st.5) {
-                st.5.clear();
-                return Some(Some(ids));
-            }
-            st.7 = true;
-        }
-        Key::Enter | Key::Right if c.3 && !st.4.is_empty() => {
-            return Some(Some(std::mem::take(&mut st.4)));
-        }
-        Key::Enter | Key::Right => return Some(Some(sel.into_iter().collect())),
-        Key::Char(' ') if c.3 && st.5.is_empty() && any => {
-            let idx = st.1[st.2];
-            match st.4.iter().position(|&v| v == idx) {
-                Some(p) => _ = st.4.remove(p),
-                None => st.4.push(idx),
-            }
-        }
-        Key::Char(_) | Key::Backspace => return edit_input(st, k, sel, sc).then_some(None),
-        _ => return None,
-    }
-    Some(None)
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Ignore,
+    Redraw,
+    Done(Ids),
 }
-fn edit_input(st: &mut State, code: Key, sel: Option<usize>, score: ScoreFn<'_>) -> bool {
+
+fn handle_key(
+    st: &mut State,
+    key: Key,
+    cfg: &Spec<'_>,
+    shortcut: ShortFn<'_>,
+    score: ScoreFn<'_>,
+) -> Step {
+    let selected = st.selected();
+    let any = selected.is_some();
+    let idle = st.query.is_none() && st.shortcut.is_empty();
+    st.invalid_shortcut = false;
+    match key {
+        Key::Up | Key::Char('k') if any && (idle || key == Key::Up) => {
+            st.move_to(st.focus.saturating_sub(1));
+        }
+        Key::Down | Key::Tab | Key::Char('j') if any && (idle || key != Key::Char('j')) => {
+            st.move_to(st.focus + 1);
+        }
+        Key::Home | Key::Char('g') if any && (idle || key == Key::Home) => st.move_to(0),
+        Key::End | Key::Char('G') if any && (idle || key == Key::End) => {
+            st.move_to(st.visible.len() - 1);
+        }
+        Key::PageUp if any => st.move_to(st.focus.saturating_sub(st.page_rows())),
+        Key::PageDown if any => st.move_to(st.focus + st.page_rows()),
+        Key::Esc if st.query.is_some() => st.unfilter(selected.unwrap_or(0)),
+        Key::Esc if !st.shortcut.is_empty() => st.shortcut.clear(),
+        Key::Esc | Key::Left if st.query.is_none() => return Step::Done(vec![]),
+        Key::Char(ch)
+            if idle && let Some(i) = cfg.actions.iter().position(|a| a.key == Some(ch)) =>
+        {
+            if selected == Some(i) {
+                return Step::Done(vec![i]);
+            }
+            st.move_to(i);
+        }
+        Key::Char('q') if idle => return Step::Done(vec![]),
+        Key::Char('/') if st.query.is_none() => {
+            st.shortcut.clear();
+            st.query = Some(String::new());
+        }
+        Key::Enter | Key::Right if !any => return Step::Ignore,
+        Key::Enter if !st.shortcut.is_empty() => {
+            if let Some(ids) = shortcut(&st.shortcut) {
+                st.shortcut.clear();
+                return Step::Done(ids);
+            }
+            st.invalid_shortcut = true;
+        }
+        Key::Enter | Key::Right if cfg.multi && !st.marked.is_empty() => {
+            return Step::Done(std::mem::take(&mut st.marked));
+        }
+        Key::Enter | Key::Right => return Step::Done(selected.into_iter().collect()),
+        Key::Char(' ')
+            if cfg.multi
+                && st.shortcut.is_empty()
+                && let Some(i) = selected =>
+        {
+            st.toggle(i);
+        }
+        Key::Char(_) | Key::Backspace => return edit_input(st, key, selected, score),
+        _ => return Step::Ignore,
+    }
+    Step::Redraw
+}
+fn edit_input(st: &mut State, code: Key, sel: Option<usize>, score: ScoreFn<'_>) -> Step {
     let push = |dst: &mut String| match code {
         Key::Backspace => _ = dst.pop(),
         Key::Char(ch) if !ch.is_control() && dst.len() < 128 => dst.push(ch),
         _ => {}
     };
-    let fresh = st.6.is_none();
+    let fresh = st.query.is_none();
     if fresh {
         if matches!(code, Key::Char(ch) if ch.is_whitespace()) {
-            return false;
+            return Step::Ignore;
         }
         if matches!(code, Key::Backspace | Key::Char('0'..='9')) {
-            push(&mut st.5);
-            return true;
+            push(&mut st.shortcut);
+            return Step::Redraw;
         }
-        st.5.clear();
-        st.6 = Some(String::new());
+        st.shortcut.clear();
+        st.query = Some(String::new());
     }
-    if let Some(qry) = &mut st.6 {
+    if let Some(qry) = &mut st.query {
         push(qry);
         let low = qry.to_lowercase();
         let sc = |i| score(i, &low).map(|v| (v, i));
-        let mut hits: Vec<_> = (0..st.0).filter_map(sc).collect();
+        let mut hits: Vec<_> = (0..st.total).filter_map(sc).collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        st.1 = hits.into_iter().map(|(_, i)| i).collect();
+        st.visible = hits.into_iter().map(|(_, i)| i).collect();
         let prev = sel
-            .and_then(|o| st.1.iter().position(|&i| i == o))
+            .and_then(|o| st.visible.iter().position(|&i| i == o))
             .unwrap_or(0);
-        st.2 = [prev, 0][usize::from(fresh)];
+        st.move_to(if fresh { 0 } else { prev });
     }
-    true
+    Step::Redraw
 }
 fn render_picker(
     ls: &[String],
     st: &mut State,
-    (c, hd): (&Spec<'_>, Option<&str>),
+    cfg: &Spec<'_>,
+    hd: Option<&str>,
     sz: (u16, u16),
 ) -> Row {
     let (wid, hgt) = (usize::from(sz.0), usize::from(sz.1));
-    let (col, max_w, lead) = (ui::color(), wid.saturating_sub(1), [2, 4][usize::from(c.3)]);
+    let (col, max_w, lead) = (
+        ui::color(),
+        wid.saturating_sub(1),
+        [2, 4][usize::from(cfg.multi)],
+    );
     let cap = ls.len().min(hgt.saturating_sub(4) / 2).max(1);
-    let list = [cap, c.2.len()][usize::from(!c.2.is_empty())];
+    let list = if cfg.actions.is_empty() {
+        cap
+    } else {
+        cfg.actions.len()
+    };
     let ncap = hgt.saturating_sub(4 + list).max(1);
-    let notes = ui::wrap_notes(c.1, wid.saturating_sub(3), ncap);
-    let dock = usize::from(c.2.iter().any(|a| a.preview.is_some()));
+    let notes = ui::wrap_notes(cfg.notes, wid.saturating_sub(3), ncap);
+    let dock = usize::from(cfg.actions.iter().any(|a| a.preview.is_some()));
     let overhead = 4 + usize::from(hd.is_some()) + dock + notes.len();
-    st.3 = hgt.saturating_sub(overhead).max(1);
-    let size = page_rows(st).min(st.1.len());
-    let start =
-        st.2.saturating_sub(size / 2)
-            .min(st.1.len().saturating_sub(size));
+    st.capacity = hgt.saturating_sub(overhead).max(1);
+    let size = st.page_rows().min(st.visible.len());
+    let start = st
+        .focus
+        .saturating_sub(size / 2)
+        .min(st.visible.len().saturating_sub(size));
     let (rail, mut body) = (paint("│", Tone::Muted, col), Vec::new());
     let (row_w, inner) = (max_w.saturating_sub(lead + 2), max_w.saturating_sub(2));
     let dye = |t: &str, tn| paint(t, tn, col);
@@ -472,45 +577,56 @@ fn render_picker(
         let pad = " ".repeat(lead);
         body.push(format!("{rail} {pad}{}", dye(&fit(h, row_w), Tone::Muted)));
     }
-    if let Some(q) = &st.6 {
-        let (clean, count) = (sanitize(q, false), st.1.len().to_string());
+    if let Some(q) = &st.query {
+        let (clean, count) = (sanitize(q, false), st.visible.len().to_string());
         let raw = tf("picker.search_bar", &[("query", &clean), ("count", &count)]);
         body.push(format!("{rail} {}", dye(&fit(&raw, inner), Tone::Active)));
     }
-    if st.1.is_empty() {
+    if st.visible.is_empty() {
         let m = dye(&fit(t("picker.no_matches"), inner), Tone::Muted);
         body.push(format!("{rail} {m}"));
     }
     let arrow = dye("›", Tone::Active);
     let ok = format!("{} ", dye("●", Tone::Success));
     let no = format!("{} ", dye("○", Tone::Muted));
-    for (pos, &row) in st.1.iter().enumerate().skip(start).take(size) {
-        let foc = pos == st.2;
+    for (pos, &row) in st.visible.iter().enumerate().skip(start).take(size) {
+        let foc = pos == st.focus;
         let cur = [" ", arrow.as_str()][usize::from(foc)];
-        let mark = [no.as_str(), ok.as_str()][usize::from(st.4.contains(&row))];
-        let chk = ["", mark][usize::from(c.3)];
+        let mark = [no.as_str(), ok.as_str()][usize::from(st.marked.contains(&row))];
+        let chk = ["", mark][usize::from(cfg.multi)];
         let lab = fit(&sanitize(&ls[row], false), row_w);
-        let dng = c.2.get(row).is_some_and(|a| a.danger);
+        let dng = cfg.actions.get(row).is_some_and(|a| a.danger);
         let tn = foc.then_some(Tone::Active).or(dng.then_some(Tone::Error));
         let txt = tn.map_or(lab.clone(), |t| dye(&lab, t));
         body.push(format!("{rail} {cur} {chk}{txt}"));
     }
     if dock > 0 {
-        let pre = st.1.get(st.2).and_then(|&r| c.2.get(r)?.preview.as_deref());
+        let pre = st
+            .selected()
+            .and_then(|r| cfg.actions.get(r)?.preview.as_deref());
         let lim_p = max_w.saturating_sub(4);
         let fmt = |s: &str| fit_middle(&format!("$ {}", sanitize(s, false)), lim_p);
         let txt = pre.map_or_else(String::new, fmt);
         body.push(format!("{rail}   {}", dye(&txt, Tone::Native)));
     }
-    let hint = hint_text(c, st, max_w, start, size);
-    let ht = [Tone::Muted, Tone::Warning][usize::from(st.7)];
-    frame_box((c.0, ""), body, (&hint, ht), max_w, col)
+    let hint = hint_text(cfg, st, max_w, start, size);
+    let ht = [Tone::Muted, Tone::Warning][usize::from(st.invalid_shortcut)];
+    frame_box((cfg.prompt, ""), body, (&hint, ht), max_w, col)
 }
 fn hint_text(cfg: &Spec<'_>, st: &State, cols: usize, start: usize, size: usize) -> String {
-    let typed = sanitize(&st.5, false);
-    let back = [t("picker.back_esc"), t("picker.back_quit")][usize::from(cfg.4)];
-    let (mul, num, has_k) = (cfg.3, st.4.len(), cfg.2.iter().any(|a| a.key.is_some()));
-    let mut hint = match (st.7, typed.is_empty(), cols < 26, st.6.is_some()) {
+    let typed = sanitize(&st.shortcut, false);
+    let back = [t("picker.back_esc"), t("picker.back_quit")][usize::from(cfg.root)];
+    let (mul, num, has_k) = (
+        cfg.multi,
+        st.marked.len(),
+        cfg.actions.iter().any(|a| a.key.is_some()),
+    );
+    let mut hint = match (
+        st.invalid_shortcut,
+        typed.is_empty(),
+        cols < 26,
+        st.query.is_some(),
+    ) {
         (true, _, _, _) => return tf1("picker.hint_invalid_num", "typed", &typed),
         (_, false, _, _) => return tf1("picker.hint_typed_num", "typed", &typed),
         (_, _, true, _) => return tf1("picker.hint_tiny", "back", back),
@@ -526,8 +642,14 @@ fn hint_text(cfg: &Spec<'_>, st: &State, cols: usize, start: usize, size: usize)
         _ if has_k => tf1("picker.hint_actions", "back", back),
         _ => tf1("picker.hint_default", "back", back),
     };
-    if size < st.1.len() && cols >= 66 {
-        let _ = write!(hint, "   {}–{}/{}", start + 1, start + size, st.1.len());
+    if size < st.visible.len() && cols >= 66 {
+        let _ = write!(
+            hint,
+            "   {}–{}/{}",
+            start + 1,
+            start + size,
+            st.visible.len()
+        );
     }
     hint
 }

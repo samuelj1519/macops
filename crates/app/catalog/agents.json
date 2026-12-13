@@ -2,12 +2,6 @@
   "schema_version": 1,
   "agents": [
     {
-      "name": "Claude Code",
-      "id": "aqua:anthropics/claude-code",
-      "executable": "claude",
-      "mise_directory": "aqua-anthropics-claude-code"
-    },
-    {
       "name": "Codex",
       "id": "aqua:openai/codex",
       "executable": "codex",
@@ -64,7 +58,6 @@
       { "agent": "http:mimo" },
       { "agent": "github:google-antigravity/antigravity-cli" },
       { "agent": "zcode" }
-    ],
-    "separate": "aqua:anthropics/claude-code"
+    ]
   }
 }

@@ -4,7 +4,10 @@ use super::presentation::{self as ui, PanelLine as Pl, Tone, paint};
 use crate::i18n::{self, t, tf1};
 use crate::output::sanitize;
 use std::io::{self, IsTerminal as _, Write};
-use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+use std::{
+    os::unix::process::ExitStatusExt as _,
+    process::{ExitCode, ExitStatus},
+};
 type Res = io::Result<()>;
 type Fields<'a> = &'a [(&'a str, String)];
 fn interactive() -> bool {
@@ -243,6 +246,15 @@ pub(crate) fn pending(line: &str) -> Res {
 pub(crate) fn warning(line: &str) -> Res {
     msg(io::stderr(), line, Some(Tone::Warning))
 }
+pub(crate) fn stop_code(code: u8, reason: &str) -> io::Result<ExitCode> {
+    error(&format!("mo · {}", sanitize(reason, true)))?;
+    Ok(ExitCode::from(code))
+}
+
+pub(crate) fn stop(reason: &str) -> io::Result<ExitCode> {
+    stop_code(1, reason)
+}
+
 pub(crate) fn error(line: &str) -> Res {
     headed(io::stderr(), t("op.error_heading"), Tone::Error, line, None)
 }

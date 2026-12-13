@@ -11,7 +11,7 @@ English | [简体中文](README.zh-CN.md)
 
 ## Why `mo`
 
-- **One table for what you have**: Query Homebrew, npm, pnpm, mise, `chezmoi`, `gh skill`, Vercel Skills CLI, `claude plugin`, and Codex plugins concurrently without maintaining a shadow database.
+- **One table for what you have**: Query Homebrew, npm, pnpm, mise, `chezmoi`, `gh skill`, Vercel Skills CLI, and Codex plugins concurrently without maintaining a shadow database.
 - **Native-first execution**: Read-only queries read native metadata files directly. Every write previews the exact copyable native command and scope, hands the real terminal to the native tool, and reads the same object key back afterwards.
 - **No hidden magic**: `mo` never copies native payloads, rewrites native config files behind your back, wraps tools in fake confirmation dialogs, or injects `--no-tty` / `--yes` / `--force` by default.
 - **Scrollback-friendly inline TUI**: Built directly on `crossterm`, `unicode-width`, and `unicode-segmentation` (no `ratatui`, no alternate screen) so command history and native output stay selectable in your terminal.
@@ -21,11 +21,11 @@ English | [简体中文](README.zh-CN.md)
 | Entry | Managed Objects | Native Sources / Tools |
 | --- | --- | --- |
 | `mo app` | Language runtimes and CLI apps | Homebrew, npm, pnpm, mise |
-| `mo agent` | Terminal agent installs and official Claude Code (`~/.claude`) | mise, `chezmoi` |
+| `mo agent` | Inspect terminal agent versions and launchers | mise, `PATH` |
 | `mo skill` | Individual skills (default user or project `.agents/skills`), invocation mode & symlink doctor | `gh skill`, Vercel Skills CLI, local `.agents` |
 | `mo pack` | Skill capability packs (shared root or explicit single-host root) | `gh skill`, Vercel Skills CLI |
-| `mo plugin` | Claude Code (`~/.claude`) and Codex (`~/.codex`) plugins | `claude plugin`, `codex plugin`, `~/.codex/config.toml` |
-| `mo market` | Claude Code and Codex plugin marketplaces | `claude plugin`, `codex plugin` |
+| `mo plugin` | Codex plugins | `codex plugin`, `~/.codex/config.toml` |
+| `mo market` | Codex plugin marketplaces | `codex plugin marketplace` |
 | `mo config` | `chezmoi`-managed file inspection, edit, single-file apply, re-add | `chezmoi` |
 | `mo lang` | Display language inspection and persistence (`en` / `zh-CN`) | `~/.config/macops/config.toml` |
 
@@ -61,12 +61,12 @@ Run `mo` with no arguments to open the inline interactive menu (`/` fuzzy filter
 ```sh
 mo                                              # Open the inline interactive menu
 mo app ls                                       # List Homebrew / npm / pnpm / mise apps side by side
-mo agent ls                                     # List terminal agents and official Claude Code
+mo agent ls                                     # List terminal agents
 mo skill ls                                     # List skills, sources, mode (auto/manual), and install roots
-mo skill doctor                                 # Check for dangling symlinks in ~/.claude/skills
+mo skill doctor                                 # Check shared skill links
 mo pack ls                                      # List installed capability packs
-mo plugin ls                                    # List Claude Code and Codex plugins together
-mo market ls                                    # List Claude Code and Codex plugin marketplaces together
+mo plugin ls                                    # List Codex plugins
+mo market ls                                    # List Codex marketplaces
 mo config ls                                    # List chezmoi-managed files and current diffs
 mo pack --help                                  # Print offline usage for `pack`
 ```
@@ -74,16 +74,17 @@ mo pack --help                                  # Print offline usage for `pack`
 ### Preview, Scripting, and Structured Output
 
 - **Preview without executing**: Append `--preview` to any write command to print the semantic native command and scope without running the underlying tool.
-- **Unambiguous non-interactive targeting**: Pass `--manager`, `--id`, and `--scope` (target path for `config`; `--host claude|codex` and `--layer user|project|local` for plugins). When non-interactive input is ambiguous, `mo` exits with code `3` and prints concrete candidates.
+- **Choose a target** with `--manager`, `--id` and `--scope`. For config, pass the target path. Direct plugin and marketplace writes require `--host codex`. Ambiguous requests without a terminal list candidates and exit `3`.
 - **Short verbs**: Common subcommands accept short aliases (`ls`, `add`, `update`, `rm`) alongside `list`, `install`, `upgrade`, and `uninstall`.
 - **Machine-readable output**: Lists, details, and previews support `--json` and `--format tsv` (data on stdout, diagnostics on stderr).
 
 ```sh
-mo config diff ~/.claude/settings.json
-mo config apply ~/.claude/settings.json --preview
-mo pack install mattpocock/skills --host claude --preview
+mo config diff ~/.config/mise/config.toml
+mo config apply ~/.config/mise/config.toml --preview
+mo pack install mattpocock/skills --host continue --preview
 mo skill ls --mode auto --json
 mo plugin ls --host codex --json
+mo plugin install demo@local --host codex --preview
 mo app ls --format tsv
 ```
 
@@ -113,7 +114,7 @@ Setting `NO_COLOR` to any non-empty value disables ANSI colors while keeping the
 - **Single-file `config apply`**: `mo config apply` must target a single file inside the actual `chezmoi` `destDir`. Empty targets, directories, or full-tree `apply` are refused before launch with exit code `4`.
 - **Distinct mise verbs**: `unuse` (remove a config request) and `uninstall` (remove an installed version) remain separate actions; same-named tools across managers are shown side by side and never silently merged.
 - **No flag injection**: User targets and identifiers are passed as positional values or after `--` so native tools never parse them as options.
-- **Strict scope isolation**: Claude Code (official `~/.claude`) never scans `~/.agents/skills`; `mo` never reads `~/.cursor` and never reads or writes the legacy `~/.local/state/macops` directory.
+- **Scope isolation**. Host packs target one private root. `mo` never reads `~/.cursor` or accesses legacy state in `~/.local/state/macops`.
 
 For scripts use `--json` to inspect a preview without writing. Read `argv` and `cwd` directly. For a versioned mise Agent, `mo app show --id <ID@VERSION> --manager mise --json` includes separate upgrade and uninstall keys in `action_targets`. If verification fails, `mo` performs one read-only recheck. After exit `5` inspect the selected object before deciding on another write.
 
@@ -149,7 +150,7 @@ just release        # Build the optimized release binary
 ## Documentation
 
 - [Documentation Index](docs/README.md) ([简体中文文档目录](docs/zh-CN/README.md))
-- Design: [Product Spec](docs/design/native-first-rebuild.md) · [Interaction](docs/design/interaction.md) · [Terminal UI](docs/design/terminal-ui.md) · [Architecture](docs/design/architecture.md) · [Skills & Plugins](docs/design/skills-and-plugins.md) · [Claude Code Instances](docs/design/claude-code-instances.md) · [Terminal Agent Discovery](docs/design/terminal-agent-discovery.md)
+- Design: [Product Spec](docs/design/native-first-rebuild.md) · [Interaction](docs/design/interaction.md) · [Terminal UI](docs/design/terminal-ui.md) · [Architecture](docs/design/architecture.md) · [Skills & Plugins](docs/design/skills-and-plugins.md) · [Terminal Agent Discovery](docs/design/terminal-agent-discovery.md)
 - Development: [Implementation Plan](docs/development/native-first-rebuild-plan.md) · [Verification](docs/development/verification.md) · [Invariants & Proofs](docs/development/invariants-and-proofs.md) · [Native Tools Reference](docs/development/native-tools.md)
 - Governance: [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 

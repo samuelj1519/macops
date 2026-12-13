@@ -92,15 +92,15 @@ fn member_origin(src: &str, actual: &str, (sel, name): &Member) -> bool {
 }
 fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Option<Skill>>> {
     let rows = gh_rows(ln, sc, true)?;
-    let by_name = super::unique_by(&rows, |r| &r.0);
-    let by_path = super::unique_by(&rows, |r| &r.4);
+    let by_name = super::unique_by(&rows, |r| &r.name);
+    let by_path = super::unique_by(&rows, |r| &r.path);
     let read = |member: &Member| {
         let n = &member.1;
-        let path = sc.1.join(n);
-        dispatch::path_chain(&sc.0.path, &path.join("SKILL.md"))?;
+        let path = sc.skills.join(n);
+        dispatch::path_chain(&sc.cwd.path, &path.join("SKILL.md"))?;
         match (by_name.get(n), by_path.get(&path)) {
             (Some(Some(a)), Some(Some(b))) if a == b => {
-                Ok(member_origin(src, &a.2, member).then(|| (*a).clone()))
+                Ok(member_origin(src, &a.source, member).then(|| (*a).clone()))
             }
             (None, None | Some(Some(_))) | (Some(Some(_)), None) => Ok(None),
             _ => Err(tf1("skill.err_source_readback_ambiguous", "name", n)),
@@ -108,12 +108,7 @@ fn observed_gh(ln: &Launch, sc: &Scope, src: &str, ms: &[Member]) -> Res<Vec<Opt
     };
     ms.iter().map(read).collect()
 }
-pub(super) fn install_gh(
-    src: &str,
-    sc: &Scope,
-    reqs: &[String],
-    (all, pv): (bool, bool),
-) -> Res<Io> {
+pub(super) fn install_gh(src: &str, sc: &Scope, reqs: &[String], all: bool, pv: bool) -> Res<Io> {
     let sp = Path::new(src);
     let local = sp
         .is_absolute()
@@ -126,18 +121,18 @@ pub(super) fn install_gh(
     let pick = [one.as_str(), "--all"][usize::from(all)];
     let mut args = ["skill", "install", src, pick].map(str::to_owned).to_vec();
     args.extend(local.is_some().then(|| "--from-local".into()));
-    args.extend(["--dir".into(), disp(&sc.1)]);
+    args.extend(["--dir".into(), disp(&sc.skills)]);
     let before = if crate::cli::preview_only(pv) {
         None
     } else {
         observed_gh(&ln, sc, src, &ms).ok()
     };
-    let key = ObjectKey::new(GH, src, &sc.1.to_string_lossy());
+    let key = ObjectKey::new(GH, src, &sc.skills.to_string_lossy());
     let sels: Vec<_> = ms.iter().map(|(s, _)| s.as_str()).collect();
     let tag = crate::i18n::pick(all, "skill.tag_member", "skill.tag_pack");
     let imp = format!("{tag} · {}", sels.join(", "));
     let hd = (t("skill.op_install_skill"), &key, imp.as_str());
-    let op = Operation::new(hd, (&ln, &sc.0.path, &args), (sc.3.is_some(), &[]));
+    let op = Operation::new(hd, (&ln, &sc.cwd.path, &args), (sc.worktree.is_some(), &[]));
     let verify = || {
         let same = resolve_gh(&ln, sc, (src, lp), reqs, all)? == ms;
         ok_t(same, "skill.err_preview_changed")

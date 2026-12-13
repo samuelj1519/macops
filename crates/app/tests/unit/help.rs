@@ -90,7 +90,7 @@ fn every_command_including_builtin_help_is_localized_in_chinese_and_defaults_to_
             "查看和管理本机应用",
             "按来源查看和管理能力包",
             "检查并清理失效的技能软链",
-            "列出 Claude Code 与 Codex 已装插件",
+            "列出已安装和可安装的 Codex 插件",
             "查看或保存显示语言（en 或 zh）",
         ] {
             assert!(

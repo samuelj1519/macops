@@ -1,8 +1,9 @@
 //! Single preview, native command handoff, and same-key readback.
 use crate::i18n::{self, t, tf, tf1};
 use crate::native_app::execution::Launch;
+use crate::terminal::operation::stop_code;
 use crate::terminal::{self, operation as op, presentation::PanelLine};
-use crate::{app, mise, object::ObjectKey, output::sanitize, util};
+use crate::{mise, object::ObjectKey, output::sanitize, util};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
@@ -58,11 +59,11 @@ impl Identity {
 pub(crate) fn home() -> Res<Identity> {
     Identity::directory(&util::home_dir()?)
 }
-pub(crate) fn cwd(caller: Option<&str>, project: Option<&str>) -> Res<Identity> {
+pub(crate) fn cwd(ctx: crate::cli::Context<'_>) -> Res<Identity> {
     let cur = env::current_dir().map_err(|e| e.to_string())?;
-    let found = mise::resolve(&cur, caller, project, true);
+    let found = mise::resolve(&cur, ctx.caller, ctx.project, true);
     let dir = found
-        .map_err(|e| mise::claude::reason(&e))?
+        .map_err(|e| mise::reason(&e))?
         .ok_or_else(|| t("dispatch.cwd_unverified").to_owned())?;
     Identity::directory(&dir)
 }
@@ -303,8 +304,7 @@ impl<'a> Operation<'a> {
             return Ok((Ec::SUCCESS, None));
         }
         if let Err(r) = ok() {
-            return app::stop_code(4, &tf1("dispatch.stop_reason", "reason", &r))
-                .map(|c| (c, None));
+            return stop_code(4, &tf1("dispatch.stop_reason", "reason", &r)).map(|c| (c, None));
         }
         op::native(self.key.manager.as_str())?;
         let mut child = Command::new(&self.launch.program);
@@ -336,7 +336,7 @@ impl<'a> Operation<'a> {
             }
             Err(terminal::HandoffError::Start(e)) => {
                 let m = tf1("dispatch.handoff_start_failed", "err", &e.to_string());
-                return app::stop_code(6, &m).map(|c| (c, None));
+                return stop_code(6, &m).map(|c| (c, None));
             }
         };
         rd.map_or(Ok((code, None)), |r| readback(self.key, code, ok, r))

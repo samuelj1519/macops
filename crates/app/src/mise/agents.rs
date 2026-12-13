@@ -1,14 +1,71 @@
 //! mise installation inventory and upgrade/uninstall execution for terminal agents.
-use super::{Res, Session, claude, err, unverified, valid_version, verified};
+use super::{FileId, Res, Session, err, find_mise, reason, unverified, valid_version, verified};
 use crate::catalog::{self, BuiltinAgent, UserAgent};
-use crate::i18n::{t, tf1};
-use crate::{app, cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
+use crate::i18n::t;
+use crate::native_app::execution::Launch;
+use crate::terminal::operation::stop;
+use crate::{cli::ObjectArgs, dispatch::Operation, object::ObjectKey};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io, process::ExitCode};
-pub(crate) type Installed = (String, claude::Program);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Program {
+    pub(crate) path: PathBuf,
+    sig: FileId,
+}
+impl Program {
+    fn at(path: &Path) -> Res<Self> {
+        let m = path.symlink_metadata().map_err(unverified)?;
+        let ok = m.is_file() && m.mode() & 0o111 != 0 && m.nlink() == 1;
+        verified(ok, t("mise_agents.err.not_regular_exec"))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            sig: (m.dev(), m.ino()),
+        })
+    }
+    fn still_mise(&self) -> bool {
+        Self::at(&self.path).is_ok_and(|cur| cur == *self)
+            && find_mise().is_ok_and(|p| p == self.path)
+    }
+}
+impl Session {
+    fn global_launch(&self) -> Launch {
+        let mut launch = Launch::direct(&self.mise);
+        launch
+            .env
+            .insert("MISE_CEILING_PATHS".into(), self.ceiling.clone().into());
+        launch
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Installed {
+    pub(crate) version: String,
+    pub(crate) program: Program,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Upgrade,
+    Uninstall,
+}
+
+impl Action {
+    fn args(self, id: &str) -> [String; 3] {
+        match self {
+            Self::Upgrade => ["upgrade", "--global", id],
+            Self::Uninstall => ["--no-config", "uninstall", id],
+        }
+        .map(str::to_owned)
+    }
+
+    pub(crate) fn command_line(self, id: &str) -> String {
+        crate::util::command_line(Path::new("mise"), &self.args(id))
+    }
+}
+
 pub(crate) type Inventory = BTreeMap<String, Vec<Installed>>;
 pub(crate) fn managed(id: &str) -> Option<&'static BuiltinAgent> {
     catalog::builtin()
@@ -17,225 +74,35 @@ pub(crate) fn managed(id: &str) -> Option<&'static BuiltinAgent> {
         .iter()
         .find(|s| s.id == id && s.mise_directory.is_some())
 }
+pub(crate) fn versioned(id: &str) -> Option<(&'static BuiltinAgent, &str)> {
+    if managed(id).is_some() {
+        return None;
+    }
+    let (tool, version) = id.rsplit_once('@')?;
+    Some((managed(tool)?, version))
+}
 pub(crate) fn hit_builtin(s: &BuiltinAgent, t: &str) -> bool {
     s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
 }
-type Failure = (u8, String);
-fn add_versions(
-    keys: &mut Vec<ObjectKey>,
-    sp: &BuiltinAgent,
-    suffix: &str,
-    uninstall: bool,
-) -> Result<(), Failure> {
-    let bad = |e| (4, claude::reason(&e));
-    let rows = scan_agent(&super::data_dir().map_err(bad)?, sp).map_err(bad)?;
-    let key = |id: &str| ObjectKey::new("mise", id, "global");
-    if uninstall {
-        for (v, _) in rows {
-            if suffix.is_empty() || suffix[1..] == v {
-                keys.push(key(&format!("{}@{v}", sp.id)));
-            }
-        }
-    } else if !rows.is_empty()
-        || sp.id == claude::ID
-            && super::open(None)
-                .and_then(|s| s.claude())
-                .map_err(bad)?
-                .is_some()
-    {
-        keys.push(key(&sp.id));
-    }
-    Ok(())
+pub(crate) fn installed(spec: &BuiltinAgent) -> Res<Vec<Installed>> {
+    scan_agent(&super::data_dir()?, spec)
 }
-pub(crate) enum Choice {
-    Target(ObjectArgs),
-    Registered(UserAgent),
-    Cancel,
-}
-fn choose(keys: &[ObjectKey]) -> Result<Option<usize>, Failure> {
-    use crate::terminal::{picker, presentation};
-    if !presentation::tty() {
-        let items = keys
-            .iter()
-            .map(ObjectKey::flags)
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err((3, tf1("app.err.ambiguous", "items", &items)));
-    }
-    let rows: Vec<_> = keys
-        .iter()
-        .map(|k| vec![k.manager.clone(), k.id.clone(), k.scope.clone()])
-        .collect();
-    let hdr = ["app.col.manager", "app.col.id", "app.col.scope"].map(t);
-    picker::choose_row(&hdr, &rows, t("app.title.multi_objects")).map_err(|e| (1, e.to_string()))
-}
-fn matches_user(u: &UserAgent, base: &str, precise: bool) -> bool {
-    u.mise_id.as_deref() == Some(base)
-        || !precise
-            && (u.name.eq_ignore_ascii_case(base) || u.executable.eq_ignore_ascii_case(base))
-}
-fn pick_agent(hits: &[UserAgent], spec: Option<&BuiltinAgent>) -> Result<Option<usize>, Failure> {
-    use crate::terminal::{picker, presentation};
-    let mut rows: Vec<_> = hits
-        .iter()
-        .map(|u| {
-            vec![
-                u.name.clone(),
-                u.mise_id.as_ref().unwrap_or(&u.executable).clone(),
-            ]
-        })
-        .collect();
-    if let Some(b) = spec {
-        rows.push(vec![b.name.clone(), b.id.clone()]);
-    }
-    if !presentation::tty() {
-        let items = rows
-            .iter()
-            .map(|r| format!("{} · mo agent show --id {}", r[0], r[1]))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err((
-            3,
-            tf1("mise_agents.err.ambiguous_target", "matches", &items),
-        ));
-    }
-    let hdr = ["agent.col.agent", "app.col.id"].map(t);
-    picker::choose_row(&hdr, &rows, t("app.title.multi_objects")).map_err(|e| (1, e.to_string()))
-}
-fn registered(
-    u: UserAgent,
-    app: bool,
-    write: bool,
-    scope: Option<&str>,
-) -> Result<Choice, Failure> {
-    if write {
-        return Err((
-            if app { 4 } else { 1 },
-            t("mise_agents.err.not_managed").into(),
-        ));
-    }
-    if scope.is_some_and(|s| s != "global") {
-        return Err((1, t("agent.err.agent_scope").into()));
-    }
-    Ok(Choice::Registered(u))
-}
-pub(crate) fn recognize(
-    mut raw: ObjectArgs,
-    versioned: bool,
-    app: bool,
-    write: bool,
-) -> Result<Choice, Failure> {
-    let Some(tok) = raw.id.as_deref() else {
-        return Ok(Choice::Target(raw));
-    };
-    if raw.manager.as_deref().is_some_and(|m| m != "mise")
-        || app && raw.scope.as_deref().is_some_and(|s| s != "global")
-    {
-        return Ok(Choice::Target(raw));
-    }
-    let builtin = catalog::builtin().map_err(|e| (4, e.to_owned()))?;
-    let users = catalog::user(builtin).0;
-    // A full native ID may itself contain '@'. Never split a known ID.
-    let exact = |k: &str| {
-        builtin.agents.iter().any(|b| b.id == k)
-            || users.iter().any(|u| u.mise_id.as_deref() == Some(k))
-    };
-    let (base, suffix) = tok
-        .rsplit_once('@')
-        .filter(|(_, v)| versioned && !v.is_empty() && !exact(tok))
-        .map_or((tok, ""), |(b, _)| (b, &tok[b.len()..]));
-    let precise = exact(base);
-    let matches = |u: &UserAgent| {
-        matches_user(u, base, precise) && (raw.manager.is_none() || u.mise_id.is_some())
-    };
-    let mut hits: Vec<_> = users.into_iter().filter(matches).collect();
-    let spec = builtin
-        .agents
-        .iter()
-        .find(|b| b.id == base || !precise && hit_builtin(b, base));
-    if spec.is_none() && hits.is_empty() {
-        return Ok(Choice::Target(raw));
-    }
-    let managed_id = spec.filter(|s| s.mise_directory.is_some());
-    if app && raw.manager.is_none() && managed_id.is_none_or(|s| s.id != base) {
-        let inv = crate::native_app::Inventory::scan(None);
-        let mut keys: Vec<_> = inv
-            .rows(Some(tok), raw.scope.as_deref())
-            .into_iter()
-            .map(|(s, i)| s.records[i].key.clone())
-            .collect();
-        // Resolve exact native IDs before presenting aliases. Select only once.
-        let start = keys.len();
-        if precise || !keys.iter().any(|k| k.id == tok) {
-            for u in &hits {
-                let id = u.mise_id.as_deref().unwrap_or(&u.executable);
-                keys.push(ObjectKey::new("mise", id, "global"));
-            }
-            if let Some(sp) = managed_id {
-                add_versions(&mut keys, sp, suffix, versioned && write)?;
-            }
-        }
-        let index = if keys.len() > 1 {
-            let Some(i) = choose(&keys)? else {
-                return Ok(Choice::Cancel);
-            };
-            i
-        } else if write && inv.notices.iter().any(|n| n.2) {
-            return Err((4, t("app.err.query_incomplete").into()));
-        } else {
-            0
-        };
-        if let Some(k) = keys
-            .get(index)
-            .filter(|_| start > 0 || !hits.is_empty() || keys.len() > 1)
-        {
-            if !(start..start + hits.len()).contains(&index) {
-                return Ok(Choice::Target(ObjectArgs::of(&k.manager, &k.id, &k.scope)));
-            }
-            return registered(
-                hits.swap_remove(index - start),
-                app,
-                write,
-                raw.scope.as_deref(),
-            );
-        }
-    } else if !hits.is_empty() {
-        let index = if hits.len() == 1 && spec.is_none() {
-            0
-        } else {
-            let Some(i) = pick_agent(&hits, spec)? else {
-                return Ok(Choice::Cancel);
-            };
-            i
-        };
-        if index < hits.len() {
-            return registered(hits.swap_remove(index), app, write, raw.scope.as_deref());
-        }
-    }
-    if let Some(sp) = spec {
-        raw.id = Some(format!("{}{suffix}", sp.id));
-        if managed_id.is_some() {
-            raw.manager = Some("mise".into());
-            raw.scope.get_or_insert_with(|| "global".into());
-        }
-    }
-    Ok(Choice::Target(raw))
-}
+
 pub(crate) fn builtins(
     session: Option<&Session>,
-    include_claude: bool,
+    specs: &'static [BuiltinAgent],
     mut visit: impl FnMut(&'static BuiltinAgent, Vec<Installed>),
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let data = session.map_or_else(super::data_dir, |s| Ok(s.4.clone()));
-    if let (Ok(data), Ok(cat)) = (data, catalog::builtin()) {
-        for sp in &cat.agents {
-            if sp.mise_directory.is_none() || !include_claude && sp.id == claude::ID {
+    let data = session.map_or_else(super::data_dir, |s| Ok(s.data_dir.clone()));
+    if let Ok(data) = data {
+        for sp in specs {
+            if sp.mise_directory.is_none() {
                 continue;
             }
             match scan_agent(&data, sp) {
                 Ok(vs) => visit(sp, vs),
-                Err(e) => errors.push(format!("{} · {}", sp.id, claude::reason(&e))),
+                Err(e) => errors.push(format!("{} · {}", sp.id, reason(&e))),
             }
         }
     }
@@ -294,13 +161,16 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
         let cand = d.join(exe);
         let c = match cand.symlink_metadata().and_then(|_| cand.canonicalize()) {
             Ok(c) => c,
-            Err(e) if crate::skill::doctor::is_dangling_err(&e) => continue,
+            Err(e) if crate::util::is_dangling_err(&e) => continue,
             Err(e) => return Err(rerr(&cand, &e)),
         };
         if c.starts_with(p) {
-            return Ok(Some((version, claude::Program::at(&c)?)));
+            return Ok(Some(Installed {
+                version,
+                program: Program::at(&c)?,
+            }));
         }
-        return Err(unverified(t("mise_claude.err.not_regular_exec")));
+        return Err(unverified(t("mise_agents.err.not_regular_exec")));
     }
     verified(!linked, t("mise_agents.err.target_unverified"))?;
     Ok(None)
@@ -323,19 +193,20 @@ fn scan_agent(data: &Path, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
             rows.push(r);
         }
     }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| a.version.cmp(&b.version));
     Ok(rows)
 }
 pub(crate) fn agent_inventory(
     session: Option<&Session>,
+    specs: &'static [BuiltinAgent],
     users: &[UserAgent],
 ) -> (Inventory, Vec<String>) {
     let mut inv = Inventory::new();
-    let mut errs = builtins(session, true, |sp, vs| {
+    let mut errs = builtins(session, specs, |sp, vs| {
         inv.insert(sp.id.clone(), vs);
     });
     let Some(s) = session else { return (inv, errs) };
-    let installs = s.4.join("installs");
+    let installs = s.data_dir.join("installs");
     let um: Vec<_> = users
         .iter()
         .filter_map(|u| Some((u.mise_id.as_deref()?, u.executable.as_str())))
@@ -346,7 +217,7 @@ pub(crate) fn agent_inventory(
     let val = match s.json(&["--no-config", "ls", "--installed", "--json"]) {
         Ok(v) => v,
         Err(e) => {
-            errs.push(claude::reason(&e));
+            errs.push(reason(&e));
             return (inv, errs);
         }
     };
@@ -371,81 +242,85 @@ pub(crate) fn agent_inventory(
             match scan_one(p, ver.into(), exe) {
                 Ok(Some(item)) => rows.push(item),
                 Ok(None) => {}
-                Err(e) => errs.push(format!("{id} · {}", claude::reason(&e))),
+                Err(e) => errs.push(format!("{id} · {}", reason(&e))),
             }
         }
         inv.insert(id.to_owned(), rows);
     }
     (inv, errs)
 }
-pub(crate) fn deliver(sel: &ObjectArgs, uninstall: bool, preview: bool) -> io::Result<ExitCode> {
+pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Result<ExitCode> {
     let Some(id) = sel.id.as_deref() else {
-        return app::stop(t("mise_agents.err.need_tool_id"));
+        return stop(t("mise_agents.err.need_tool_id"));
     };
     if sel.manager.as_deref() != Some("mise") || sel.scope.as_deref() != Some("global") {
-        return app::stop(t("mise_agents.err.need_manager_scope"));
+        return stop(t("mise_agents.err.need_manager_scope"));
     }
-    let (tool, ver) = match (uninstall, id.rsplit_once('@')) {
-        (true, Some((t_id, v))) if managed(id).is_none() => (t_id, Some(v)),
-        (true, _) => return app::stop(t("mise_agents.err.uninstall_need_ver")),
-        (false, _) => (id, None),
-    };
-    let Some(spec) = managed(tool) else {
-        return app::stop(t("mise_agents.err.not_managed"));
+    let (spec, ver) = match action {
+        Action::Upgrade => {
+            let Some(spec) = managed(id) else {
+                return stop(t("mise_agents.err.not_managed"));
+            };
+            (spec, None)
+        }
+        Action::Uninstall => {
+            let Some((spec, version)) = versioned(id) else {
+                return stop(t("mise_agents.err.uninstall_need_ver"));
+            };
+            (spec, Some(version))
+        }
     };
     let vers = |rs: &[Installed]| {
         rs.iter()
-            .map(|r| r.0.as_str())
+            .map(|r| r.version.as_str())
             .collect::<Vec<_>>()
             .join(t("mise_agents.list_sep"))
     };
     let prep = || -> Res<_> {
         let s = super::open(None)?;
-        let bin = claude::Program::at(&s.2)?;
-        let before = scan_agent(&s.4, spec)?;
+        let bin = Program::at(&s.mise)?;
+        let before = scan_agent(&s.data_dir, spec)?;
         let ok = !before.is_empty()
-            && ver.is_none_or(|v| before.iter().filter(|r| r.0 == v).count() == 1);
+            && ver.is_none_or(|v| before.iter().filter(|r| r.version == v).count() == 1);
         verified(ok, t("mise_agents.err.target_unverified"))?;
         Ok((s, bin, before))
     };
     let (s, bin, before) = match prep() {
         Ok(v) => v,
-        Err(e) => return app::adapt(e),
+        Err(e) => return crate::mise::report_error(e),
     };
-    let (vstr, mut args) = (vers(&before), vec!["--cd".into(), crate::util::disp(&s.1)]);
-    let native = if uninstall {
-        ["--no-config", "uninstall", id]
-    } else {
-        ["upgrade", "--global", id]
+    let (vstr, mut args) = (
+        vers(&before),
+        vec!["--cd".into(), crate::util::disp(&s.neutral)],
+    );
+    let (title, impact) = match action {
+        Action::Uninstall => (
+            t("mise_agents.action.uninstall"),
+            t("mise_agents.impact.uninstall"),
+        ),
+        Action::Upgrade => (
+            t("mise_agents.action.upgrade"),
+            t("mise_agents.impact.upgrade"),
+        ),
     };
-    args.extend(native.map(str::to_owned));
-    let action = crate::i18n::pick(
-        uninstall,
-        "mise_agents.action.upgrade",
-        "mise_agents.action.uninstall",
-    );
-    let impact = crate::i18n::pick(
-        uninstall,
-        "mise_agents.impact.upgrade",
-        "mise_agents.impact.uninstall",
-    );
+    args.extend(action.args(id));
     let key = ObjectKey::new("mise", id, "global");
     let launch = s.global_launch();
     let op = Operation::new(
-        (action, &key, impact),
-        (&launch, &s.1, &args),
+        (title, &key, impact),
+        (&launch, &s.neutral, &args),
         (false, &["MISE_CEILING_PATHS"]),
     );
     let check = || {
-        let ok = bin.still_mise() && scan_agent(&s.4, spec).is_ok_and(|a| a == before);
+        let ok = bin.still_mise() && scan_agent(&s.data_dir, spec).is_ok_and(|a| a == before);
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let after = scan_agent(&s.4, spec).map_err(|e| claude::reason(&e))?;
-        let gone = ver.is_some_and(|v| !after.iter().any(|r| r.0 == v));
+        let after = scan_agent(&s.data_dir, spec).map_err(|e| reason(&e))?;
+        let gone = ver.is_some_and(|v| !after.iter().any(|r| r.version == v));
         if gone
             && let Some((v, dir)) = ver.zip(spec.mise_directory.as_deref())
-            && crate::util::present(&s.4.join("installs").join(dir).join(v))?
+            && crate::util::present(&s.data_dir.join("installs").join(dir).join(v))?
         {
             return Err(t("mise_agents.err.target_unverified").into());
         }

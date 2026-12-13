@@ -17,11 +17,11 @@ Default display language is English (`en`). Override per invocation with `--lang
 | --- | --- |
 | List local apps | `mo app ls`, optionally filtered with `--manager mise`, `homebrew`, `npm`, or `pnpm` |
 | Inspect project Node requests and installed versions | Run `mo app ls --manager mise` in the project directory, or pass top-level `--project-dir <DIR>` |
-| List terminal agents and official Claude Code (`~/.claude`) | `mo agent ls`; `mo agent show claude` or `mo agent show codex` |
-| List host plugins (Claude Code + Codex) | `mo plugin ls` (pick a host in the terminal or use `--json` for both), or filter with `--host claude` / `--host codex` |
-| List plugin marketplaces (Claude Code + Codex) | `mo market ls` (pick a host in the terminal or use `--json` for both), or filter with `--host claude` / `--host codex` |
+| Inspect terminal agents | `mo agent ls` or `mo agent show codex` |
+| List Codex plugins | `mo plugin ls` or `mo plugin show <NAME@MARKET> --json` |
+| List Codex marketplaces | `mo market ls` |
 | List skills and invocation mode | `mo skill ls`; filter with `--mode auto` or `--mode manual`; `mo skill show <NAME>` prints 6-agent config status & paths |
-| Diagnose dangling `~/.claude/skills` symlinks | `mo skill doctor` (pass `--fix --preview` to preview cleanup, `--fix` to remove) |
+| Diagnose dangling links under user and project `.agents/skills` | `mo skill doctor` with `--fix --preview` to preview cleanup |
 | List installed capability packs and source catalogs | `mo pack ls`; `mo pack catalog mattpocock/skills` (defaults to `--manager skills`; pass `--manager gh-skill` for GitHub) |
 | List managed config files and current diffs | `mo config ls`; `mo config show <TARGET_PATH>`, `mo config diff <TARGET_PATH>` |
 | Inspect display language configuration | `mo lang` (or `mo lang --json`) |
@@ -34,7 +34,7 @@ Default display language is English (`en`). Override per invocation with `--lang
 | Uninstall a specific installed Node version | Exact installed version from `mo app ls --manager mise` | `mo app uninstall --manager mise --id node@<EXACT_VERSION>` |
 | Upgrade a terminal agent | `mo agent ls` | `mo agent upgrade codex` |
 | Remove a shared skill across all hosts | `mo skill ls` | `mo skill uninstall <NAME> --all-agents` (use `--preview` first) |
-| Install or enable a plugin | `mo plugin ls` / `mo market ls` | `mo plugin install <NAME@MARKET> --host claude --layer user` or `--host codex` |
+| Install a Codex plugin | `mo plugin ls` / `mo market ls` | `mo plugin install <NAME@MARKET> --host codex` |
 | Edit a managed configuration file | `mo config diff <PATH>` | `mo config edit <PATH>`, then `mo config apply <PATH>` |
 | Adjust a host's skill invocation config | Host config path printed by `mo skill show <NAME>` | If chezmoi-managed: `mo config edit <PATH>` then single-file `mo config apply <PATH>`; otherwise use the host's own settings |
 

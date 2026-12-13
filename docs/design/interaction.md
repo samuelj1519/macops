@@ -45,24 +45,23 @@ For interactive users, duplicate names or multiple installations open a selector
 | Manager | `--manager` | Native tool name in `mo`, such as `mise`, `homebrew`, `skills`, or `gh-skill`. Optional when the target is unique |
 | Identifier | `--id` | Native identifier within that manager, copyable from `list` |
 | Scope | `--scope` | Global, project, config directory, or install path. Optional when unique |
-| Plugin host | `--host` | Plugin or marketplace host: `claude` or `codex` (interactive lists prompt for a host, non-interactive lists combine both by default) |
-| Plugin layer | `--layer` | Claude plugin layer: `user`, `project`, or `local` |
-| Project dir | `--project-dir <DIR>` | For mise project operations and project-level skills/plugins; defaults to caller directory, explicit path wins |
+| Plugin host | `--host codex` | Required for direct plugin and marketplace writes. Optional for queries. |
+| Project dir | `--project-dir <DIR>` | Base for mise project operations, project skills and relative paths in `market add`. Defaults to the caller directory. |
 | Display language | `--lang <LANG>` | Override UI and help language for this invocation (`en` or `zh` / `zh-CN`) |
 | Config target | Target path | Home-relative path by default, or a path inside custom `destDir` |
 
 Targets and arguments after `--` are always treated as values and are never parsed as options by native commands. Launchers that switch into a stable directory first pass hidden top-level `--caller-dir <DIR>` (or `--caller-dir=-` when the caller directory is unknown, in which case project operations require an absolute `--project-dir`). Both flags are parsed solely by `mo`; see [mise Project Directory Resolution](architecture.md#mise-project-directory-resolution).
 
-The object key is shared across all entries: `manager + native id + scope`. Configuration extends scope with the target path; Claude plugins target the official `~/.claude` directory and explicit plugin layer. Never invent per-entry private keys.
+Every entry uses the same key of manager, native ID and scope. Configuration paths refer to the destination. For Codex plugins use `NAME@MARKET` and optionally `--scope DIR` to select the Codex home.
 
 Configuration examples (default target root):
 
 ```sh
 mo config                                   # List managed files and current diffs
-mo config show ~/.claude/settings.json
-mo config diff ~/.claude/settings.json
-mo config edit ~/.claude/settings.json
-mo config apply ~/.claude/settings.json --preview
+mo config show ~/.config/mise/config.toml
+mo config diff ~/.config/mise/config.toml
+mo config edit ~/.config/mise/config.toml
+mo config apply ~/.config/mise/config.toml --preview
 mo config re-add <HOME_PATH>
 mo config add <HOME_PATH>
 mo config forget <HOME_PATH>
@@ -72,25 +71,25 @@ Full paths match exact raw names, preserving trailing spaces and shell metachara
 
 mise example: `mo app unuse --manager mise --id node@22 --scope project --project-dir ./service`. Here `node@22` is the configured request. Preview shows the selected config file, mise's `--cd` directory, and the full command, executing only when the request is unique. When the same request appears in multiple project TOML files, interactive mode lists every source and marks the active one; non-interactive mode lists candidates and fails so scripts can pass the candidate's absolute config file path as `--scope`. When multiple install paths share the exact same version and cannot be distinguished by a single native command, `mo` reports that individual uninstall is not possible.
 
-For versioned mise Agents, `mo app show --id <ID@VERSION> --manager mise --json` includes `action_targets`. Upgrade uses the global tool ID. Uninstall uses the exact installed version. Pick a version before copying an uninstall command.
+`mo app show --id <ID@VERSION> --manager mise --json` filters terminal agents by exact installed version. For managed built-in agents, `action_targets` gives the global ID for upgrade and the exact installed version for uninstall. [User registrations](terminal-agent-discovery.md#adding-local-tools) are read-only.
 
 ## Lists, Filtering, and Entry Ownership
 
 Lists show items from all managers together by default; same-named items appear on separate rows and are never merged. Manager, scope, and status are filters rather than mandatory first steps. Installed items, configured-but-uninstalled requests, and explicit packages to install remain distinguishable.
 
-Pressing `/` runs fuzzy + substring matching across name, ID, manager, scope, and path (case-insensitive, with matched characters highlighted). `/claude` finds Claude Code, and `/skills` finds `mattpocock/skills`. Multi-select counts include selected items currently hidden by a filter.
+Pressing `/` runs fuzzy + substring matching across name, ID, manager, scope, and path (case-insensitive, with matched characters highlighted). `/codex` finds Codex, and `/skills` finds `mattpocock/skills`. Multi-select counts include selected items currently hidden by a filter.
 
 Items readable from native sources display normally; if a source fails, a single summary line appears in the footer and expands to show the reason. Lists re-read native sources on demand without cross-run caching.
 
 | Object | Primary Entry | Also Visible In |
 | --- | --- | --- |
 | Language runtimes and CLI apps | `app` | — |
-| Terminal agent installation | `agent` | `app` |
-| Individual skill | `skill` | Agent detail |
+| Built-in mise agent installation | `agent` | `app` |
+| Individual skill | `skill` | — |
 | Capability pack | `pack` | — |
-| Plugin | `plugin` | Agent detail |
-| Plugin marketplace | `market` | Agent detail |
-| `chezmoi`-managed file | `config` | Agent detail |
+| Plugin | `plugin` | Codex detail |
+| Plugin marketplace | `market` | Codex detail |
+| `chezmoi`-managed file | `config` | — |
 
 No matter which entry you open an object from, its available actions depend solely on the object and native capabilities. When an installation is visible from multiple entries, the same native adapter backs both.
 
@@ -127,7 +126,7 @@ On a failed JSON query, diagnostics and any native output fragments go to stderr
 
 Results present the native exit status and same-key readback separately: changed, unchanged, failed, or unverified. Failures preserve full native output and exit status; `mo`-side refusals use `mo`'s explanation so they remain distinct from native failures. Read-only query failures do not append "write command was not started".
 
-Next-step hints appear only when actually applicable, showing both the rerunnable `mo` command and its native equivalent (for example, suggesting `re-add` only when the mise config is actually managed by `chezmoi`).
+Next-step hints appear only when applicable. For example, after editing a managed source, suggest single-file `apply` when readback shows a pending change.
 
 Native `chezmoi forget` can exit `0` whether the user answers `no` or `yes`: readback checks the exact path and reports "still managed" vs. "forgotten", keeping the local file intact in both cases. When a write succeeds but readback fails, `mo` preserves the write status, lists the query error separately, and marks the result unverified (exit code `5`). Without evidence of effect, `mo` never claims success, cancellation, or rollback, and never re-runs the write command.
 
@@ -137,20 +136,18 @@ Native `chezmoi forget` can exit `0` whether the user answers `no` or `yes`: rea
 
 When a native action has no clean single-word translation, expose the native verb with a brief gloss: mise `unuse` (remove config request) and `uninstall` (remove installed version) must never collapse into the same label.
 
-## Claude and Configuration Presentation
+## Configuration details
 
-- In `app`, Claude Code appears as a single mise installation object.
-- In `agent`, Claude Code (`~/.claude`) and standalone terminal agents (`codex`, `grok`, `kimi`, `mimo`, `agy`, `zcode`, etc.) each occupy their own row.
-- In `config`, `~/.claude/settings.json` appears under its home-relative path when managed by `chezmoi`.
-
-Official Claude Code (`~/.claude`) never scans `~/.agents/skills`, and Claude entries never inspect that directory. Plugin `project` and `local` layers are offered only when the working directory is an actual repository; requesting `project` layer from `$HOME` fails immediately.
+For directories, `re-add` and `forget` require managed membership. An unmanaged directory has no write actions.
 
 Configuration detail views can inspect the local file with `cat` and edit the managed source through `chezmoi edit` (respecting existing editor configuration, defaulting to Vim). Plain managed files support read-only side-by-side diff in Vim comparing the local file against target content; targets requiring templates, decryption, or external commands explain why side-by-side comparison is unavailable.
 
 ## Skill and Plugin Inspection
 
-`mo skill show <NAME>` prints read-only host invocation status across shared-discovery hosts (Codex, Grok, agy, Kimi, MiMo, ZCode) together with native config file paths and copyable `mo config edit` / `mo config apply --preview` guidance, plus official `~/.claude` `skillOverrides` and symlink checks. `mo skill doctor` checks for dangling symlinks in `~/.claude/skills` and cleans them with `--fix` (skipping chezmoi-managed symlinks). Cells and status lines show only raw values read on this run along with their source; unverifiable configs are marked "unverified" rather than crashing read-only discovery.
+`mo skill show <NAME>` displays [host settings](skills-and-plugins.md#host-skill-config-paths) read from configuration files or skill frontmatter. For hosts with a separate file it shows the path and examples of `mo config edit` and `mo config apply --preview`.
 
-`mo plugin ls` and `mo market ls` prompt for a host in an interactive terminal. In non-interactive mode or with `--json`, both commands combine Claude Code and Codex by default. Pass `--host claude` or `--host codex` for one host.
+`mo skill doctor` checks the user and project `.agents/skills` roots for dangling symlinks. Preview cleanup with `--fix --preview`. Cleanup skips links managed by chezmoi.
 
-[Product Spec](native-first-rebuild.md) · [Architecture](architecture.md) · [Skills & Plugins](skills-and-plugins.md) · [Claude Code Instances](claude-code-instances.md)
+`mo plugin ls` and `mo market ls` query Codex directly. Omitting `--host` preserves the host column in scripted lists. Direct plugin and marketplace writes require `--host codex`.
+
+[Product Spec](native-first-rebuild.md) · [Architecture](architecture.md) · [Skills & Plugins](skills-and-plugins.md)

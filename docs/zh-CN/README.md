@@ -15,9 +15,8 @@
 - [产品方案](design/native-first-rebuild.md)：产品定位、功能范围、配置主线和开发边界。
 - [界面与交互](design/interaction.md)：共用命令形状、对象指定、筛选、语言切换、预览与原生交付、输出格式和退出码。
 - [终端视觉与交互](design/terminal-ui.md)：无 `ratatui` 内联渲染、导航、动作坞、能力包列对齐、操作记录、色彩与宽度。
-- [技术架构](design/architecture.md)：原生工具优先、对象身份、共用引擎、写前拒绝、运行时本地化与依赖约定。
-- [技能与插件](design/skills-and-plugins.md)：技能默认落点、宿主能力包、插件按宿主各装和只读对照。
-- [Claude Code 实例](design/claude-code-instances.md)：一份安装与多套配置范围的隔离约定。
+- [技术架构](design/architecture.md)介绍原生工具优先、对象身份、共用流程、写前检查、本地化与依赖约定。
+- [技能与插件](design/skills-and-plugins.md)介绍技能共享目录、宿主能力包、Codex 插件与市场，以及宿主设置的只读对照。
 - [终端 Agent 发现](design/terminal-agent-discovery.md)：内置与用户目录条目的识别和展示规则。
 
 ## 开发与验证

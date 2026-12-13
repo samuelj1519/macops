@@ -924,66 +924,84 @@ esac
     Ok(())
 }
 
+fn pack_menu(fixture: &Fixture, manager: &str) -> io::Result<()> {
+    let output = Command::new("/usr/bin/python3")
+        .args([
+            "-B",
+            "-c",
+            include_str!("fixtures/hosted-pack-pty.py"),
+            env!("CARGO_BIN_EXE_macops"),
+        ])
+        .arg(&fixture.0)
+        .arg(manager)
+        .output()?;
+    assert!(output.status.success(), "{}", text(&output));
+    Ok(())
+}
+
+#[test]
+#[ignore = "native"]
+fn pack_menu_escape_never_loads_shared_packs() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.script("gh", "#!/bin/sh\ntouch \"$HOME/query\"; echo '[]'\n")?;
+    pack_menu(&fixture, "escape")?;
+    assert!(!fixture.home().join("query").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "native"]
+fn pack_menu_reports_invalid_manager_and_incomplete_inventory() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    pack_menu(&fixture, "invalid")?;
+    fixture.lock("{}")?;
+    pack_menu(&fixture, "incomplete")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "native"]
+fn pack_menu_matches_native_local_source_including_file_url_and_suffix() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.skill("demo")?;
+    for raw in ["file:///tmp/pack/", "/tmp/pack/"] {
+        fixture.lock(&serde_json::json!({"skills":{"demo":{"source":raw}}}).to_string())?;
+        let preview = fixture.mo(&[
+            "pack",
+            "upgrade",
+            "/tmp/pack",
+            "--manager",
+            "skills",
+            "--preview",
+        ])?;
+        assert!(preview.status.success(), "{}", text(&preview));
+        assert!(
+            text(&preview).contains(&format!("update --global --source {raw}")),
+            "{}",
+            text(&preview)
+        );
+        pack_menu(&fixture, "local")?;
+    }
+    assert!(!fixture.home().join("npx.log").exists());
+    Ok(())
+}
+
 #[test]
 #[ignore = "native"]
 fn pack_menu_reads_installed_members_and_allows_return_without_changes() -> io::Result<()> {
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
-    // Spec migration (Phase 4 / Opus 5.5 UX): `n` now starts fuzzy search in pickers,
-    // so cancel/exit input uses `\x1b` (Esc) instead of `n\r`.
-    let output = Command::new("python3")
-        .args([
-            "-c",
-            r#"
-import fcntl, os, pty, select, signal, struct, sys, termios, time
-program, root = sys.argv[1:]
-pid, tty = pty.fork()
-if pid == 0:
-    env = {"PATH": f"{root}/bin:/usr/bin:/bin", "HOME": f"{root}/home",
-           "TMPDIR": root, "TERM": "xterm-256color", "NO_COLOR": "1"}
-    if "LLVM_PROFILE_FILE" in os.environ:
-        env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
-    os.chdir(env["HOME"])
-    os.execve(program, [program, "pack", "list", "--manager", "skills"], env)
-try:
-    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 180, 0, 0))
-    seen = bytearray()
-    def expect(label):
-        cursor = len(seen)
-        deadline = time.monotonic() + 5
-        while label.encode() not in seen[cursor:]:
-            r, _, _ = select.select([tty], [], [], max(0, deadline - time.monotonic()))
-            assert r, seen.decode(errors="replace")
-            chunk = os.read(tty, 8192)
-            assert chunk, seen.decode(errors="replace")
-            seen.extend(chunk)
-    expect("owner/pack")
-    os.write(tty, b"\x1b")
-    deadline = time.monotonic() + 5
-    while True:
-        child, status = os.waitpid(pid, os.WNOHANG)
-        if child:
-            pid = 0
-            assert status == 0, seen.decode(errors="replace")
-            break
-        assert time.monotonic() < deadline, seen.decode(errors="replace")
-        if select.select([tty], [], [], 0.05)[0]:
-            try:
-                seen.extend(os.read(tty, 8192))
-            except OSError:
-                pass
-finally:
-    os.close(tty)
-    if pid:
-        os.kill(pid, signal.SIGTERM)
-        os.waitpid(pid, 0)
-"#,
-            env!("CARGO_BIN_EXE_macops"),
-        ])
-        .arg(&fixture.0)
-        .output()?;
-    assert!(output.status.success(), "{}", text(&output));
+    let gh_row = serde_json::json!([{
+        "skillName":"demo", "sourceURL":"owner/pack",
+        "path":fixture.home().join(".agents/skills/demo"),"version":"1"
+    }]);
+    fs::write(fixture.home().join("gh.json"), gh_row.to_string())?;
+    fixture.script("gh", "#!/bin/sh\nif [ \"$2\" = list ]; then cat \"$HOME/gh.json\"; else touch \"$HOME/write\"; exit 71; fi\n")?;
+    for manager in ["skills", "gh-skill"] {
+        pack_menu(&fixture, manager)?;
+    }
+    assert!(!fixture.home().join("write").exists());
     assert!(
         fixture
             .home()
@@ -1001,7 +1019,7 @@ fn skill_profiles_json_ignored_and_codex_same_name_does_not_block_or_warn() -> i
     fs::create_dir_all(fixture.home().join(".agents"))?;
     fs::write(
         fixture.home().join(".agents/skill-profiles.json"),
-        r#"{"skills":{"demo":{"enabled":false,"hosts":["claude"]},"phantom":{"enabled":true}}}"#,
+        r#"{"skills":{"demo":{"enabled":false,"hosts":["codex"]},"phantom":{"enabled":true}}}"#,
     )?;
     // Seed an unrelated same-name skill in `~/.codex/skills/demo` (a host mo DOES scan, unlike removed ~/.cursor)
     fs::create_dir_all(fixture.home().join(".codex/skills/demo"))?;
@@ -1475,23 +1493,20 @@ fn skill_show_reports_six_agent_config_states_and_paths() -> io::Result<()> {
 }
 
 #[test]
-fn skill_show_reports_official_claude_overrides_and_dangling_symlinks() -> io::Result<()> {
-    // Migrated from multi-profile drift: checks official `~/.claude` symlink, `skillOverrides`,
-    // dangling symlink diagnosis, and Codex same-name discovery.
+fn skill_show_matches_codex_config_through_a_same_name_symlink() -> io::Result<()> {
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     let shared = fixture.home().join(".agents/skills/demo");
 
     fs::create_dir_all(fixture.home().join(".codex/skills"))?;
     symlink(&shared, fixture.home().join(".codex/skills/demo"))?;
-    let claude = fixture.home().join(".claude");
-    fs::create_dir_all(claude.join("skills"))?;
-    symlink(&shared, claude.join("skills/demo"))?;
-    fs::write(
-        claude.join("settings.json"),
-        r#"{"skillOverrides":{"demo":"off"}}"#,
-    )?;
-
+    let config = fixture.home().join(".codex/config.toml");
+    let link = fixture.home().join(".codex/skills/demo/SKILL.md");
+    let rule = format!(
+        "[[skills.config]]\npath='{}'\nenabled=false\n",
+        link.display()
+    );
+    fs::write(&config, &rule)?;
     let show = fixture.mo(&[
         "skill",
         "show",
@@ -1503,12 +1518,12 @@ fn skill_show_reports_official_claude_overrides_and_dangling_symlinks() -> io::R
     ])?;
     assert!(show.status.success(), "{}", text(&show));
     let out = text(&show);
-    assert!(out.contains(".claude"), "{out}");
+    assert!(out.contains("Codex · disabled in config"), "{out}");
     assert!(
         out.contains("Same name · demo · codex"),
         "codex same-name skill should be listed:\n{out}"
     );
-    assert!(out.contains('→') && out.contains("off"), "{out}");
+    assert_eq!(fs::read_to_string(config)?, rule);
     Ok(())
 }
 
@@ -1538,7 +1553,7 @@ fn regressions_issues_1a_and_2a_all_agents_and_retired_configure() -> io::Result
         &["skill", "configure", "demo", "--agent", "grok", "--disable"][..],
         &["skill", "configure", "demo", "--agent", "grok", "--enable"][..],
         &["skill", "configure", "demo", "--scope", "user"][..],
-        &["skill", "configure", "demo", "--host", "claude"][..],
+        &["skill", "configure", "demo", "--host", "continue"][..],
     ] {
         let rej = fixture.mo(bad_args)?;
         assert_eq!(rej.status.code(), Some(2), "{bad_args:?}:\n{}", text(&rej));
@@ -1638,12 +1653,12 @@ fn regressions_issues_3_4_5_6a_doctor_native_errors_silent_empty_agy_mode() -> i
         "pack native remove error must name exact missing flag:\n{ne}"
     );
 
-    // Issue #3: `mo skill doctor` detects and `--fix` cleans dangling symlinks in `~/.claude/skills`
+    // Issue #3: `mo skill doctor` detects and `--fix` cleans dangling symlinks in `~/.agents/skills`
     // while keeping valid symlinks untouched.
-    let claude_skills = fixture.home().join(".claude/skills");
-    fs::create_dir_all(&claude_skills)?;
-    let dangling = claude_skills.join("stale-skill");
-    let valid = claude_skills.join("auto-skill");
+    let shared_skills = fixture.home().join(".agents/skills");
+    fs::create_dir_all(&shared_skills)?;
+    let dangling = shared_skills.join("stale-skill");
+    let valid = shared_skills.join("auto-skill-link");
     symlink(fixture.home().join(".agents/skills/missing"), &dangling)?;
     symlink(&auto_dir, &valid)?;
 
@@ -1679,10 +1694,10 @@ fn doctor_skips_chezmoi_managed_symlinks_and_fails_closed_on_chezmoi_error() -> 
     let fixture = Fixture::new()?;
     let cz_src = fixture.0.join("chezmoi-source");
     fs::create_dir_all(&cz_src)?;
-    let claude_skills = fixture.home().join(".claude/skills");
-    fs::create_dir_all(&claude_skills)?;
-    let managed = claude_skills.join("managed-link");
-    let unmanaged = claude_skills.join("local-stale");
+    let shared_skills = fixture.home().join(".agents/skills");
+    fs::create_dir_all(&shared_skills)?;
+    let managed = shared_skills.join("managed-link");
+    let unmanaged = shared_skills.join("local-stale");
     symlink(fixture.home().join(".agents/skills/missing-a"), &managed)?;
     symlink(fixture.home().join(".agents/skills/missing-b"), &unmanaged)?;
 
@@ -1728,7 +1743,7 @@ exit 0
     );
 
     // Now break chezmoi (e.g. template/lock error) and seed another dangling symlink -> fail closed!
-    let unverified = claude_skills.join("unverified-stale");
+    let unverified = shared_skills.join("unverified-stale");
     symlink(fixture.home().join(".agents/skills/missing-c"), &unverified)?;
     fixture.script("chezmoi", "#!/bin/sh\necho 'boom' >&2\nexit 1\n")?;
 
@@ -1753,13 +1768,12 @@ exit 0
 }
 
 #[test]
-fn review_regressions_doctor_json_eacces_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<()>
-{
+fn review_regressions_doctor_json_eacces() -> io::Result<()> {
     // #1 & #3: `doctor --fix --json` performs zero deletions and outputs valid JSON;
     // `doctor --fix` preserves symlinks whose target parent dir returns EACCES.
     let fixture = Fixture::new()?;
-    let claude_skills = fixture.home().join(".claude/skills");
-    fs::create_dir_all(&claude_skills)?;
+    let shared_skills = fixture.home().join(".agents/skills");
+    fs::create_dir_all(&shared_skills)?;
     let restricted_parent = fixture.home().join("restricted");
     let valid_target = restricted_parent.join("kept-skill");
     fs::create_dir_all(&valid_target)?;
@@ -1767,9 +1781,9 @@ fn review_regressions_doctor_json_eacces_corrupt_lock_gh_unchanged_claude_and_ss
         valid_target.join("SKILL.md"),
         "---\nname: kept-skill\n---\n",
     )?;
-    let eacces_link = claude_skills.join("kept-skill");
+    let eacces_link = shared_skills.join("kept-skill");
     symlink(&valid_target, &eacces_link)?;
-    let real_dangling = claude_skills.join("really-gone");
+    let real_dangling = shared_skills.join("really-gone");
     symlink(
         fixture.home().join(".agents/skills/missing-real"),
         &real_dangling,
@@ -1807,7 +1821,7 @@ fn review_regressions_doctor_json_eacces_corrupt_lock_gh_unchanged_claude_and_ss
 }
 
 #[test]
-fn review_regressions_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<()> {
+fn review_regressions_corrupt_lock_gh_unchanged_and_ssh() -> io::Result<()> {
     // #4: corrupt project `skills-lock.json` must stop `skill uninstall` (zero npx calls)
     // rather than silently targeting user-level same-name skill.
     let fixture = Fixture::new()?;
@@ -1856,9 +1870,8 @@ fn review_regressions_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<(
     assert!(pshow.status.success(), "{}", text(&pshow));
     assert!(text(&pshow).contains("demo"), "{}", text(&pshow));
 
-    // #16: Claude `skill show` with an official `~/.claude` dir, no local copy, and no skillOverrides
-    // actually renders the Claude line with `no local location recorded` + `not configured` and never fabricates `effective mode on`.
-    fs::create_dir_all(fixture.home().join(".claude"))?;
+    // An absent host setting is distinct from explicit enablement.
+    fs::create_dir_all(fixture.home().join(".codex"))?;
     let sshow = fixture.mo(&[
         "skill",
         "show",
@@ -1870,14 +1883,14 @@ fn review_regressions_corrupt_lock_gh_unchanged_claude_and_ssh() -> io::Result<(
     ])?;
     assert!(sshow.status.success(), "{}", text(&sshow));
     assert!(
-        text(&sshow).contains("no local location recorded")
-            && text(&sshow).contains("not configured"),
-        "must actually render Claude skill status line:\n{}",
+        text(&sshow).contains("Codex · not configured")
+            && text(&sshow).contains("ZCode · not configured"),
+        "unconfigured hosts must be identified:\n{}",
         text(&sshow)
     );
     assert!(
-        !text(&sshow).contains("effective mode on"),
-        "must not fabricate effective mode on:\n{}",
+        !text(&sshow).contains("enabled in config"),
+        "must not fabricate enabled status:\n{}",
         text(&sshow)
     );
 
@@ -2439,7 +2452,7 @@ sys.exit(rc)
 }
 
 #[test]
-fn round4_p1_11_p2_19_skill_install_collision_disk_manager_claude_proj_and_doctor_include()
+fn round4_p1_11_p2_19_skill_install_collision_disk_manager_project_and_doctor_include()
 -> io::Result<()> {
     let fixture = Fixture::new()?;
     // P1 #11 (shared): pre-existing `demo`/`Demo` collision refuses `skill install` with 0 writes (exit 4).
@@ -2497,29 +2510,21 @@ fn round4_p1_11_p2_19_skill_install_collision_disk_manager_claude_proj_and_docto
     ])?;
     assert!(sh_disk.status.success(), "{}", text(&sh_disk));
 
-    // P2 #19b: project `.claude/settings.json` override & dangling link visible even when `~/.claude` does NOT exist.
-    let _ = fs::remove_dir_all(fixture.home().join(".claude"));
-    let proj = fixture.0.join("proj-cl");
+    // A project member and a dangling sibling remain independently discoverable.
+    let proj = fixture.0.join("project");
     fs::create_dir_all(proj.join(".agents/skills/demo"))?;
     fs::write(
         proj.join(".agents/skills/demo/SKILL.md"),
         "---\nname: demo\n---\n",
     )?;
-    fs::create_dir_all(proj.join(".claude/skills"))?;
-    fs::write(
-        proj.join(".claude/settings.json"),
-        r#"{"skillOverrides":{"demo":"off"}}"#,
-    )?;
-    symlink(
-        proj.join("missing-target"),
-        proj.join(".claude/skills/demo"),
-    )?;
+    let stale = proj.join(".agents/skills/stale");
+    symlink(proj.join("missing-target"), &stale)?;
     let gi = Command::new("/usr/bin/git")
         .args(["init", "-q"])
         .current_dir(&proj)
         .status()?;
     assert!(gi.success());
-    let sh_cl = fixture.mo(&[
+    let project_show = fixture.mo(&[
         "--project-dir",
         proj.to_str().unwrap_or(""),
         "skill",
@@ -2528,11 +2533,18 @@ fn round4_p1_11_p2_19_skill_install_collision_disk_manager_claude_proj_and_docto
         "--scope",
         "project",
     ])?;
-    let cl_out = text(&sh_cl);
-    assert!(
-        sh_cl.status.success() && cl_out.contains("demo = off") && cl_out.contains("dangling"),
-        "{cl_out}"
-    );
+    assert!(project_show.status.success(), "{}", text(&project_show));
+    assert!(text(&project_show).contains(&proj.display().to_string()));
+    let pending = fixture.mo(&[
+        "--project-dir",
+        proj.to_str().unwrap(),
+        "skill",
+        "doctor",
+        "--json",
+    ])?;
+    assert!(pending.status.success(), "{}", text(&pending));
+    assert!(text(&pending).contains(&stale.display().to_string()));
+    assert!(stale.is_symlink());
 
     // P2 #19c: `skill doctor --fix` emits unverified diagnostic & exits 5 when project `.git/config` has `[include]`.
     fs::write(proj.join(".git/config"), "[include]\n\tpath = extra\n")?;
@@ -3314,17 +3326,27 @@ fn check_project_evidence(
     check_run(&blocked?, 4, !f.home().join("npx.log").exists())?;
     let miss = run(&["pack", "show", &format!("owner/missing-{name}"), "--json"])?;
     check_run(&miss, 4, miss.stdout.is_empty())?;
-    fs::create_dir_all(root.join(".claude/skills"))?;
+    let stale = root.join(".agents/skills").join(format!("missing-{name}"));
+    symlink("missing", &stale)?;
+    let config = f.home().join(".codex");
+    fs::create_dir_all(&config)?;
+    let manifest = dir.join("SKILL.md");
     fs::write(
-        root.join(".claude/settings.json"),
-        serde_json::json!({"skillOverrides":{name:"off"}}).to_string(),
+        config.join("config.toml"),
+        format!(
+            "[[skills.config]]\npath='{}'\nenabled=false",
+            manifest.display()
+        ),
     )?;
-    symlink("missing", root.join(".claude/skills").join(name))?;
     let show = run(&["skill", "show", name, "--scope", "project"])?;
+    check_run(&show, 0, text(&show).contains("Codex · disabled in config"))?;
+    let user = run(&["skill", "show", name, "--scope", "user"])?;
+    check_run(&user, 0, text(&user).contains("Codex · not configured"))?;
+    let pending = run(&["skill", "doctor", "--json"])?;
     check_run(
-        &show,
+        &pending,
         0,
-        text(&show).contains(&format!("{name} = off")) && text(&show).contains("dangling"),
+        text(&pending).contains(&stale.display().to_string()) && stale.is_symlink(),
     )?;
     f.script(
         "gh",
@@ -3353,7 +3375,7 @@ else echo '[]'; fi
     check_run(
         &doctor,
         5,
-        text(&doctor).contains("Unverified") && root.join(".claude/skills").join(name).is_symlink(),
+        text(&doctor).contains("Unverified") && stale.is_symlink(),
     )?;
     Ok(())
 }
@@ -3611,7 +3633,11 @@ fn prop_doctor_requires_verified_scope_and_unmanaged_dangling_links() {
     skill_cases("doctor_evidence", 0x519, 4, |change, n, key| {
         let f = Fixture::new()?;
         let home = f.home();
-        let root = home.join([".agents/skills", ".claude/skills"][key % 2]);
+        let root = home.join(".agents/skills");
+        let private = home.join([".claude/skills", ".continue/skills"][key % 2]);
+        fs::create_dir_all(&private)?;
+        let other_host = private.join(format!("private-{key}"));
+        symlink("missing", &other_host)?;
         fs::create_dir_all(&root)?;
         let kept = root.join(format!("Managed-{key}"));
         let valid = root.join(format!("valid-{key}"));
@@ -3675,6 +3701,7 @@ esac
             &out,
             if clean { 0 } else { 4 },
             kept.is_symlink()
+                && other_host.is_symlink()
                 && valid.is_symlink()
                 && stale.iter().all(|p| p.is_symlink() != clean),
         )?;
@@ -3693,7 +3720,7 @@ esac
 }
 
 #[test]
-fn prop_host_fields_and_claude_absence_remain_distinct_from_enabled() {
+fn prop_host_fields_and_absence_remain_distinct_from_enabled() {
     skill_cases("skill_configuration", 0x419, 4, |bad, n, key| {
         let f = Fixture::new()?;
         let home = f.home();
@@ -3752,14 +3779,23 @@ fn prop_host_fields_and_claude_absence_remain_distinct_from_enabled() {
         .iter()
         .enumerate()
         .all(|(i, msg)| states.contains(msg) == (bad == i));
-        let cl = doc["claude"].to_string();
+        fs::remove_file(home.join(".codex/config.toml"))?;
+        let absent = f.mo(&["skill", "show", &name, "--json"])?;
+        let plain: serde_json::Value = serde_json::from_slice(&absent.stdout)?;
+        let without_setting = plain["hosts"].to_string();
+        check_run(
+            &absent,
+            0,
+            without_setting.contains("Codex · not configured")
+                && !without_setting.contains("Codex · enabled in config"),
+        )?;
         check_run(
             &out,
             0,
             ok && states.contains("Kimi · auto + manual")
-                && cl.contains("no local location recorded")
-                && cl.contains("not configured")
-                && !cl.contains("effective mode"),
+                && doc.get("claude").is_none()
+                && doc["hosts"].as_array().is_some_and(|h| h.len() == 6)
+                && !states.contains("enabled in config"),
         )
     });
 }

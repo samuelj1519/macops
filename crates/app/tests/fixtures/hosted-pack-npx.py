@@ -23,8 +23,6 @@ root = {
     "windsurf": home / ".codeium/windsurf",
     "antigravity-cli": home / ".gemini/config",
 }.get(agent)
-if agent == "claude-code":
-    root = Path(os.environ["CLAUDE_CONFIG_DIR"])
 assert root is not None and home in root.parents and root.is_dir()
 state = Path(os.environ["XDG_STATE_HOME"])
 assert state == root / ".local/state"

@@ -45,24 +45,23 @@
 | 管理器 | `--manager` | 原工具在本方案中的名称，如 `mise`、`homebrew`、`skills`、`gh-skill`。对象唯一时可省略 |
 | 标识 | `--id` | 该管理器中的原生标识，从列表复制 |
 | 范围 | `--scope` | 全局、项目、配置目录或安装路径。对象唯一时可省略 |
-| 插件宿主 | `--host` | 插件或市场宿主：`claude` 或 `codex`（`plugin ls` / `market ls` 交互时选宿主，非交互默认汇总） |
-| 插件作用层 | `--layer` | Claude 插件作用层：`user`、`project` 或 `local` |
-| 项目目录 | `--project-dir <DIR>` | mise 项目操作和项目级技能、插件；省略时从调用目录定位，显式路径优先 |
+| 插件宿主 | `--host codex` | 插件与市场的直接写命令必填，查询可省略 |
+| 项目目录 | `--project-dir <DIR>` | 用于 mise 项目操作、项目技能和 `market add` 的相对路径。默认使用调用目录。 |
 | 显示语言 | `--lang <LANG>` | 覆盖当次运行的界面和帮助语言（`en` 或 `zh` / `zh-CN`） |
 | 配置目标 | 目标路径 | 默认写家目录路径；自定义 `destDir` 时写该根内的路径 |
 
 目标与 `--` 之后的参数一律按值处理，不会被解析成原生命令的选项。会先切换到稳定目录的启动器用隐藏的顶层 `--caller-dir <DIR>` 传递来源，来源未知时传 `--caller-dir=-`，此时项目操作须给出绝对 `--project-dir`。这两个参数只由 mo 解析，规则见 [mise 项目目录定位](architecture.md#mise-项目目录定位)。
 
-对象键在所有入口共用，字段是「管理器 + 原生标识 + 范围」。配置用目标路径扩展范围；Claude 插件针对官方 `~/.claude` 目录并显式指定作用层。不要做成各入口私有的键。
+所有入口共用管理器、原生标识和范围组成的键。配置路径指向目标文件。Codex 插件使用 `NAME@MARKET`，可用 `--scope DIR` 指定 Codex 配置根。
 
 配置示例（默认目标根）：
 
 ```sh
 mo config                                   # 列出受管文件和当次差异
-mo config show ~/.claude/settings.json
-mo config diff ~/.claude/settings.json
-mo config edit ~/.claude/settings.json
-mo config apply ~/.claude/settings.json --preview
+mo config show ~/.config/mise/config.toml
+mo config diff ~/.config/mise/config.toml
+mo config edit ~/.config/mise/config.toml
+mo config apply ~/.config/mise/config.toml --preview
 mo config re-add <家目录路径>
 mo config add <家目录路径>
 mo config forget <家目录路径>
@@ -72,25 +71,25 @@ mo config forget <家目录路径>
 
 mise 示例：`mo app unuse --manager mise --id node@22 --scope project --project-dir ./service`。`node@22` 是配置中的请求。预览显示选中的配置文件、mise 的 `--cd` 目录和完整命令，只在请求唯一时执行。同一请求在多份项目 TOML 中声明时，终端逐份列出来源并标出生效来源；无终端时列出候选并失败，脚本可用候选中配置文件的绝对路径作 `--scope`。同版本的多个安装路径无法用一条原生命令区分时，提示无法单独卸载。
 
-对于有版本的 mise Agent，`mo app show --id <ID@VERSION> --manager mise --json` 增加 `action_targets`。升级使用全局工具 ID，卸载使用精确安装版本。先选定版本，再复制卸载命令。
+`mo app show --id <ID@VERSION> --manager mise --json` 按精确安装版本筛选终端 Agent。对于受管的内置 Agent，`action_targets` 给出升级所用的全局工具 ID 和卸载所用的完整安装版本。[用户登记的工具](terminal-agent-discovery.md#添加本机工具)仅供查看。
 
 ## 列表、筛选与入口归属
 
 列表默认把不同管理器的对象排在一起，同名对象各占一行，不合并。管理器、范围和状态是筛选条件，不是必经的第一步。已安装、配置已声明但未安装、以及显式指定要安装的包可区分。
 
-按 `/` 做模糊加子串匹配，同时匹配名称、标识、管理器、范围和路径，忽略大小写，命中字符有标记。`/claude` 能找到 Claude Code，`/skills` 能找到 `mattpocock/skills`。多选的已选数量包含被筛选隐藏的条目。
+按 `/` 做模糊加子串匹配，同时匹配名称、标识、管理器、范围和路径，忽略大小写，命中字符有标记。`/codex` 能找到 Codex，`/skills` 能找到 `mattpocock/skills`。多选的已选数量包含被筛选隐藏的条目。
 
 本次能从原生来源读到的对象照常显示；某个来源失败时只在页脚汇总一行，展开后看原因。列表按需重新读取原生来源，不缓存到下一次运行。
 
 | 对象 | 主入口 | 也能看到 |
 | --- | --- | --- |
 | 语言运行时和普通应用 | `app` | — |
-| 终端 Agent 的那份安装 | `agent` | `app` |
-| 单个技能 | `skill` | Agent 详情 |
+| 由 mise 管理的内置 Agent 安装 | `agent` | `app` |
+| 单个技能 | `skill` | — |
 | 能力包 | `pack` | — |
-| 插件 | `plugin` | Agent 详情 |
-| 插件市场 | `market` | Agent 详情 |
-| chezmoi 已纳入的文件 | `config` | Agent 详情 |
+| 插件 | `plugin` | Codex 详情 |
+| 插件市场 | `market` | Codex 详情 |
+| chezmoi 已纳入的文件 | `config` | — |
 
 同一对象无论从哪个入口进入，动作集只由对象和原生能力决定。同一份安装从多个入口可见时，底层仍是同一个原生适配器。
 
@@ -127,7 +126,7 @@ JSON 查询失败时，诊断与原生命令返回的非结构化片段写入 st
 
 结果分别呈现原生退出状态和同键读回：已观察到变化、未变化、失败、待核验。失败时完整保留原生输出和退出状态；mo 自己拒绝时用 mo 的说明，并与原工具失败区分。只读查询失败不附加「未启动写命令」。
 
-成功提示只在下一步确实适用时出现，同时给出可再跑的 `mo` 用法和原生命令。例如 mise 配置确实受 chezmoi 管理时，才提示 `re-add`。
+只在下一步确实适用时给出提示。例如编辑受管源文件后，只有读回显示仍有待应用的变更时才提示单文件 `apply`。
 
 原生 `forget` 回答 no 和 yes 都可能退出 0：按精确路径读回，仍受管显示「仍受管理」，确认解除才显示「已放弃」，两种情况本机文件均保留。写成功而读回失败时，保留写命令的状态，另列查询错误并标为「待核验」（退出码 5）。没有效果证据时，不报成功、已取消或已回滚，也不再次启动写命令。
 
@@ -137,20 +136,18 @@ JSON 查询失败时，诊断与原生命令返回的非结构化片段写入 st
 
 动作对不上一个中文词时露出原动词并加短释义：mise 的 `unuse`（去掉配置请求）和 `uninstall`（删除已安装版本）不能都叫「卸载」。
 
-## Claude 与配置呈现
+## 配置详情
 
-- `app` 里 Claude Code 是一个 mise 安装对象。
-- `agent` 里官方 Claude Code（`~/.claude`）与独立终端 Agent（`codex`、`grok`、`kimi`、`mimo`、`agy`、`zcode` 等）各自成行。
-- `config` 里 `~/.claude/settings.json` 受 chezmoi 托管时以家目录相对路径展示。
-
-官方 Claude Code（`~/.claude`）不扫描 `~/.agents/skills`，Claude 入口不去扫该目录。插件的 project 和 local 层只在工作目录是真正仓库时提供；在家目录请求 project 层直接报错。
+只有受管目录才能执行 `re-add` 和 `forget`。未托管目录没有写操作。
 
 配置详情可用 `cat` 查看本机文件，编辑托管源交给 `chezmoi edit`（已有编辑器设置优先，默认 Vim）。普通托管文件可用 Vim 只读并排对比本机文件与目标内容；需要运行模板、解密或外部操作的目标说明无法并排比较。
 
 ## 技能与插件检查
 
-`mo skill show <名称>` 只读展示 6 个共享发现宿主（Codex、Grok、agy、Kimi、MiMo、ZCode）的调用状态、原生配置文件路径与可直接复制的 `mo config edit` / `mo config apply --preview` 指引，同时展示官方 `~/.claude` 的 `skillOverrides` 与符号链接状态。`mo skill doctor` 诊断 `~/.claude/skills` 中的悬空软链并通过 `--fix` 清理（自动跳过受 chezmoi 托管的软链）。单元格与状态行只显示当次读到的原值与来源，无法解析的配置标为「待核验」而不中断只读查询。
+`mo skill show <名称>` 显示从配置文件或技能 frontmatter 读到的[宿主设置](skills-and-plugins.md#宿主技能配置路径)。宿主有独立配置文件时，列出路径和 `mo config edit`、`mo config apply --preview` 示例。
 
-`mo plugin ls` 与 `mo market ls` 在交互终端先选宿主。非交互或 `--json` 输出默认汇总 Claude Code 和 Codex。用 `--host claude` 或 `--host codex` 限定单一宿主。
+`mo skill doctor` 检查用户与项目 `.agents/skills` 下的悬空软链。用 `--fix --preview` 预览清理范围，清理会跳过 chezmoi 托管的链接。
 
-[产品方案](native-first-rebuild.md) · [技术架构](architecture.md) · [技能与插件](skills-and-plugins.md) · [Claude Code 实例](claude-code-instances.md)
+`mo plugin ls` 和 `mo market ls` 直接查询 Codex。脚本列表省略 `--host` 时保留宿主列。直接写入插件或市场必须传 `--host codex`。
+
+[产品方案](native-first-rebuild.md) · [技术架构](architecture.md) · [技能与插件](skills-and-plugins.md)

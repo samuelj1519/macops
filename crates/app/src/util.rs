@@ -17,12 +17,11 @@ pub(crate) fn ok_t(ok: bool, key: &'static str) -> Res<()> {
 pub(crate) fn need<T>(val: Option<T>, key: &'static str) -> Res<T> {
     val.ok_or_else(|| t(key).into())
 }
-pub(crate) fn join_or(xs: &[String], sep: &str, key: &'static str) -> String {
-    if xs.is_empty() {
-        t(key).into()
-    } else {
-        xs.join(sep)
-    }
+pub(crate) fn is_dangling_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 pub(crate) fn disp(p: &Path) -> String {
     p.display().to_string()

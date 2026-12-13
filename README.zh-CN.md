@@ -11,7 +11,7 @@
 
 ## 为什么选择 `mo`
 
-- **一张表看清本机事实**：并发读取 Homebrew、npm、pnpm、mise、`chezmoi`、`gh skill`、Vercel Skills CLI、`claude plugin` 与 Codex 插件，不自建安装数据库。
+- **一张表看清本机事实**：并发读取 Homebrew、npm、pnpm、mise、`chezmoi`、`gh skill`、Vercel Skills CLI 与 Codex 插件，不自建安装数据库。
 - **原生工具优先**：只读查询直接读取原生元数据文件；每次写操作先预览可复制的语义原生命令与作用范围，再把真实终端交给原生工具执行，结束后按同一对象键读回结果。
 - **没有隐蔽改写**：`mo` 不复制原生载荷，不直接改写工具配置，不叠加假确认框，也不默认注入 `--no-tty`、`--yes` 或 `--force`。
 - **保留终端历史的内联界面**：基于 `crossterm`、`unicode-width` 与 `unicode-segmentation` 直接渲染（不依赖 `ratatui`，不切备用屏），命令与原生输出始终留在终端历史中，便于复制与回溯。
@@ -21,11 +21,11 @@
 | 入口 | 管理对象 | 底层原生工具 / 来源 |
 | --- | --- | --- |
 | `mo app` | 语言运行时与命令行应用 | Homebrew、npm、pnpm、mise |
-| `mo agent` | 终端 Agent 安装与官方 Claude Code（`~/.claude`） | mise、`chezmoi` |
+| `mo agent` | 查看终端 Agent 版本和启动路径 | mise、`PATH` |
 | `mo skill` | 单个技能（默认用户或项目 `.agents/skills`）、调用模式与悬空软链诊断 | `gh skill`、Vercel Skills CLI、本地 `.agents` |
 | `mo pack` | 能力包（共享目录或显式单宿主私有根） | `gh skill`、Vercel Skills CLI |
-| `mo plugin` | Claude Code（`~/.claude`）与 Codex（`~/.codex`）插件 | `claude plugin`、`codex plugin`、`~/.codex/config.toml` |
-| `mo market` | Claude Code 与 Codex 插件市场 | `claude plugin`、`codex plugin` |
+| `mo plugin` | Codex 插件 | `codex plugin`、`~/.codex/config.toml` |
+| `mo market` | Codex 插件市场 | `codex plugin marketplace` |
 | `mo config` | `chezmoi` 受管文件查看、编辑、单文件应用与收回 | `chezmoi` |
 | `mo lang` | 界面语言查看与持久化设置（`en` / `zh-CN`） | `~/.config/macops/config.toml` |
 
@@ -61,12 +61,12 @@ mo --help
 ```sh
 mo                                              # 打开内联交互主菜单
 mo app ls                                       # 并列列出 Homebrew / npm / pnpm / mise 应用
-mo agent ls                                     # 查看终端 Agent 与官方 Claude Code
+mo agent ls                                     # 查看终端 Agent
 mo skill ls                                     # 查看技能、来源、调用模式（auto/manual）与安装落点
-mo skill doctor                                 # 诊断 ~/.claude/skills 中的悬空符号链接
+mo skill doctor                                 # 检查共享技能目录中的悬空软链
 mo pack ls                                      # 查看已安装能力包
-mo plugin ls                                    # 聚合查看 Claude Code 与 Codex 插件
-mo market ls                                    # 聚合查看 Claude Code 与 Codex 插件市场
+mo plugin ls                                    # 查看 Codex 插件
+mo market ls                                    # 查看 Codex 插件市场
 mo config ls                                    # 查看 chezmoi 受管文件与当次差异
 mo pack --help                                  # 离线查看 pack 子命令用法
 ```
@@ -74,16 +74,17 @@ mo pack --help                                  # 离线查看 pack 子命令用
 ### 预览、脚本与结构化输出
 
 - **只看不跑**：任何写操作附加 `--preview`，仅打印语义原生命令和作用范围，不启动底层工具。
-- **无交互精确指定**：使用 `--manager`、`--id`、`--scope`（配置使用目标路径；插件使用 `--host claude|codex` 与 `--layer user|project|local`）消除歧义；无终端且存在歧义时以退出码 `3` 失败并列出候选。
+- **指定目标**。使用 `--manager`、`--id`、`--scope` 选择对象。配置使用目标路径，插件和市场的直接写命令须带 `--host codex`。无终端时遇到歧义会列出候选并以 `3` 退出。
 - **高频短动词**：常用子命令同时支持 `ls`、`add`、`update`、`rm` 短别名与 `list`、`install`、`upgrade`、`uninstall`。
 - **机器可读输出**：列表、详情与预览支持 `--json` 和 `--format tsv`（数据写入 stdout，诊断写入 stderr）。
 
 ```sh
-mo config diff ~/.claude/settings.json
-mo config apply ~/.claude/settings.json --preview
-mo pack install mattpocock/skills --host claude --preview
+mo config diff ~/.config/mise/config.toml
+mo config apply ~/.config/mise/config.toml --preview
+mo pack install mattpocock/skills --host continue --preview
 mo skill ls --mode auto --json
 mo plugin ls --host codex --json
+mo plugin install demo@local --host codex --preview
 mo app ls --format tsv
 ```
 
@@ -113,7 +114,7 @@ mo lang en                   # 切回默认英文
 - **单文件 `config apply`**：`mo config apply` 必须指向实际 `chezmoi` `destDir` 内的单个文件；无目标、目录或全量 `apply` 在启动前以退出码 `4` 拒绝。
 - **语义不混淆**：mise 的 `unuse`（移除配置请求）与 `uninstall`（删除已安装版本）保持独立；跨管理器同名对象并列展示，不静默合并。
 - **防止参数注入**：用户提供的目标与标识始终按位置参数或 `--` 之后的值传递，不会被原生命令解析为选项。
-- **严格范围隔离**：官方 Claude Code（`~/.claude`）不扫描 `~/.agents/skills`；`mo` 不读取 `~/.cursor`，也不读写旧状态目录 `~/.local/state/macops`。
+- **范围隔离**。宿主包只定位一个私有根。`mo` 不读取 `~/.cursor`，也不读写旧状态目录 `~/.local/state/macops`。
 
 脚本可用 `--json` 只读预览，直接读取 `argv` 和 `cwd`。对于有版本的 mise Agent，`mo app show --id <ID@VERSION> --manager mise --json` 在 `action_targets` 分列升级和卸载所用的对象键。核验失败时，`mo` 只读重查一次。退出 `5` 后请先查看原对象，再决定是否重新执行。
 
@@ -149,7 +150,7 @@ just release        # 构建优化后的 release 二进制
 ## 文档索引
 
 - [简体中文文档目录](docs/zh-CN/README.md)（[English Docs Index](docs/README.md)）
-- 产品与设计：[产品方案](docs/zh-CN/design/native-first-rebuild.md) · [界面与交互](docs/zh-CN/design/interaction.md) · [终端视觉与交互](docs/zh-CN/design/terminal-ui.md) · [技术架构](docs/zh-CN/design/architecture.md) · [技能与插件](docs/zh-CN/design/skills-and-plugins.md) · [Claude Code 实例](docs/zh-CN/design/claude-code-instances.md) · [终端 Agent 发现](docs/zh-CN/design/terminal-agent-discovery.md)
+- 产品与设计：[产品方案](docs/zh-CN/design/native-first-rebuild.md) · [界面与交互](docs/zh-CN/design/interaction.md) · [终端视觉与交互](docs/zh-CN/design/terminal-ui.md) · [技术架构](docs/zh-CN/design/architecture.md) · [技能与插件](docs/zh-CN/design/skills-and-plugins.md) · [终端 Agent 发现](docs/zh-CN/design/terminal-agent-discovery.md)
 - 开发与验证：[实施计划](docs/zh-CN/development/native-first-rebuild-plan.md) · [复核与验收](docs/zh-CN/development/verification.md) · [不变量与属性测试](docs/zh-CN/development/invariants-and-proofs.md) · [原生命令参考](docs/zh-CN/development/native-tools.md)
 - 项目治理（英文）：[Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 

@@ -566,7 +566,7 @@ fn formal_dispatch_model_proves_all_invariants_and_catches_all_negative_controls
 
 // ===========================================================================
 // Model 2: Hosted Private Pack Provenance, Profile Isolation & Lock Collision Guard
-// (Fixes M2: non-tautological ProfileIsolation + colliding lock keys CE-D5/CE-D6)
+// (Fixes M2: non-tautological HostIsolation + colliding lock keys CE-D5/CE-D6)
 // ===========================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -574,8 +574,8 @@ enum HostedBug {
     None,
     SkipSharedCollisionRecheck,
     TrustStaleLockOnNewDir,
-    /// M2 negative control: omitting isolated profile env causes write to clobber neighbor profile.
-    LeakProfileEnv,
+    /// M2 negative control: omitting isolated profile env causes write to clobber neighbor host.
+    LeakHostRoot,
     /// CE-D5 / CE-D6 negative control: ignoring folded lock-key collisions leaks/mutates ambiguous pack.
     IgnoreLockCollision,
 }
@@ -603,10 +603,10 @@ struct HostedState {
     dir_matches_lock_ctime: bool,
     /// Does `~/.agents/skills/<member>` exist before preview or appear after preview?
     shared_exists: bool,
-    /// Does a neighbor profile (e.g. `~/.claude-mi`) have a same-name skill?
+    /// Does another host (e.g. `~/.continue`) have a same-name skill?
     neighbor_exists: bool,
-    /// Is profile isolation (`CLAUDE_CONFIG_DIR` / host dir pinning) enforced?
-    profile_isolated: bool,
+    /// Is the selected host directory enforced?
+    host_isolated: bool,
     neighbor_intact: bool,
     shared_intact: bool,
     removed_host_dir: bool,
@@ -631,7 +631,7 @@ fn run_hosted_pack_model(bug: HostedBug) -> ModelReport {
                             dir_matches_lock_ctime,
                             shared_exists,
                             neighbor_exists,
-                            profile_isolated: bug != HostedBug::LeakProfileEnv,
+                            host_isolated: bug != HostedBug::LeakHostRoot,
                             neighbor_intact: true,
                             shared_intact: true,
                             removed_host_dir: false,
@@ -697,8 +697,8 @@ fn run_hosted_pack_model(bug: HostedBug) -> ModelReport {
                     if s.shared_exists {
                         done.shared_intact = false;
                     }
-                    // Without profile isolation, host write spills into neighbor profile!
-                    if s.neighbor_exists && !s.profile_isolated {
+                    // Without profile isolation, host write spills into neighbor host!
+                    if s.neighbor_exists && !s.host_isolated {
                         done.neighbor_intact = false;
                     }
                 }
@@ -713,7 +713,7 @@ fn run_hosted_pack_model(bug: HostedBug) -> ModelReport {
 
     let invariant = |s: &HostedState| -> Result<(), String> {
         if !s.neighbor_intact {
-            return Err("ProfileIsolation violated: write clobbered neighbor profile".into());
+            return Err("HostIsolation violated: write clobbered neighbor host".into());
         }
         if !s.shared_intact {
             return Err("NoSharedClobber: hosted uninstall clobbered ~/.agents/skills".into());
@@ -744,7 +744,7 @@ fn formal_hosted_pack_model_proves_provenance_isolation_and_collision_invariants
     for (bug, expected) in [
         (HostedBug::SkipSharedCollisionRecheck, "NoSharedClobber"),
         (HostedBug::TrustStaleLockOnNewDir, "NoUnverifiedDelete"),
-        (HostedBug::LeakProfileEnv, "ProfileIsolation"),
+        (HostedBug::LeakHostRoot, "HostIsolation"),
         (HostedBug::IgnoreLockCollision, "NoCollisionAmbiguity"),
     ] {
         let report = run_hosted_pack_model(bug);
@@ -759,181 +759,79 @@ fn formal_hosted_pack_model_proves_provenance_isolation_and_collision_invariants
 }
 
 // ===========================================================================
-// Model 3: Claude Multi-Profile (`.claude-*`) Discovery Agreement
-// (Fixes M1: removes false `~/.claude` assumption and models `app`, `agent`,
-//  and `config` views independently with `tree_only` vs `settings` + negative controls)
-// ===========================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ClaudeScopesBug {
+// Model 3: compare the actual selector with an independent finite relation.
+// Each axis can be unspecified, match the key, or select another value.
+#[derive(Clone, Copy, Debug)]
+enum SelectionFault {
     None,
-    /// `agent` view forgets tree-only managed profiles (`managed_tree_only`).
-    AgentDropsTreeOnly,
-    /// `app` view ignores chezmoi-managed `settings.json` when disk file is absent.
-    AppDropsManagedSettings,
-    /// `config` reports managed despite chezmoi file-query failure.
-    FabricateManagedOnChezmoiError,
+    IgnoreManager,
+    IgnoreScope,
+    SplitAtSign,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ProfileFact {
-    /// Real non-symlink `.claude-<name>/settings.json` exists on disk.
-    disk_settings: bool,
-    /// `.claude-<name>/settings.json` is managed by chezmoi (`files`).
-    managed_settings: bool,
-    /// `.claude-<name>` directory or another non-settings file is managed (`dirs`/`files`).
-    managed_tree_only: bool,
-}
-
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "explicit state-machine model flags"
-)]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ClaudeListingState {
-    /// 2 representative `.claude-*` profiles (`claude-kimi`, `claude-mi`).
-    /// Note: real `claude_ranges::rname` matches `.claude-<non-empty>` only (NOT `~/.claude`).
-    profiles: [ProfileFact; 2],
-    chezmoi_files_ok: bool,
-    chezmoi_dirs_ok: bool,
-    disk_ok: bool,
-    done: bool,
-}
-
-fn discover_app_view(s: &ClaudeListingState, bug: ClaudeScopesBug) -> Vec<bool> {
-    s.profiles
-        .iter()
-        .map(|p| {
-            let disk = s.disk_ok && p.disk_settings;
-            let managed_settings = s.chezmoi_files_ok
-                && p.managed_settings
-                && bug != ClaudeScopesBug::AppDropsManagedSettings;
-            let managed_tree = s.chezmoi_dirs_ok && p.managed_tree_only;
-            disk || managed_settings || managed_tree
-        })
-        .collect()
-}
-
-fn discover_agent_view(s: &ClaudeListingState, bug: ClaudeScopesBug) -> Vec<bool> {
-    s.profiles
-        .iter()
-        .map(|p| {
-            let disk = s.disk_ok && p.disk_settings;
-            let managed_settings = s.chezmoi_files_ok && p.managed_settings;
-            let managed_tree = s.chezmoi_dirs_ok
-                && p.managed_tree_only
-                && bug != ClaudeScopesBug::AgentDropsTreeOnly;
-            disk || managed_settings || managed_tree
-        })
-        .collect()
-}
-
-fn discover_config_view(s: &ClaudeListingState, bug: ClaudeScopesBug) -> Vec<bool> {
-    s.profiles
-        .iter()
-        .map(|p| {
-            if bug == ClaudeScopesBug::FabricateManagedOnChezmoiError {
-                p.managed_settings
-            } else {
-                s.chezmoi_files_ok && p.managed_settings
-            }
-        })
-        .collect()
-}
-
-fn run_claude_scopes_model(bug: ClaudeScopesBug) -> ModelReport {
-    let mut facts = Vec::new();
-    for disk_settings in [false, true] {
-        for managed_settings in [false, true] {
-            for managed_tree_only in [false, true] {
-                facts.push(ProfileFact {
-                    disk_settings,
-                    managed_settings,
-                    managed_tree_only,
-                });
-            }
-        }
-    }
-
-    let mut initial = Vec::new();
-    for &p0 in &facts {
-        for &p1 in &facts {
-            for chezmoi_files_ok in [false, true] {
-                for chezmoi_dirs_ok in [false, true] {
-                    for disk_ok in [false, true] {
-                        initial.push(ClaudeListingState {
-                            profiles: [p0, p1],
-                            chezmoi_files_ok,
-                            chezmoi_dirs_ok,
-                            disk_ok,
-                            done: false,
-                        });
+fn selection_counterexample(fault: SelectionFault) -> Result<usize, String> {
+    use crate::object::{ObjectKey, Selector};
+    let mut cases = 0;
+    for manager in ["mise", "npm"] {
+        for scope in ["global", "project"] {
+            for id in ["node@22", "@org/tool", "demo@market"] {
+                let key = ObjectKey::new(manager, id, scope);
+                for wanted_manager in [None, Some("mise"), Some("npm")] {
+                    for wanted_scope in [None, Some("global"), Some("project")] {
+                        for wanted in [
+                            None,
+                            Some(id),
+                            Some("alias"),
+                            Some("node"),
+                            Some("demo"),
+                            Some(""),
+                        ] {
+                            let selector = Selector::new(
+                                wanted_manager
+                                    .filter(|_| !matches!(fault, SelectionFault::IgnoreManager)),
+                                wanted,
+                                wanted_scope
+                                    .filter(|_| !matches!(fault, SelectionFault::IgnoreScope)),
+                            );
+                            let name = if matches!(fault, SelectionFault::SplitAtSign) {
+                                id.split_once('@').unwrap().0
+                            } else {
+                                "alias"
+                            };
+                            let in_scope = [None, Some(manager)].contains(&wanted_manager)
+                                && [None, Some(scope)].contains(&wanted_scope);
+                            let exact = in_scope && [None, Some(id)].contains(&wanted);
+                            let named = exact || (in_scope && wanted == Some("alias"));
+                            if selector.matches(&key) != exact
+                                || selector.matches_named(&key, name) != named
+                            {
+                                return Err(format!(
+                                    "{key} selected by {wanted_manager:?} {wanted:?} {wanted_scope:?}"
+                                ));
+                            }
+                            cases += 1;
+                        }
                     }
                 }
             }
         }
     }
-
-    let step = |s: &ClaudeListingState| -> Vec<ClaudeListingState> {
-        if s.done {
-            Vec::new()
-        } else {
-            let mut n = s.clone();
-            n.done = true;
-            vec![n]
-        }
-    };
-
-    let invariant = move |s: &ClaudeListingState| -> Result<(), String> {
-        let visible_in_app = discover_app_view(s, bug);
-        let visible_in_agent = discover_agent_view(s, bug);
-        let visible_in_config = discover_config_view(s, bug);
-
-        // 1. EvidenceHonesty: if chezmoi file listing failed, config never claims settings are managed.
-        if !s.chezmoi_files_ok && visible_in_config.iter().any(|&v| v) {
-            return Err(
-                "EvidenceHonesty: config fabricated managed status despite chezmoi failure".into(),
-            );
-        }
-        // 2. ConfigSubset: every `config`-visible `.claude-*` settings belongs to a scope visible in `app` and `agent`.
-        for i in 0..s.profiles.len() {
-            if visible_in_config[i] && (!visible_in_app[i] || !visible_in_agent[i]) {
-                return Err(
-                    "ConfigSubset: config listed a .claude-* profile invisible in app/agent".into(),
-                );
-            }
-        }
-        // 3. ViewsAgree: independent `app` and `agent` discovery views agree on every `.claude-*` scope.
-        if visible_in_app != visible_in_agent {
-            return Err("ViewsAgree: app and agent disagree on .claude-* scopes".into());
-        }
-        Ok(())
-    };
-
-    verify_model(initial, step, |s| s.done, invariant)
+    Ok(cases)
 }
 
 #[test]
-fn formal_claude_scopes_listing_proves_cross_entry_agreement_and_catches_negative_controls() {
-    let formal = run_claude_scopes_model(ClaudeScopesBug::None);
-    assert!(formal.violation.is_none(), "{:?}", formal.violation);
-    assert_eq!(formal.states, 1024);
-
-    for (bug, expected) in [
-        (ClaudeScopesBug::AgentDropsTreeOnly, "ViewsAgree"),
-        (ClaudeScopesBug::AppDropsManagedSettings, "ConfigSubset"),
-        (
-            ClaudeScopesBug::FabricateManagedOnChezmoiError,
-            "EvidenceHonesty",
-        ),
+fn exhaustive_selection_preserves_identity_and_only_explicit_aliases() {
+    let result = selection_counterexample(SelectionFault::None);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(result.unwrap(), 648);
+    for fault in [
+        SelectionFault::IgnoreManager,
+        SelectionFault::IgnoreScope,
+        SelectionFault::SplitAtSign,
     ] {
-        let report = run_claude_scopes_model(bug);
-        let msg = report
-            .violation
-            .unwrap_or_else(|| panic!("negative control {bug:?} failed to trigger violation"));
         assert!(
-            msg.contains(expected),
-            "negative control {bug:?} hit wrong invariant: {msg}"
+            selection_counterexample(fault).is_err(),
+            "undetected {fault:?}"
         );
     }
 }

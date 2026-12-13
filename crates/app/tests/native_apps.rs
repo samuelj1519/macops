@@ -153,14 +153,12 @@ fn direct_fs_inventory_reads_cellar_caskroom_node_modules_without_running_binari
 
 #[test]
 fn ce_c2_explicit_homebrew_or_npm_manager_never_hijacked_by_mise_agent_recognize() {
-    // Regression for CE-C2: `mo app show|upgrade codex|claude --manager homebrew` (and npm)
-    // must NOT be rewritten into `aqua:openai/codex` / `aqua:anthropics/claude-code` or routed
-    // into `claude_install::run`.
+    // Explicit manager selection precedes agent alias matching for formulas, casks and npm.
     let env = TestEnv::new("apps-ce-c2");
     let (brew_prefix, node_prefix, marker, path) = seed_brew_and_node_stubs(&env);
 
     seed_formula(&brew_prefix, "homebrew/core", "codex", "0.20.0");
-    seed_cask(&brew_prefix, "homebrew/cask", "claude", "1.2.3");
+    seed_cask(&brew_prefix, "homebrew/cask", "kimi", "1.2.3");
     seed_npm_pkg(&node_prefix, "codex", "0.20.0");
 
     let cases: &[(&[&str], &str, &str)] = &[
@@ -182,21 +180,21 @@ fn ce_c2_explicit_homebrew_or_npm_manager_never_hijacked_by_mise_agent_recognize
             "mise",
         ),
         (
-            &["app", "show", "claude", "--manager", "homebrew"],
-            "homebrew/cask/claude",
-            "aqua:anthropics/claude-code",
+            &["app", "show", "kimi", "--manager", "homebrew"],
+            "homebrew/cask/kimi",
+            "http:kimi",
         ),
         (
             &[
                 "app",
                 "upgrade",
-                "claude",
+                "kimi",
                 "--manager",
                 "homebrew",
                 "--preview",
             ],
-            "upgrade --cask homebrew/cask/claude",
-            "aqua:anthropics/claude-code",
+            "upgrade --cask homebrew/cask/kimi",
+            "http:kimi",
         ),
         (
             &["app", "upgrade", "codex", "--manager", "npm", "--preview"],
@@ -619,18 +617,19 @@ fn round2_regressions_cross_manager_node_dsh_and_three_manager_codex() {
 }
 
 #[test]
-fn round2_regressions_app_claude_json_and_mise_raw_scope() {
+fn round2_regressions_app_agent_json_and_mise_raw_scope() {
     let env = TestEnv::new("apps-r2-json");
     let (_, _, _, base_path) = seed_brew_and_node_stubs(&env);
     let _ = seed_fake_mise_node_and_codex(&env);
     let path = format!("{}:{base_path}", env.bin.display());
     let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
 
-    // P2 #10: `app show claude --json` emits valid JSON.
-    let cl = run(&["app", "show", "claude", "--json"]);
-    assert!(cl.status.success(), "{}", text(&cl));
-    let cv: serde_json::Value = serde_json::from_str(&stdout(&cl)).unwrap();
-    assert_eq!(cv["id"], "aqua:anthropics/claude-code");
+    // The unversioned app alias resolves to the same agent as an exact mise selector.
+    let show = run(&["app", "show", "codex", "--json"]);
+    assert!(show.status.success(), "{}", text(&show));
+    let doc: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(doc["id"], "aqua:openai/codex");
+    assert_eq!(doc["version"], "0.20.0");
 
     // P2 #11: `app ls --manager mise --json` emits raw `Scope` that round-trips to `--scope`.
     let ls = run(&["app", "ls", "--manager", "mise", "--json"]);

@@ -339,26 +339,6 @@ pub(crate) fn local_file(e: &Entry) -> io::Result<fs::File> {
     ok.then_some(f)
         .ok_or_else(|| io::Error::other(t("chezmoi.err.not_regular_file")))
 }
-pub(crate) fn strict_file_diff(path: &Path) -> Res<(ObjectKey, String)> {
-    let (s, c) = (Session::open()?, lexical(path));
-    let safe = c == path
-        && c != s.dest
-        && c.starts_with(&s.dest)
-        && !link_inside(&s.dest, &c)
-        && !s.risky_source;
-    ok_or(safe, t("chezmoi.err.strict_diff_unsafe"))?;
-    let e = s.inspect(&c)?;
-    let ok = e.managed_file() && e.source.is_some();
-    ok_or(ok, t("chezmoi.err.source_unverified"))?;
-    let diff = s.diff_text(&e)?;
-    let st = path_ok(&c)
-        .then(|| query_status(&s.dest, Some(&c)))
-        .transpose()?
-        .and_then(|m| m.get(&c).copied());
-    let aligned = !diff.is_empty() || (path_ok(&c) && st.unwrap_or(CLEAN) == CLEAN);
-    ok_or(aligned, t("chezmoi.err.diff_status_mismatch"))?;
-    Ok((e.key, diff))
-}
 pub(crate) fn write_args(verb: &str, dest: &Path, path: &Path) -> Vec<String> {
     let mut a = vec!["--destination".into(), d(dest), verb.into()];
     if verb == "apply" {

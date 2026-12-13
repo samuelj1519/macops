@@ -253,191 +253,72 @@ esac
     }
 }
 
-struct PinFixture {
-    env: TestEnv,
-    data_dir: std::path::PathBuf,
-    cfg_dir: std::path::PathBuf,
-    global_cfg: std::path::PathBuf,
-    src_cfg: std::path::PathBuf,
-    write_log: std::path::PathBuf,
-}
-
-#[allow(clippy::unwrap_used, reason = "integration test fixture helper")]
-impl PinFixture {
-    fn new(tag: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-        let env = TestEnv::new(tag);
-        let data_dir = env.root.join("xdg/data/mise");
-        let cfg_dir = env.home.join(".config/mise");
-        let global_cfg = cfg_dir.join("config.toml");
-        let chezmoi_src = env.root.join("chezmoi-src");
-        let src_cfg = chezmoi_src.join("dot_config/mise/config.toml");
-
-        fs::create_dir_all(&cfg_dir).unwrap();
-        fs::create_dir_all(src_cfg.parent().unwrap()).unwrap();
-        let claude_dir = data_dir.join("installs/aqua-anthropics-claude-code/2.1.332");
-        fs::create_dir_all(&claude_dir).unwrap();
-        let claude_bin = claude_dir.join("claude");
-        fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let write_log = env.root.join("mise-pin.log");
-        env.write_exec(
-            "bin/mise",
-            &format!(
-                r#"#!/bin/sh
-set -eu
-cfg="{cfg}"
-inst="{inst}"
-log="{log}"
-req=$(sed -n 's/.*"aqua:anthropics\/claude-code" = "\([^"]*\)".*/\1/p' "$cfg" | head -n 1)
-case "$*" in
-  *"config ls --json"*) printf '[{{"path":"%s","tools":["aqua:anthropics/claude-code"],"override":false}}]\n' "$cfg" ;;
-  *"ls --global --json aqua:anthropics/claude-code"*)
-    printf '[{{"source":{{"path":"%s"}},"requested_version":"%s","version":"2.1.332","installed":true,"active":true,"install_path":"%s"}}]\n' "$cfg" "$req" "$inst" ;;
-  *"use --global --pin aqua:anthropics/claude-code@"*)
-    printf '%s\n' "$*" >> "$log"
-    ver=$(printf '%s' "$*" | sed 's/.*@//')
-    printf '[tools]\n"aqua:anthropics/claude-code" = "%s"\n' "$ver" > "$cfg" ;;
-  *) printf 'unexpected fake mise: %s\n' "$*" >&2; exit 2 ;;
-esac
-"#,
-                cfg = global_cfg.display(),
-                inst = claude_dir.display(),
-                log = write_log.display(),
-            ),
-        );
-        env.write_exec(
-            "bin/chezmoi",
-            &format!(
-                r#"#!/bin/sh
-set -eu
-dest="{dest}"
-src="{src}"
-cfg="{cfg}"
-scfg="{scfg}"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --destination) dest="$2"; shift 2 ;;
-    --destination=*) dest="${{1#--destination=}}"; shift ;;
-    --color=*|--no-pager) shift ;;
-    *) break ;;
-  esac
-done
-sub="${{1:-}}"
-[ $# -gt 0 ] && shift
-case "$sub" in
-  source-path)
-    if [ $# -eq 0 ]; then printf '%s\n' "$src"
-    elif [ -f "$scfg" ]; then printf '%s\n' "$scfg"
-    else exit 1; fi ;;
-  target-path) printf '%s\n' "$dest" ;;
-  managed) case "$*" in *--include=dirs*) ;; *) [ -f "$scfg" ] && printf '%s\0' "$cfg" ;; esac ;;
-  diff) [ -f "$scfg" ] && ! cmp -s "$scfg" "$cfg" && diff -u "$cfg" "$scfg" 2>/dev/null || true ;;
-  status) [ -f "$scfg" ] && ! cmp -s "$scfg" "$cfg" && printf ' M %s\n' "$cfg" || true ;;
-  *) printf 'unexpected fake chezmoi: %s\n' "$sub" >&2; exit 2 ;;
-esac
-"#,
-                dest = env.home.display(),
-                src = chezmoi_src.display(),
-                cfg = global_cfg.display(),
-                scfg = src_cfg.display(),
-            ),
-        );
-        Self {
-            env,
-            data_dir,
-            cfg_dir,
-            global_cfg,
-            src_cfg,
-            write_log,
-        }
-    }
-
-    fn run_pin(&self) -> std::process::Output {
-        self.env
-            .mo()
-            .env("MISE_DATA_DIR", &self.data_dir)
-            .env("MISE_CONFIG_DIR", &self.cfg_dir)
-            .env("MISE_GLOBAL_CONFIG_FILE", &self.global_cfg)
-            .args([
-                "app",
-                "pin",
+#[test]
+fn unsupported_pin_and_inexact_agent_writes_stop_before_mise() {
+    let env = TestEnv::new("mise-agent-contract");
+    let marker = env.home.join("calls");
+    let cfg = env.write(
+        "xdg/config/mise/config.toml",
+        "[tools]\n\"http:kimi\" = \"1.2.3\"\n",
+    );
+    let binary = env.write_exec(
+        "xdg/data/mise/installs/http-kimi/1.2.3/bin/kimi",
+        "#!/bin/sh\nexit 99\n",
+    );
+    env.write_exec(
+        "bin/mise",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/calls\"\n",
+    );
+    for domain in ["agent", "app"] {
+        let pin = env.run(&[
+            domain,
+            "pin",
+            "--manager",
+            "mise",
+            "--id",
+            "http:kimi@1.2.3",
+            "--scope",
+            "global",
+        ]);
+        assert_eq!(pin.status.code(), Some(2), "{}", text(&pin));
+        assert!(stderr(&pin).contains("pin"));
+        for (verb, id) in [
+            ("upgrade", "http:kimi@1.2.3"),
+            ("uninstall", "http:kimi"),
+            ("uninstall", "http:kimi@1.2"),
+        ] {
+            let rejected = env.run(&[
+                domain,
+                verb,
                 "--manager",
                 "mise",
                 "--id",
-                "aqua:anthropics/claude-code@2.1.332",
+                id,
                 "--scope",
                 "global",
-            ])
-            .output()
-            .unwrap()
+            ]);
+            assert!(
+                !rejected.status.success(),
+                "{domain} {verb} {id}: {}",
+                text(&rejected)
+            );
+            assert!(!marker.exists(), "unexpected command: {}", text(&rejected));
+        }
+        for (verb, id) in [("upgrade", "http:kimi"), ("uninstall", "http:kimi@1.2.3")] {
+            let out = env.run(&[domain, verb, "--id", id, "--json"]);
+            assert!(out.status.success(), "{}", text(&out));
+            let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(plan["manager"], "mise");
+            assert_eq!(plan["scope"], "global");
+            assert_eq!(plan["id"], id);
+            assert_eq!(plan["preview"], true);
+            assert!(!marker.exists(), "JSON must not write");
+        }
     }
-}
-
-#[test]
-fn a26_claude_global_pin_enforces_clean_chezmoi_diff_and_scoped_readd_hint() {
-    // Restored A26 contract test (`mise/claude.rs` + `claude_install.rs`):
-    // 1. Dirty `chezmoi` diff on global `config.toml` refuses `pin` with zero mise writes.
-    // 2. Clean `chezmoi` diff allows `pin`, invokes `mise ... use --global --pin`, and emits
-    //    `mo config re-add` hint ONLY when the file is still managed and newly drifted.
-    // 3. Re-pinning to the already-requested version (no new drift) omits the `re-add` hint.
-    // 4. Unmanaged `config.toml` refuses `pin` with zero mise writes.
-    let fix = PinFixture::new("mise-a26-pin");
-    let latest = "[tools]\n\"aqua:anthropics/claude-code\" = \"latest\"\n";
-    let pinned = "[tools]\n\"aqua:anthropics/claude-code\" = \"2.1.332\"\n";
-
-    // 1. Dirty chezmoi diff MUST refuse pin with zero writes
-    fs::write(&fix.global_cfg, latest).unwrap();
-    fs::write(
-        &fix.src_cfg,
-        "[tools]\n\"aqua:anthropics/claude-code\" = \"2.1.000\"\n",
-    )
-    .unwrap();
-    let dirty = fix.run_pin();
-    assert!(!dirty.status.success(), "{}", text(&dirty));
-    assert!(
-        stderr(&dirty).contains("Targeted chezmoi diff is non-empty"),
-        "{}",
-        text(&dirty)
-    );
-    assert!(
-        !fix.write_log.exists(),
-        "dirty pin must not launch mise use"
-    );
-
-    // 2. Clean chezmoi diff succeeds, writes once, and emits `mo config re-add` hint
-    fs::write(&fix.src_cfg, latest).unwrap();
-    let clean = fix.run_pin();
-    assert!(clean.status.success(), "{}", text(&clean));
-    let clean_out = stdout(&clean);
-    assert!(
-        clean_out.contains("use --global --pin aqua:anthropics/claude-code@2.1.332"),
-        "{clean_out}"
-    );
-    assert!(clean_out.contains("mo config re-add"), "{clean_out}");
+    assert!(binary.is_file());
     assert_eq!(
-        fs::read_to_string(&fix.write_log).unwrap().lines().count(),
-        1
-    );
-
-    // 3. Re-pinning when already at 2.1.332 (clean diff, no new drift) omits `re-add` hint
-    fs::write(&fix.src_cfg, pinned).unwrap();
-    let same = fix.run_pin();
-    assert!(same.status.success(), "{}", text(&same));
-    assert!(
-        !stdout(&same).contains("mo config re-add"),
-        "{}",
-        stdout(&same)
-    );
-
-    // 4. Unmanaged global config refuses pin with zero additional writes
-    fs::remove_file(&fix.src_cfg).unwrap();
-    let unmanaged = fix.run_pin();
-    assert!(!unmanaged.status.success(), "{}", text(&unmanaged));
-    assert_eq!(
-        fs::read_to_string(&fix.write_log).unwrap().lines().count(),
-        2
+        fs::read_to_string(cfg).unwrap(),
+        "[tools]\n\"http:kimi\" = \"1.2.3\"\n"
     );
 }
 
@@ -1092,53 +973,57 @@ fn prop_unuse_requires_local_identity_and_preserves_every_sibling() {
 }
 
 #[test]
-fn prop_pin_requires_clean_managed_declaration_and_only_hints_on_drift() {
-    for mode in ["dirty", "unmanaged", "clean", "pinned"] {
-        check_prop(
-            mode,
-            0xA026,
-            2,
-            |r| (r.range(100), r.bool()),
-            |&(patch, latest)| {
-                let fix = PinFixture::new("pin-clean");
-                let version = format!("1.0.{patch}");
-                let request = match mode {
-                    "pinned" => "2.1.332",
-                    _ if latest => "latest",
-                    _ => &version,
-                };
-                let declaration =
-                    |v: &str| format!("[tools]\n\"aqua:anthropics/claude-code\" = \"{v}\"\n");
-                let before = declaration(request);
-                fs::write(&fix.global_cfg, &before).unwrap();
-                if mode != "unmanaged" {
-                    let source = if mode == "dirty" {
-                        declaration("0.9.0")
-                    } else {
-                        before.clone()
-                    };
-                    fs::write(&fix.src_cfg, source).unwrap();
-                }
-                let out = fix.run_pin();
-                let allowed = matches!(mode, "clean" | "pinned");
-                let log = fs::read_to_string(&fix.write_log).unwrap_or_default();
-                let after = fs::read_to_string(&fix.global_cfg).unwrap();
-                let expected = if allowed {
-                    declaration("2.1.332")
-                } else {
-                    before
-                };
-                if out.status.success() != allowed
-                    || log.lines().count() != usize::from(allowed)
-                    || after != expected
-                    || stdout(&out).contains("mo config re-add") != (mode == "clean")
-                {
-                    return Err(format!(
-                        "{mode} expected {expected:?}, got {after:?}, log {log:?} {out:?}"
-                    ));
-                }
-                Ok(())
-            },
-        );
-    }
+fn prop_agent_upgrade_uses_global_tool_id_and_reads_back_versions() {
+    check_prop(
+        "global upgrade and exact readback",
+        0xA026,
+        10,
+        |r| (r.range(200), (r.bool(), r.bool())),
+        |&(patch, (app, changed))| {
+            let env = TestEnv::new("mise-global-upgrade");
+            let before = format!("2.1.{patch}");
+            let after = format!("2.1.{}", patch + 1);
+            let member =
+                |version: &str| format!("xdg/data/mise/installs/http-grok/{version}/bin/grok");
+            let current = env.write_exec(&member(&before), "#!/bin/sh\nexit 99\n");
+            let next = env.root.join(member(&after));
+            let request = "[tools]\n\"http:grok\" = \"2.1\"\n";
+            let cfg = env.write("xdg/config/mise/config.toml", request);
+            env.write_exec(
+                "bin/mise",
+                r#"#!/bin/sh
+set -eu
+[ "$1" = --cd ] && [ "$2" = "$PWD" ] && [ -d "$MISE_CEILING_PATHS" ] || exit 93
+shift 2
+printf '%s\n' "$*" >> "$HOME/log"
+if [ "$CHANGE" = yes ]; then
+    mkdir -p "$(dirname "$NEXT")"
+    cp "$CURRENT" "$NEXT"
+fi
+"#,
+            );
+            let domain = if app { "app" } else { "agent" };
+            let out = env
+                .mo()
+                .env("CURRENT", &current)
+                .env("NEXT", &next)
+                .env("CHANGE", if changed { "yes" } else { "no" })
+                .args([domain, "upgrade", "--id", "grok", "--manager", "mise"])
+                .output()
+                .unwrap();
+            let log = fs::read_to_string(env.home.join("log")).unwrap_or_default();
+            if !out.status.success()
+                || log != "upgrade --global http:grok\n"
+                || !current.is_file()
+                || next.exists() != changed
+                || fs::read_to_string(cfg).unwrap() != request
+                || !text(&out).contains(&before)
+                || text(&out).contains(&after) != changed
+                || text(&out).contains("no change observed") == changed
+            {
+                return Err(format!("changed={changed}, {log:?}, {}", text(&out)));
+            }
+            Ok(())
+        },
+    );
 }

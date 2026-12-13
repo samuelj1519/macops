@@ -1,6 +1,6 @@
 ---
 name: mo
-description: Use macops mo to inspect local macOS apps, Node requests, Agent profiles, plugins, skills, or chezmoi configuration, recommend the next native action from local evidence, and verify its result.
+description: Use macops mo to inspect local macOS apps, Node requests, terminal agents, Codex plugins and marketplaces, skills, packs, or chezmoi configuration, recommend the next native action from local evidence, and verify its result.
 ---
 
 # mo

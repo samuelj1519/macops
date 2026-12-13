@@ -117,16 +117,16 @@ fn exit_codes_follow_native_status_and_signals() {
 
 #[test]
 fn fuzzy_finds_word_starts_and_ranks_them_above_scattered_hits() {
-    assert!(fuzzy_score("kimi", "claude-kimi").is_some());
+    assert!(fuzzy_score("kimi", "cli-kimi").is_some());
     assert!(fuzzy_score("skills", "mattpocock/skills").is_some());
     assert!(fuzzy_score("技能", "共享 技能 目录").is_some());
-    assert!(fuzzy_score("xyz", "claude-kimi").is_none());
+    assert!(fuzzy_score("xyz", "cli-kimi").is_none());
     assert_eq!(fuzzy_score("", "anything"), Some(0));
-    let boundary = fuzzy_score("ck", "claude-kimi");
+    let boundary = fuzzy_score("ck", "cli-kimi");
     let scattered = fuzzy_score("ck", "acaxkx");
     assert!(boundary > scattered, "{boundary:?} {scattered:?}");
-    let prefix = fuzzy_score("cla", "claude");
-    let inner = fuzzy_score("cla", "uncla");
+    let prefix = fuzzy_score("cli", "client");
+    let inner = fuzzy_score("cli", "uncli");
     assert!(prefix > inner, "{prefix:?} {inner:?}");
 }
 

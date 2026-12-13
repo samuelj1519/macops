@@ -38,21 +38,24 @@ pub fn main_entry() -> ExitCode {
     })
 }
 fn show(req: &Cli) -> io::Result<ExitCode> {
-    let (c, p) = (req.caller_dir.as_deref(), req.project_dir.as_deref());
+    let ctx = cli::Context {
+        caller: req.caller_dir.as_deref(),
+        project: req.project_dir.as_deref(),
+    };
     match &req.section {
         Some(Section::Config(s)) => config::run(s.c.as_ref()),
-        Some(Section::App(s)) => app::run(s.c.as_ref(), c, p),
-        Some(Section::Agent(s)) => agent::run(s.c.as_ref(), c, p),
-        Some(Section::Skill(s)) => skill::run(s.c.as_ref(), c, p),
-        Some(Section::Pack(s)) => skill::pack::run(s.c.as_ref(), c, p),
-        Some(Section::Plugin(s)) => plugin::run(s.c.as_ref(), c, p),
-        Some(Section::Market(s)) => plugin::run_markets(s.c.as_ref(), c, p),
+        Some(Section::App(s)) => app::run(s.c.as_ref(), ctx),
+        Some(Section::Agent(s)) => agent::run(s.c.as_ref()),
+        Some(Section::Skill(s)) => skill::run(s.c.as_ref(), ctx),
+        Some(Section::Pack(s)) => skill::pack::run(s.c.as_ref(), ctx),
+        Some(Section::Plugin(s)) => plugin::run(s.c.as_ref()),
+        Some(Section::Market(s)) => plugin::run_markets(s.c.as_ref(), ctx),
         Some(Section::Lang { value, preview }) => i18n::run(value.as_deref(), *preview),
-        None if terminal::presentation::tty() => browse(c, p),
+        None if terminal::presentation::tty() => browse(ctx),
         None => help::stamped().print_help().map(|()| ExitCode::SUCCESS),
     }
 }
-fn browse(c: Option<&str>, p: Option<&str>) -> io::Result<ExitCode> {
+fn browse(ctx: cli::Context<'_>) -> io::Result<ExitCode> {
     let cmd = help::localized_root();
     let row = |s: &clap::Command| {
         vec![
@@ -68,12 +71,12 @@ fn browse(c: Option<&str>, p: Option<&str>) -> io::Result<ExitCode> {
     let run = |r: &Vec<String>| {
         let _ = match r[0].as_str() {
             "config" => config::run(None)?,
-            "app" => app::run(None, c, p)?,
-            "agent" => agent::run(None, c, p)?,
-            "skill" => skill::run(None, c, p)?,
-            "pack" => skill::pack::run(None, c, p)?,
-            "plugin" => plugin::run(None, c, p)?,
-            "market" => plugin::run_markets(None, c, p)?,
+            "app" => app::run(None, ctx)?,
+            "agent" => agent::run(None)?,
+            "skill" => skill::run(None, ctx)?,
+            "pack" => skill::pack::run(None, ctx)?,
+            "plugin" => plugin::run(None)?,
+            "market" => plugin::run_markets(None, ctx)?,
             "lang" => i18n::run(None, false)?,
             _ => ExitCode::SUCCESS,
         };

@@ -26,13 +26,19 @@ fn selectors_match_exactly_or_by_name_and_empty_matches_everything() {
         ObjectKey::new("homebrew", "homebrew/core/node", "/opt/homebrew/Cellar"),
         ObjectKey::new("mise", "python@3.13", "global"),
     ];
-    assert!(Selector::default().is_empty());
-    assert_eq!(Selector::default().filter(&keys, |key| key).count(), 3);
+    assert_eq!(Selector::default(), Selector::new(None, None, None));
+    assert_eq!(
+        keys.iter()
+            .filter(|key| Selector::default().matches(key))
+            .count(),
+        3
+    );
     let mise = Selector::new(Some("mise"), None, Some("global"));
-    assert_eq!(mise.filter(&keys, |key| key).count(), 2);
+    assert_eq!(keys.iter().filter(|key| mise.matches(key)).count(), 2);
     let node = Selector::new(None, Some("node"), None);
     assert!(!node.matches(&keys[0]));
     assert!(node.matches_named(&keys[0], "node"));
+    assert!(!node.matches_named(&keys[0], "different-alias"));
     assert!(node.matches_named(&keys[1], "node"));
     assert!(!node.matches_named(&keys[2], "python"));
     let exact = Selector::new(Some("homebrew"), Some("homebrew/core/node"), None);

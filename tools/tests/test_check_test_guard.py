@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_test_guard import check_diff, ci_ranges, is_guarded_test_path
+from check_test_guard import check_diff, ci_ranges, is_guarded_test_path, load_allowlist
 
 
 def _git(root: Path, *args: str) -> None:
@@ -205,6 +205,12 @@ class CheckTestGuardTests(unittest.TestCase):
             joined = "\n".join(violations)
             self.assertIn("guarded rust test file deleted", joined)
             self.assertIn("added test skip/disable directive", joined)
+
+    def test_project_migrations_never_exempt_live_files(self):
+        root = Path(__file__).resolve().parents[2]
+        for retired in load_allowlist(root / ".devnorm" / "test-guard-allow.txt"):
+            with self.subTest(retired=retired):
+                self.assertFalse(os.path.lexists(root / retired))
 
     def test_supports_staged_mode_and_allowlist(self):
         with tempfile.TemporaryDirectory() as tmp:

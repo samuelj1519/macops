@@ -19,9 +19,9 @@ UI copy is resolved once at startup from `--lang`, `MO_LANG`, and `~/.config/mac
 | Main menu | Entries with one-line descriptions; root footer shows `q quit` |
 | List | Breadcrumb header, filter row, aligned columns, bottom key bar; source progress and failure summaries in footer |
 | Detail | Two-column field/value layout with wrapped long values and continuous scrolling; capability pack detail hoists source and root directory once and aligns members in columns below (two-column alignment when version/status differs, multi-column on wide screens otherwise); action dock at bottom |
-| Matrix | Symbol matrix for skills x agents or plugins x Claude profiles, with an evidence line beneath the focused cell |
+| Matrix | Read-only table of invocation status by skill and agent |
 
-The main menu is a loop: pressing `Esc` inside any entry steps back layer by layer until returning to the main menu, where you can enter another view; only `q` on the root menu or `Ctrl+C` exits `mo`. Headers display breadcrumbs such as `mo › Plugins › claude › superpowers@official`.
+Press `Esc` to step back one level. Quit from the main menu with `q` or `Esc`. A plugin opens directly from the Codex list. Its detail title is the full ID, such as `demo@local`.
 
 | Key | Behavior |
 | --- | --- |
@@ -31,14 +31,14 @@ The main menu is a loop: pressing `Esc` inside any entry steps back layer by lay
 | `Esc` | Clear active search first, then step back one level |
 | `q` | Quit on root screen; equivalent to `Esc` on sub-screens |
 | `/` | Fuzzy-filter the current list |
-| `Space` | Toggle multi-select or mark in matrix |
-| `Tab` | Switch focus between list/content and action dock |
+| `Space` | Toggle a mark in multi-select lists |
+| `Tab` | Move down one row |
 
 Letter keys act as text input only when the search box is focused, and typed input is always visible — there is no hidden input buffer.
 
 ## Action Dock
 
-The action dock at the bottom of a detail screen lists actions available for the focused object. Whichever action is focused, the dock displays its semantic native command and scope, such as `$ mise upgrade node@22.12.0  scope global`. Because the preview is already visible when pressing `Enter`, `mo` writes the transcript header into terminal history and hands off the terminal immediately with no extra confirmation dialog. Execution details (`PATH` deltas, absolute binary paths, temporary prefixes) stay hidden by default and appear only in verbose mode.
+The action dock at the bottom of a detail screen lists actions available for the focused object. Whichever action is focused, the dock displays its semantic native command and scope, such as `mise upgrade --global http:grok`. Because the preview is already visible when pressing `Enter`, `mo` writes the transcript header into terminal history and hands off the terminal immediately with no extra confirmation dialog.
 
 ## Operation Transcript
 

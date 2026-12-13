@@ -1,5 +1,5 @@
-//! Scan and clean dangling skill symlinks under official `~/.claude/skills`, `~/.agents/skills`, and project roots.
-use super::{Ctx, Io, Res};
+//! Scan and clean dangling skill symlinks under user and project `.agents/skills` roots.
+use super::{Context, Io, Res};
 use crate::i18n::{t, tf1, tf2};
 use crate::terminal::operation;
 use crate::{chezmoi, cli, dispatch, util::disp};
@@ -14,15 +14,20 @@ enum Managed {
     Unverified,
 }
 type LinkId = (u64, u64);
-type Entry = (PathBuf, PathBuf, PathBuf, Managed, LinkId);
-type Scan = (Vec<Entry>, Vec<(PathBuf, String)>, Option<String>);
-pub(crate) fn is_dangling_err(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
+struct Entry {
+    anchor: PathBuf,
+    path: PathBuf,
+    target: PathBuf,
+    managed: Managed,
+    id: LinkId,
 }
-pub(super) fn symlink_status(p: &Path) -> Option<Result<LinkId, io::Error>> {
+#[derive(Default)]
+struct Scan {
+    items: Vec<Entry>,
+    unverified: Vec<(PathBuf, String)>,
+    chezmoi_error: Option<String>,
+}
+fn symlink_status(p: &Path) -> Option<Result<LinkId, io::Error>> {
     let id = match p.symlink_metadata() {
         Ok(m) if !m.is_symlink() => return None,
         Ok(m) => (m.dev(), m.ino()),
@@ -31,26 +36,29 @@ pub(super) fn symlink_status(p: &Path) -> Option<Result<LinkId, io::Error>> {
     };
     match p.metadata() {
         Ok(_) => None,
-        Err(e) if is_dangling_err(&e) => Some(Ok(id)),
+        Err(e) if crate::util::is_dangling_err(&e) => Some(Ok(id)),
         Err(e) => Some(Err(e)),
     }
 }
-fn scan_dangling(ctx: Ctx<'_>) -> Res<Scan> {
+fn scan_dangling(ctx: Context<'_>) -> Res<Scan> {
     let (home, mut found, mut unv) = (dispatch::home()?, Vec::new(), Vec::new());
     let mut bases = vec![home.path.clone()];
-    match dispatch::cwd(ctx.0, ctx.1) {
+    match dispatch::cwd(ctx) {
         Ok(cwd) => match dispatch::worktree(&cwd.path, &home.path) {
             Ok(wt) => bases.push(wt.root.path),
-            Err(e) if ctx.1.is_some() || dispatch::has_git_marker(&cwd.path, &home.path) => {
+            Err(e) if ctx.project.is_some() || dispatch::has_git_marker(&cwd.path, &home.path) => {
                 unv.push((cwd.path, e));
             }
             Err(_) => {}
         },
-        Err(e) if ctx.1.is_some() => unv.push((ctx.1.unwrap_or_default().into(), e)),
+        Err(e) if ctx.project.is_some() => unv.push((ctx.project.unwrap_or_default().into(), e)),
         Err(_) => {}
     }
-    if ctx.1.is_some() && !unv.is_empty() {
-        return Ok((found, unv, None));
+    if ctx.project.is_some() && !unv.is_empty() {
+        return Ok(Scan {
+            unverified: unv,
+            ..Scan::default()
+        });
     }
     let mut cz_err: Option<String> = None;
     let managed = match chezmoi::managed_symlinks() {
@@ -72,41 +80,49 @@ fn scan_dangling(ctx: Ctx<'_>) -> Res<Scan> {
         }
     };
     for anchor in bases {
-        for sub in [".claude/skills", ".agents/skills"] {
-            let dir = anchor.join(sub);
-            let entries = match crate::util::read_dir_checked(&dir) {
-                Ok(Some(es)) => es,
-                Ok(None) => continue,
-                Err(e) => {
-                    unv.push((dir, e.to_string()));
-                    continue;
+        let dir = anchor.join(".agents/skills");
+        let entries = match crate::util::read_dir_checked(&dir) {
+            Ok(Some(es)) => es,
+            Ok(None) => continue,
+            Err(e) => {
+                unv.push((dir, e.to_string()));
+                continue;
+            }
+        };
+        for entry in entries {
+            let p = entry.path();
+            match symlink_status(&p) {
+                Some(Ok(id)) => {
+                    let tgt = p.read_link().unwrap_or_default();
+                    let st = match &managed {
+                        None => Managed::Unverified,
+                        Some((ps, ids))
+                            if ps.contains(&chezmoi::lexical(&p)) || ids.contains(&id) =>
+                        {
+                            Managed::Chezmoi
+                        }
+                        Some(_) => Managed::Local,
+                    };
+                    found.push(Entry {
+                        anchor: anchor.clone(),
+                        path: p,
+                        target: tgt,
+                        managed: st,
+                        id,
+                    });
                 }
-            };
-            for entry in entries {
-                let p = entry.path();
-                match symlink_status(&p) {
-                    Some(Ok(id)) => {
-                        let tgt = p.read_link().unwrap_or_default();
-                        let st = match &managed {
-                            None => Managed::Unverified,
-                            Some((ps, ids))
-                                if ps.contains(&chezmoi::lexical(&p)) || ids.contains(&id) =>
-                            {
-                                Managed::Chezmoi
-                            }
-                            Some(_) => Managed::Local,
-                        };
-                        found.push((anchor.clone(), p, tgt, st, id));
-                    }
-                    Some(Err(e)) => unv.push((p, e.to_string())),
-                    None => {}
-                }
+                Some(Err(e)) => unv.push((p, e.to_string())),
+                None => {}
             }
         }
     }
-    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found.sort_by(|a, b| a.path.cmp(&b.path));
     unv.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((found, unv, cz_err))
+    Ok(Scan {
+        items: found,
+        unverified: unv,
+        chezmoi_error: cz_err,
+    })
 }
 fn warn_unverified(unverified: &[(PathBuf, String)]) -> io::Result<()> {
     for (p, err) in unverified {
@@ -116,8 +132,12 @@ fn warn_unverified(unverified: &[(PathBuf, String)]) -> io::Result<()> {
     }
     Ok(())
 }
-pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
-    let (items, unverified, cz_err) = scan_dangling(ctx)?;
+pub(super) fn run(fix: bool, preview: bool, ctx: Context<'_>) -> Res<Io> {
+    let Scan {
+        items,
+        unverified,
+        chezmoi_error: cz_err,
+    } = scan_dangling(ctx)?;
     if fix {
         return Ok(run_fix(&items, &unverified, cz_err.as_deref(), preview));
     }
@@ -132,8 +152,13 @@ pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
             "cap_skills.doctor.managed_yes",
             "cap_skills.doctor.managed_unverified",
         ];
-        let cell =
-            |(_, p, tgt, m, _): &Entry| vec![disp(p), disp(tgt), t(lbls[*m as usize]).into()];
+        let cell = |e: &Entry| {
+            vec![
+                disp(&e.path),
+                disp(&e.target),
+                t(lbls[e.managed as usize]).into(),
+            ]
+        };
         let cells: Vec<_> = items.iter().map(cell).collect();
         warn_unverified(&unverified)?;
         if cli::output_format().emit_keys(&hdr, &cells)? {
@@ -148,10 +173,10 @@ pub(crate) fn run(fix: bool, preview: bool, ctx: Ctx<'_>) -> Res<Io> {
             }
             return Ok(ExitCode::SUCCESS);
         }
-        for (_, p, tgt, m, _) in &items {
+        for e in &items {
             let k = ["cap_skills.doctor.line", "cap_skills.doctor.line_managed"]
-                [usize::from(*m == Managed::Chezmoi)];
-            dispatch::print(&tf2(k, "path", &disp(p), "target", &disp(tgt)))?;
+                [usize::from(e.managed == Managed::Chezmoi)];
+            dispatch::print(&tf2(k, "path", &disp(&e.path), "target", &disp(&e.target)))?;
         }
         dispatch::print(t("cap_skills.doctor.hint_fix"))?;
         Ok(ExitCode::SUCCESS)
@@ -166,24 +191,24 @@ fn run_fix(items: &[Entry], unv: &[(PathBuf, String)], cz_err: Option<&str>, pv:
         return Ok(ExitCode::from(4));
     }
     let mut removable = Vec::new();
-    for (anchor, p, tgt, m, id) in items {
-        let a = disp(p);
-        if *m == Managed::Chezmoi {
+    for e in items {
+        let a = disp(&e.path);
+        if e.managed == Managed::Chezmoi {
             operation::warning(&tf1("cap_skills.doctor.skip_managed", "path", &a))?;
         } else {
             if !is_json {
-                let b = disp(tgt);
+                let b = disp(&e.target);
                 let m = tf2("cap_skills.doctor.preview_remove", "path", &a, "target", &b);
                 dispatch::print(&m)?;
             }
-            removable.push((anchor, p, tgt, *id));
+            removable.push(e);
         }
     }
     if preview || removable.is_empty() {
         if preview && is_json {
             let rem: Vec<_> = removable
                 .iter()
-                .map(|(_, p, t, _)| serde_json::json!({"path":disp(p),"target":disp(t)}))
+                .map(|e| serde_json::json!({"path":disp(&e.path),"target":disp(&e.target)}))
                 .collect();
             let us: Vec<_> = unv
                 .iter()
@@ -199,12 +224,13 @@ fn run_fix(items: &[Entry], unv: &[(PathBuf, String)], cz_err: Option<&str>, pv:
         ));
     }
     let (mut failed, mut removed) = (!unv.is_empty(), 0usize);
-    for (anchor, p, _, id) in &removable {
+    for entry in removable {
+        let p = &entry.path;
         let a = disp(p);
         let par_ok = p
             .parent()
-            .is_some_and(|par| dispatch::path_chain(anchor, par).is_ok());
-        if !(par_ok && matches!(symlink_status(p), Some(Ok(cur)) if cur == *id)) {
+            .is_some_and(|par| dispatch::path_chain(&entry.anchor, par).is_ok());
+        if !(par_ok && matches!(symlink_status(p), Some(Ok(cur)) if cur == entry.id)) {
             let m = tf1("cap_skills.doctor.changed_before_remove", "path", &a);
             operation::warning(&m)?;
             failed = true;

@@ -112,16 +112,23 @@ def wait_for(text):
         if select.select([m],[],[],0.1)[0]:
             data.extend(os.read(m,8192))
     assert text.encode() in data,(text,data)
+    return data
 try:
     if args == 'pack':
         wait_for('Specific host')
         os.write(m,b'\x1b[B\r')
-        wait_for('Claude Code')
-        os.write(m,b'\r')
+        wait_for('Continue')
+        os.write(m,b'\x1b[B\r')
     wait_for(label)
     for i,cmd in enumerate(expected):
+        if cmd.startswith('!'):
+            assert cmd[1:].encode() not in data, data
+            continue
+        if cmd.startswith('+'):
+            assert cmd[1:].encode() in data, data
+            continue
         os.write(m, b'\r' if i==0 else b'\x1b[B')
-        wait_for(cmd)
+        data = wait_for(cmd)
     os.write(m,b'\x1b')
     wait_for(label)
     os.write(m,b'q')
@@ -181,87 +188,45 @@ fn prop_codex_remove_focus_and_market_impact_before_enter() {
 }
 
 #[test]
-fn prop_claude_focus_and_preview_agree_on_scope_and_impact() {
+fn prop_codex_install_focus_and_preview_agree_on_scope_and_impact() {
     property::check_prop(
-        "Claude plugin focus",
+        "Codex plugin installation",
         459,
         4,
         |r| (r.range(65), r.range(10000)),
         |(width, n)| {
-            let id = format!("demo{n}@fixture");
-            let env = TestEnv::new("terminal-claude");
-            let root = env.home.join(".claude/plugins/marketplaces/fixture");
+            let id = format!("new{n}@fixture");
+            let env = codex(&id);
+            let root = env.root.join("fixture");
+            let candidate = json!({
+                "pluginId": id, "marketplaceName": "fixture",
+                "installed": false, "enabled": false,
+                "source": {"source":"local", "path":root}
+            });
             env.write(
-                "home/.claude/plugins/marketplaces/fixture/.claude-plugin/marketplace.json",
-                &json!({"plugins":[{"name":format!("demo{n}")},{"name":"other"}]}).to_string(),
+                "home/plugins",
+                &json!({"installed":[],"available":[candidate]}).to_string(),
             );
-            env.write(
-                "home/.claude/plugins/known_marketplaces.json",
-                &json!({"fixture":{"source":{"source":"path","path":root},"installLocation":root}})
-                    .to_string(),
-            );
-            env.write(
-                "home/.claude/plugins/installed_plugins.json",
-                &json!({"plugins":{&id:[{"scope":"user","version":"1.0"}]}}).to_string(),
-            );
-            env.write(
-                "home/.claude/settings.json",
-                &json!({"enabledPlugins":{&id:false}}).to_string(),
-            );
-            env.write(
-                "xdg/config/mise/config.toml",
-                "[tools]\n\"aqua:anthropics/claude-code\"=\"2.1.332\"\n",
-            );
-            env.write_exec(
-                "xdg/data/mise/installs/aqua-anthropics-claude-code/2.1.332/claude",
-                "#!/bin/sh\necho \"$*\" >> \"$HOME/writes\"\nexit 77\n",
-            );
-            env.write_exec("bin/mise",r#"#!/bin/sh
-cfg="$XDG_CONFIG_HOME/mise/config.toml"
-case "$*" in
- *"config ls --json"*) printf '[{"path":"%s","tools":["aqua:anthropics/claude-code"],"override":false}]' "$cfg";;
- *"ls --global --json aqua:anthropics/claude-code"*) printf '[{"source":{"path":"%s"},"requested_version":"2.1.332","version":"2.1.332","installed":true,"active":true,"install_path":"%s"}]' "$cfg" "$XDG_DATA_HOME/mise/installs/aqua-anthropics-claude-code/2.1.332";;
- *) echo "$*" >> "$HOME/writes"; exit 77;;
-esac
-"#);
-            let mut commands = vec![];
-            for (verb, native, impact) in [
-                ("enable", "enable", "dependencies"),
-                ("upgrade", "update", "restart"),
-                ("uninstall", "uninstall", "remove plugin data"),
-                ("install", "install", "dependencies"),
-            ] {
-                let target = if verb == "install" {
-                    "other@fixture"
-                } else {
-                    &id
-                };
-                let row = preview(&env, &["plugin", verb, target])?;
-                let tail = ["plugin", native, "--scope", "user", target];
-                if !row["impact"].as_str().is_some_and(|s| s.contains(impact))
-                    || !row["argv"]
-                        .as_array()
-                        .is_some_and(|a| a.ends_with(&tail.map(Value::from)))
-                {
-                    return Err(row.to_string());
-                }
-                commands.push(format!(
-                    "CLAUDE_CONFIG_DIR={}/.claude claude {}",
-                    env.home.display(),
-                    tail.join(" ")
-                ));
+            let row = preview(&env, &["plugin", "install", &id, "--host", "codex"])?;
+            let args = ["plugin", "add", &id];
+            if !row["impact"]
+                .as_str()
+                .is_some_and(|s| s.contains(&id) && s.contains(&root.display().to_string()))
+                || !row["argv"]
+                    .as_array()
+                    .is_some_and(|a| a.ends_with(&args.map(Value::from)))
+            {
+                return Err(row.to_string());
             }
+            let command = format!(
+                "CODEX_HOME={}/.codex codex {}",
+                env.home.display(),
+                args.join(" ")
+            );
             driver(
                 &env,
                 FOCUS,
-                &[
-                    &(240 + width).to_string(),
-                    &id,
-                    "plugin ls --host claude",
-                    &commands[0],
-                    &commands[1],
-                    &commands[2],
-                ],
+                &[&(240 + width).to_string(), &id, "plugin ls", &command],
             )
         },
     );
@@ -286,14 +251,14 @@ fn prop_dock_keeps_manager_specific_targets_and_scope_flags() {
                 "source":src, "installMode":"copy", "updatedAt":"2099-01-01T00:00:00.000Z"
             });
             let lock = json!({"version":3,"skills":{&name:skill}}).to_string();
-            for base in [".agents", ".claude"] {
+            for base in [".agents", ".continue"] {
                 env.write(
                     &format!("home/{base}/skills/{name}/SKILL.md"),
                     &format!("---\nname: {name}\n---\n"),
                 );
             }
             env.write("xdg/state/skills/.skill-lock.json", &lock);
-            env.write("home/.claude/.local/state/skills/.skill-lock.json", &lock);
+            env.write("home/.continue/.local/state/skills/.skill-lock.json", &lock);
             let trap = "#!/bin/sh\necho \"$*\" >> \"$HOME/writes\"\nexit 70\n";
             env.write_exec("bin/npx", trap);
             run(
@@ -309,7 +274,7 @@ fn prop_dock_keeps_manager_specific_targets_and_scope_flags() {
             run(
                 &src,
                 "pack",
-                &format!("npx skills add {src} --global --agent claude-code --skill '*' --copy"),
+                &format!("npx skills add {src} --global --agent continue --skill '*' --copy"),
             )?;
             env.write_exec(
                 &format!("xdg/data/mise/installs/http-grok/1.{n}.0/bin/grok"),
@@ -332,6 +297,91 @@ esac
                 "app",
                 &format!("mise unuse --no-prune --path {} node@22.{n}", cfg.display()),
             )
+        },
+    );
+}
+
+#[test]
+fn prop_details_show_observed_paths_and_keep_fallback_records_read_only() {
+    property::check_prop(
+        "detail evidence",
+        1072,
+        3,
+        |r| r.range(1000),
+        |n| {
+            let env = TestEnv::new("read-only-detail");
+            let id = format!("plugin{n}@demo");
+            env.write(
+                "home/.codex/config.toml",
+                &format!("[plugins.\"{id}\"]\nenabled=true\n"),
+            );
+            env.write_exec("bin/codex","#!/bin/sh\ncase \"$*\" in *list*) exit 1;; *) echo error > \"$HOME/writes\";; esac\n");
+            driver(
+                &env,
+                FOCUS,
+                &["260", &id, "plugin ls", "Read-only", "!plugin remove"],
+            )?;
+            let env = TestEnv::new("agent-paths");
+            let version = format!("1.0.{n}");
+            let install = env.write_exec(
+                &format!("xdg/data/mise/installs/http-grok/{version}/bin/grok"),
+                "#!/bin/sh\nexit 93\n",
+            );
+            let launcher = env.write_exec("bin/grok", "#!/bin/sh\nexit 93\n");
+            driver(
+                &env,
+                FOCUS,
+                &[
+                    "260",
+                    "Grok",
+                    "agent",
+                    &install.to_string_lossy(),
+                    &format!("+{}", launcher.display()),
+                ],
+            )
+        },
+    );
+}
+
+#[test]
+fn prop_unverified_markets_and_duplicate_plugin_ids_never_offer_removal() {
+    property::check_prop(
+        "Codex read-only plugin rows",
+        1073,
+        2,
+        |r| r.range(1000),
+        |n| {
+            let id = format!("demo{n}@fixture");
+            for issue in ["missing", "partial", "duplicate"] {
+                let env = codex(&id);
+                let file = if issue == "duplicate" {
+                    "plugins"
+                } else {
+                    "markets"
+                };
+                let path = env.home.join(file);
+                let input = std::fs::read(path).map_err(|e| e.to_string())?;
+                let mut doc: Value = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+                match issue {
+                    "missing" => doc = json!({}),
+                    "partial" => doc["marketplaces"] = json!([doc["marketplaces"][0], {}]),
+                    _ => doc["available"] = doc["installed"].clone(),
+                }
+                env.write(&format!("home/{file}"), &doc.to_string());
+                let preview =
+                    env.run(&["plugin", "uninstall", &id, "--host", "codex", "--preview"]);
+                let code = if issue == "duplicate" { 3 } else { 4 };
+                if preview.status.code() != Some(code) || !preview.stdout.is_empty() {
+                    return Err(text(&preview));
+                }
+                driver(
+                    &env,
+                    FOCUS,
+                    &["260", &id, "plugin ls", "Read-only", "!plugin remove"],
+                )
+                .map_err(|err| format!("{issue}: {err}"))?;
+            }
+            Ok(())
         },
     );
 }

@@ -1,6 +1,4 @@
 #![cfg(test)]
-// Migrated from Wave 3A `View`/`Selection`/`Input`/`draw`/`draw_pager` internals to Wave 3B
-// compact `Spec`/`State`/`handle_key`/`render_picker`/`frame_box` internals.
 // Protected behavior: focus (`›`) and marked (`●`/`○`) distinction, single-select vs multi-select,
 // typed numeric shortcuts, fuzzy `/` search (prefix ⊆ fuzzy), action key focus-then-commit,
 // resize relayout width bounds, and Mutation M5 fix (marked indices strictly preserved across
@@ -9,35 +7,19 @@ use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn make_state(n: usize) -> State {
-    State(
-        n,
-        (0..n).collect(),
-        0,
-        5,
-        Vec::new(),
-        String::new(),
-        None,
-        false,
-    )
-}
-
-fn num_shortcut(n: usize) -> impl Fn(&str) -> Option<Ids> {
-    move |v: &str| {
-        let i = v.parse::<usize>().ok()?.checked_sub(1)?;
-        (i < n).then(|| vec![i])
-    }
-}
-
 #[test]
 fn multi_picker_distinguishes_focus_and_marked_rows_independently() {
     let labels = ["选中".into(), "聚焦".into(), "未选".into()];
     let notes = vec!["上下文".into()];
-    let cfg = Spec("选择技能", &notes, &[], true, false);
-    let mut st = make_state(3);
-    st.2 = 1; // active = 聚焦
-    st.4 = vec![0]; // marked = 选中
-    let lines = render_picker(&labels, &mut st, (&cfg, None), (70, 12));
+    let cfg = Spec {
+        prompt: "选择技能",
+        notes: &notes,
+        multi: true,
+        ..Spec::default()
+    };
+    let mut st = State::new(3, 1);
+    st.marked = vec![0]; // marked = 选中
+    let lines = render_picker(&labels, &mut st, &cfg, None, (70, 12));
     let output = lines.join("\n");
     assert!(output.contains("● 选中"), "{output}");
     assert!(output.contains("› ○ 聚焦"), "{output}");
@@ -53,9 +35,13 @@ fn multi_picker_distinguishes_focus_and_marked_rows_independently() {
 #[test]
 fn single_select_lists_use_only_the_focus_marker_and_root_says_quit() {
     let labels = ["app".into(), "cap".into()];
-    let root_cfg = Spec("选择", &[], &[], false, true);
-    let mut st = make_state(2);
-    let root_out = render_picker(&labels, &mut st, (&root_cfg, None), (70, 12)).join("\n");
+    let root_cfg = Spec {
+        prompt: "选择",
+        root: true,
+        ..Spec::default()
+    };
+    let mut st = State::new(2, 0);
+    let root_out = render_picker(&labels, &mut st, &root_cfg, None, (70, 12)).join("\n");
     assert!(
         root_out.contains("│ › app") && root_out.contains("│   cap"),
         "{root_out}"
@@ -63,47 +49,53 @@ fn single_select_lists_use_only_the_focus_marker_and_root_says_quit() {
     assert!(!root_out.contains('●') && !root_out.contains('○'));
     assert!(root_out.contains("q quit") && !root_out.contains("Esc back"));
 
-    let child_cfg = Spec("选择", &[], &[], false, false);
-    let child_out = render_picker(&labels, &mut st, (&child_cfg, None), (70, 12)).join("\n");
+    let child_cfg = Spec {
+        prompt: "选择",
+        ..Spec::default()
+    };
+    let child_out = render_picker(&labels, &mut st, &child_cfg, None, (70, 12)).join("\n");
     assert!(child_out.contains("Esc back"), "{child_out}");
 }
 
 #[test]
 fn typed_numbers_are_echoed_and_a_letter_starts_search() {
-    let cfg = Spec("选择", &[], &[], false, false);
-    let mut st = make_state(2);
+    let cfg = Spec {
+        prompt: "选择",
+        ..Spec::default()
+    };
+    let mut st = State::new(2, 0);
     let shortcut = num_shortcut(2);
     let none = |_: usize, _: &str| None;
 
     handle_key(&mut st, Key::Char('7'), &cfg, &shortcut, &none);
-    let out = render_picker(&["a".into(), "b".into()], &mut st, (&cfg, None), (70, 12)).join("\n");
+    let out = render_picker(&["a".into(), "b".into()], &mut st, &cfg, None, (70, 12)).join("\n");
     assert!(out.contains("Item #7"), "{out}");
 
     // Out-of-range numeric shortcut marks invalid flag instead of committing.
     assert_eq!(
         handle_key(&mut st, Key::Enter, &cfg, &shortcut, &none),
-        Some(None)
+        Step::Redraw
     );
-    assert!(st.7, "expected invalid shortcut flag");
+    assert!(st.invalid_shortcut, "expected invalid shortcut flag");
 
     handle_key(&mut st, Key::Esc, &cfg, &shortcut, &none);
-    assert_eq!(st.5, "");
+    assert_eq!(st.shortcut, "");
 
     // Typing a letter opens fuzzy search rather than cancelling.
     handle_key(&mut st, Key::Char('n'), &cfg, &shortcut, &none);
-    assert_eq!(st.6.as_deref(), Some("n"));
-    assert_eq!(st.1, Vec::<usize>::new());
-    // Enter on empty visible list is ignored (`None`), never submits.
+    assert_eq!(st.query.as_deref(), Some("n"));
+    assert_eq!(st.visible, Vec::<usize>::new());
+    // Enter on empty visible list is ignored, never submits.
     assert_eq!(
         handle_key(&mut st, Key::Enter, &cfg, &shortcut, &none),
-        None
+        Step::Ignore
     );
 
     handle_key(&mut st, Key::Esc, &cfg, &shortcut, &none);
     handle_key(&mut st, Key::Char('2'), &cfg, &shortcut, &none);
     assert_eq!(
         handle_key(&mut st, Key::Enter, &cfg, &shortcut, &none),
-        Some(Some(vec![1]))
+        Step::Done(vec![1])
     );
 }
 
@@ -115,40 +107,43 @@ fn empty_picker_returns_without_terminal_input() -> TestResult {
 
 #[test]
 fn filtering_keeps_original_marked_indices_and_cannot_submit_an_empty_list() {
-    let cfg = Spec("", &[], &[], true, false);
-    let mut st = make_state(3);
+    let cfg = Spec {
+        multi: true,
+        ..Spec::default()
+    };
+    let mut st = State::new(3, 0);
     let keys = ["one", "两个", "Two"];
     let shortcut = |_: &str| None;
     let score = |i: usize, q: &str| fuzzy_score(q, keys[i]);
 
     handle_key(&mut st, Key::Char(' '), &cfg, &shortcut, &score);
-    assert_eq!(st.4, [0]);
+    assert_eq!(st.marked, [0]);
     handle_key(&mut st, Key::Char('/'), &cfg, &shortcut, &score);
-    assert_eq!(st.4, [0]);
+    assert_eq!(st.marked, [0]);
     handle_key(&mut st, Key::Char('q'), &cfg, &shortcut, &score);
-    assert_eq!(st.1, Vec::<usize>::new());
-    assert_eq!(st.4, [0]);
+    assert_eq!(st.visible, Vec::<usize>::new());
+    assert_eq!(st.marked, [0]);
     assert_eq!(
         handle_key(&mut st, Key::Enter, &cfg, &shortcut, &score),
-        None
+        Step::Ignore
     );
     handle_key(&mut st, Key::Backspace, &cfg, &shortcut, &score);
     handle_key(&mut st, Key::Char('两'), &cfg, &shortcut, &score);
-    assert_eq!(st.1, [1]);
-    assert_eq!(st.4, [0]);
+    assert_eq!(st.visible, [1]);
+    assert_eq!(st.marked, [0]);
     handle_key(&mut st, Key::Char(' '), &cfg, &shortcut, &score);
-    assert_eq!(st.4, [0, 1]);
+    assert_eq!(st.marked, [0, 1]);
     assert_eq!(
         handle_key(&mut st, Key::Enter, &cfg, &shortcut, &score),
-        Some(Some(vec![0, 1]))
+        Step::Done(vec![0, 1])
     );
 }
 
 #[test]
 fn search_is_fuzzy_ranked_and_finds_inner_words() {
     let rows = [
-        vec!["claude".to_owned(), "~/.claude".to_owned()],
-        vec!["claude-kimi".to_owned(), "~/.claude-kimi".to_owned()],
+        vec!["client".to_owned(), "~/.client".to_owned()],
+        vec!["client-kimi".to_owned(), "~/.client-kimi".to_owned()],
         vec!["mattpocock/skills".to_owned(), "gh-skill".to_owned()],
     ];
     let score = |i: usize, q: &str| {
@@ -159,19 +154,19 @@ fn search_is_fuzzy_ranked_and_finds_inner_words() {
             .max()
     };
     let search = |q: &str| {
-        let cfg = Spec("", &[], &[], false, false);
-        let mut st = make_state(3);
+        let cfg = Spec::default();
+        let mut st = State::new(3, 0);
         let sh = |_: &str| None;
         handle_key(&mut st, Key::Char('/'), &cfg, &sh, &score);
         for ch in q.chars() {
             handle_key(&mut st, Key::Char(ch), &cfg, &sh, &score);
         }
-        st.1
+        st.visible
     };
     assert_eq!(search("kimi"), [1]);
     assert_eq!(search("skills"), [2]);
     assert_eq!(search(""), [0, 1, 2]);
-    assert_eq!(search("cla")[..2], [0, 1]);
+    assert_eq!(search("cli")[..2], [0, 1]);
 }
 
 #[test]
@@ -185,31 +180,29 @@ fn action_keys_focus_first_and_commit_on_the_second_press() {
             .preview("mise uninstall node@22")
             .danger(),
     ];
-    let cfg = Spec("操作", &[], &actions, false, false);
-    let mut st = make_state(2);
+    let cfg = Spec {
+        prompt: "操作",
+        actions: &actions,
+        ..Spec::default()
+    };
+    let mut st = State::new(2, 0);
     let sh = |_: &str| None;
     let none = |_: usize, _: &str| None;
 
     assert_eq!(
         handle_key(&mut st, Key::Char('x'), &cfg, &sh, &none),
-        Some(None)
+        Step::Redraw
     );
-    assert_eq!(st.2, 1);
+    assert_eq!(st.focus, 1);
 
-    let labels: Vec<String> = actions
-        .iter()
-        .map(|a| {
-            a.key
-                .map_or_else(|| a.label.clone(), |k| format!("{k}  {}", a.label))
-        })
-        .collect();
-    let output = render_picker(&labels, &mut st, (&cfg, None), (70, 12)).join("\n");
+    let labels: Vec<_> = actions.iter().map(ActionItem::display_label).collect();
+    let output = render_picker(&labels, &mut st, &cfg, None, (70, 12)).join("\n");
     assert!(output.contains("$ mise uninstall node@22"), "{output}");
     assert!(!output.contains("$ mise upgrade"));
 
     assert_eq!(
         handle_key(&mut st, Key::Char('x'), &cfg, &sh, &none),
-        Some(Some(vec![1]))
+        Step::Done(vec![1])
     );
 }
 
@@ -220,13 +213,11 @@ fn prop_resize_relayout_keeps_every_line_within_the_new_width() {
         .map(|i| format!("row-{i} 很长的中文标签 /a/very/long/path/{i}"))
         .collect();
     let notes = vec!["说明 ".repeat(30)];
-    let cfg = Spec(
-        "mo › 应用 › 一个很长很长的面包屑标题",
-        &notes,
-        &[],
-        false,
-        false,
-    );
+    let cfg = Spec {
+        prompt: "mo › 应用 › 一个很长很长的面包屑标题",
+        notes: &notes,
+        ..Spec::default()
+    };
     for (width, height) in [
         (80_u16, 24_u16),
         (30, 10),
@@ -235,14 +226,8 @@ fn prop_resize_relayout_keeps_every_line_within_the_new_width() {
         (4, 4),
         (1, 1),
     ] {
-        let mut st = make_state(labels.len());
-        st.2 = 7;
-        let lines = render_picker(
-            &labels,
-            &mut st,
-            (&cfg, Some("名称  路径")),
-            (width, height),
-        );
+        let mut st = State::new(labels.len(), 7);
+        let lines = render_picker(&labels, &mut st, &cfg, Some("名称  路径"), (width, height));
         assert!(!lines.is_empty(), "{width}x{height} produced no lines");
         let limit = usize::from(width).max(4);
         for line in &lines {
@@ -256,13 +241,17 @@ fn prop_resize_relayout_keeps_every_line_within_the_new_width() {
 }
 
 /// Property (kills Mutation M5): across arbitrary randomized key sequences (seeded by
-/// `MO_PROP_SEED`), `marked` indices (`st.4`) are STRICTLY preserved across `/` search entry,
+/// `MO_PROP_SEED`), `marked` indices (`st.marked`) are STRICTLY preserved across `/` search entry,
 /// query edits, `Backspace`, navigation, and `Esc` filter clear — only `Space` toggles a mark
 /// and `Enter`/`Right` submits `marked`.
 #[test]
 fn prop_picker_filter_preserves_marked_indices_across_key_sequences() {
     let items = ["alpha", "beta", "中文项", "AlphaTwo", "gamma"];
-    let cfg = Spec("选择", &[], &[], true, false);
+    let cfg = Spec {
+        prompt: "选择",
+        multi: true,
+        ..Spec::default()
+    };
     let seed = crate::prop_tests::property::seed_or(0x5EED_CAFE_2026);
     let mut state = seed;
     let keys = [
@@ -279,16 +268,20 @@ fn prop_picker_filter_preserves_marked_indices_across_key_sequences() {
         Key::Backspace,
         Key::Esc,
         Key::Enter,
+        Key::Right,
+        Key::PageDown,
+        Key::PageUp,
     ];
     let shortcut = num_shortcut(items.len());
     let score = |i: usize, q: &str| fuzzy_score(q, items[i]);
 
     for case in 0..120 {
-        let mut st = make_state(items.len());
+        let mut st = State::new(items.len(), 0);
+        st.capacity = 1 + case % items.len();
         // Pre-seed at least one mark in half the cases so `/` immediately tests preservation.
         if case % 2 == 0 {
             handle_key(&mut st, Key::Char(' '), &cfg, &shortcut, &score);
-            assert_eq!(st.4, [0], "seed={seed} case={case}");
+            assert_eq!(st.marked, [0], "seed={seed} case={case}");
         }
         for step in 0..30 {
             state = state
@@ -296,32 +289,38 @@ fn prop_picker_filter_preserves_marked_indices_across_key_sequences() {
                 .wrapping_add(1_442_695_040_888_963_407);
             let idx = usize::try_from((state >> 32) % (keys.len() as u64)).unwrap_or(0);
             let code = keys[idx];
-            let was_empty = st.1.is_empty();
-            let marked_before = st.4.clone();
+            let was_empty = st.visible.is_empty();
+            let marked_before = st.marked.clone();
+            let typed = !st.shortcut.is_empty();
+            let clearing = code == Key::Esc && st.query.is_some();
+            let focused = st.visible.get(st.focus).copied();
             let outcome = handle_key(&mut st, code, &cfg, &shortcut, &score);
 
+            if clearing {
+                assert_eq!(st.visible, (0..items.len()).collect::<Ids>());
+                assert_eq!(st.focus, focused.unwrap_or(0));
+                assert!(st.query.is_none());
+            }
             if was_empty && matches!(code, Key::Enter | Key::Right) {
-                assert_eq!(outcome, None, "seed={seed} case={case} step={step}");
+                assert_eq!(outcome, Step::Ignore, "seed={seed} case={case} step={step}");
             }
             // Kills Mutation M5: non-Space, non-submit keys MUST NEVER drop or mutate `marked`.
-            let is_submit = matches!(outcome, Some(Some(_)));
+            let is_submit = matches!(outcome, Step::Done(_));
             if !matches!(code, Key::Char(' ')) && !is_submit {
                 assert_eq!(
-                    st.4, marked_before,
+                    st.marked, marked_before,
                     "M5 violation: key {code:?} altered marked indices (seed={seed} case={case} step={step})"
                 );
             }
-            assert!(st.1.iter().all(|&i| i < items.len()));
-            assert!(st.4.iter().all(|&i| i < items.len()));
-            assert!(st.1.is_empty() || st.2 < st.1.len());
-            if let Some(Some(chosen)) = outcome {
+            assert!(st.visible.iter().all(|&i| i < items.len()));
+            assert!(st.marked.iter().all(|&i| i < items.len()));
+            assert!(st.visible.is_empty() || st.focus < st.visible.len());
+            if let Step::Done(chosen) = outcome {
                 assert!(chosen.iter().all(|&i| i < items.len()));
-                // When submitting via Enter with non-empty marked & no typed shortcut, chosen == marked_before.
-                if matches!(code, Key::Enter)
-                    && !marked_before.is_empty()
-                    && chosen.len() == marked_before.len()
+                if !marked_before.is_empty()
+                    && (code == Key::Right || (code == Key::Enter && !typed))
                 {
-                    // Validated index bounds; reset selection to keep fuzzing or break cleanly.
+                    assert_eq!(chosen, marked_before, "seed={seed} case={case} step={step}");
                 }
                 break;
             }

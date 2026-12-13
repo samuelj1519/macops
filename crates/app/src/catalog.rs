@@ -1,5 +1,5 @@
 //! Built-in discovery data and optional read-only Agent registrations.
-use crate::i18n::{self, t, tf1, tf2};
+use crate::i18n::{self, t, tf1};
 use crate::{dispatch, output, util};
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,21 +60,17 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
     }
     let hosts = doc.get("skill_hosts")?;
     let by_id = |id: &str| agents.iter().find(|a| a.id == id).map(|a| a.name.as_str());
-    let sep = by_id(hosts.get("separate")?.as_str()?)?;
+    let mut names = HashSet::new();
     let mut shared = Vec::new();
     for h in hosts.get("shared")?.as_array()? {
-        let own = h.get("name").and_then(Value::as_str);
-        let name = match h.get("agent").and_then(Value::as_str) {
-            Some(id) => own.unwrap_or(by_id(id).filter(|k| *k != sep)?),
-            None => own?,
-        };
-        if !valid_name(name) {
+        let id = h.get("agent")?.as_str()?;
+        if !names.insert(id) {
             return None;
         }
-        shared.push(name);
+        shared.push(by_id(id)?);
     }
     let list = shared.join(t("catalog.list_sep"));
-    let skill_discovery = tf2("catalog.skill_discovery", "list", &list, "separate", sep);
+    let skill_discovery = tf1("catalog.skill_discovery", "list", &list);
     Some(BuiltinCatalog {
         agents,
         skill_discovery,

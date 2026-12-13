@@ -2,16 +2,16 @@ English | [简体中文](../zh-CN/design/terminal-agent-discovery.md)
 
 # Local Terminal Agent Discovery
 
-The `mo agent` top-level list shows terminal agents by application, and detail views display installed versions, entry paths, and host capabilities. Claude Code's detail view opens its official `~/.claude` plugins, marketplaces, and `settings.json`. Standalone Kimi and MiMo occupy their own application rows.
+`mo agent ls` lists terminal agents. Use `mo agent show codex` to inspect Codex. Interactive detail shows the launcher found on `PATH` and the executable path for each verified installation, when available. Scripts can read `launcher` and `installs` from `mo agent show codex --json`. The Codex menu also opens its plugins and marketplaces.
 
 ## Detection Criteria
 
 | Observable Fact | List Display |
 | --- | --- |
-| Version directory and executable exist under mise's install directory | "Installed", version, manager, and real path; multiple versions listed individually in detail |
-| Executable on `PATH` resolves to an install record | Marked "active entry"; detail keeps both `PATH` entry and real path |
-| `PATH` has only a shim or wrapper script and final binary cannot be verified | "Entry visible" and path, version shown as `—`; never guesses active version from a shim |
-| Only a mise declaration exists, or path is broken | "Configured" or "broken entry"; not counted toward installed total |
+| A verified mise installation has an executable | Installed versions and manager |
+| The launcher on `PATH` resolves to a verified installation | Active entry and matching version |
+| Only an executable on `PATH` is visible | Launcher path with unknown version (`—`) |
+| Only a declaration, a broken path or a launcher under `shims` or `cmux-cli-shims` exists | Omitted from the list |
 
 Read the mise install directory even when the CLI is unavailable. Count a verified external `mise link` once and ignore automatic version aliases. Browsing never executes a candidate. An exact registered `mise_id` stays read-only even when absent. It cannot silently select a built-in alias. Equal exact matches across managers require selection or `--manager`.
 
@@ -19,16 +19,16 @@ Read the mise install directory even when the CLI is unavailable. Count a verifi
 
 | Name | Install ID | Entrypoint |
 | --- | --- | --- |
-| Claude Code | `aqua:anthropics/claude-code` | `claude`, linked to config profiles in detail |
 | Codex | `aqua:openai/codex` | `codex`, with local plugins and marketplaces in detail |
 | Grok | `http:grok` | `grok` (install directory `http-grok`) |
 | agy (Antigravity CLI) | `github:google-antigravity/antigravity-cli` | `agy` |
 | Kimi, MiMo, dsh | `http:kimi`, `http:mimo`, `npm:@deepseek-ai/dsh` | `kimi`, `mimo`, `dsh` |
-| ZCode | Local `~/.local/bin/zcode` launcher script | `zcode` |
+| omp (Oh My Pi) | `github:can1357/oh-my-pi` | `omp` |
+| ZCode | `zcode` | `zcode` on `PATH` |
 
 Names, entrypoints, native IDs, and skill-host declarations live in the [built-in agent catalog](../../crates/app/catalog/agents.json) shipped with `mo`.
 
-Verified mise installs expose "upgrade (global config)" and "uninstall an installed version": upgrade runs `mise upgrade --global <id>`, and uninstall runs `mise --no-config uninstall <id>@<exact-version>` while keeping the configured request intact. Entries found only on `PATH` are read-only. See [Plugins](skills-and-plugins.md#plugins) for plugin and marketplace entries. `mo` maintains terminal agents only and never reads Cursor desktop directories.
+For a verified built-in mise installation, upgrade runs `mise upgrade --global <id>`. Uninstall runs `mise --no-config uninstall <id>@<exact-version>` and keeps the configured request. Launchers found only on `PATH` have no upgrade or uninstall action. See [Plugins](skills-and-plugins.md#plugins) for Codex plugins and marketplaces. `mo` maintains terminal agents only and never reads Cursor desktop directories.
 
 ## Adding Local Tools
 
@@ -46,13 +46,15 @@ Create `~/.config/mo/agents.json` (or `$XDG_CONFIG_HOME/mo/agents.json` when `XD
 - `name` is the display name in lists; `executable` is the filename on `PATH` (ASCII letters, digits, `.`, `_`, and `-`, not starting with `-`).
 - `mise_id` is optional and uses mise's native tool ID; when set, `mo` verifies the executable inside that version directory before displaying an installed version.
 - An entry appears only when at least one detection fact holds. `executable` and `mise_id` must not collide with built-in or previously accepted entries (case-insensitive).
-- The file may be a regular file or a symlink to a regular file, up to 1 MiB. Invalid files never affect built-in tools; remaining valid entries display normally and diagnostics go to stderr.
+- Use a regular `agents.json` file up to 1 MiB. `mo` rejects symlinks. Invalid entries produce diagnostics while built-in tools and other valid entries remain available.
 
-User entries are read-only: browsing and filtering never execute these binaries. Upgrade, uninstall, and host actions come strictly from built-in entries and native adapters.
+User entries are read-only. Browsing and filtering never execute these binaries. For a registration without `mise_id`, use `mo agent show --id my-agent --json` with its executable name and omit `--manager`. The JSON `id` is `null`.
+
+To check an installed version of a registered mise tool, run `mo app show --id http:my-agent@2.0.0 --manager mise --json`. Only that exact version can match. A launcher alone cannot verify a requested version.
 
 ## Acceptance Scenarios
 
 - Kimi and MiMo with real installs, multiple versions, and mise shims: show actual versions without guessing that the shim points to latest.
 - ZCode with only a launcher script: show entry path with unknown version, never executing the script.
-- Standalone Kimi alongside official Claude Code: two distinct rows (`kimi` and `claude`). Custom `~/.claude-*` profiles are not managed by `mo`.
+- A missing name on `mo agent show` is a usage error. An unknown name cannot select another application.
 - Adding, editing, or removing user entries before listing: malformed configs, collisions, out-of-bounds links, and unsupported actions trigger no launches or writes, while built-in entries remain queryable.

@@ -2,12 +2,11 @@ English | [简体中文](../zh-CN/design/skills-and-plugins.md)
 
 # Skills & Plugins
 
-Skills install by default into user-level `~/.agents/skills` or project-level `.agents/skills` as a single copy. Explicit host-targeted capability pack operations write only to that host's single native skill root. Plugins install per host. `mo` invokes native tools and reads back the selected scope; when same-named items exist, detail views display each source and location without merging or deleting them.
+Skills install by default into user-level `~/.agents/skills` or project-level `.agents/skills` as a single copy. Explicit host pack operations target one native skill root. Codex manages plugins in the selected Codex home. `mo` invokes native tools and reads back the selected scope. Details show the source and location of each same-named item.
 
 | Native Source | Capability Boundary |
 | --- | --- |
 | `gh skill`, Vercel Skills CLI | Each interprets its own sources and members; writes are scoped to the selected shared root or host-private root; disk entries with unknown provenance show only verifiable state |
-| Claude Code | Targeted by config directory, full plugin ID, and `user` / `project` / `local` layer; project layer requires a valid working tree |
 | Codex | Executes `add` and `remove` by full plugin ID within configured local marketplaces; candidates and installed items are read back separately |
 
 When granularity or scope cannot be verified, detail views show only verifiable facts and explain why.
@@ -16,7 +15,7 @@ When granularity or scope cannot be verified, detail views show only verifiable 
 
 Skill installation uses `npx skills` or `gh skill`. Hosts that scan `~/.agents/skills` are Codex, Grok, agy, ZCode, and terminal tools dsh, Kimi, and MiMo — they all read that single copy. `mo` does not maintain Cursor desktop and never reads `~/.cursor`.
 
-Official Claude Code (`~/.claude`) does **not** scan `.agents`. `~/.claude/skills/` manages automatic, manual-only (`user-invocable-only`), and disabled (`off`) invocation via links or official `skillOverrides`. Dangling symlinks in `~/.claude/skills/` can be diagnosed and cleaned with `mo skill doctor [--fix]` (skipping chezmoi-managed links). Never treat `skill-profiles.json` as a control plane, and never edit `SKILL.md` inside `.agents` to toggle invocation: installer updates typically overwrite fields written there.
+`mo skill doctor` checks the user and project `.agents/skills` roots for dangling symlinks. Preview cleanup with `--fix --preview`. Cleanup skips links managed by chezmoi.
 
 An invalid explicit project directory stops `mo skill doctor --fix` before any cleanup, including in HOME. Invalid host setting types appear as unverified. Other hosts remain visible.
 
@@ -40,30 +39,28 @@ Scripted runs must pass `--yes` explicitly. Install and remove require specifyin
 
 ### Host Skill Config Paths
 
-Skill detail views list each host's skill configuration file path and raw values read on this run (read-only), without guessing runtime effective state or generating toggle plans:
+`mo skill show <NAME>` reports the settings observed on this run for six hosts. The matrix describes the available evidence. Runtime behavior can also depend on permissions, global rules or other copies of the skill.
 
 | Host | Read Fields |
 | --- | --- |
-| Codex | Skill configuration in `config.toml` |
-| Grok, agy, Kimi, MiMo, ZCode | Respective user config files and invocation fields in skill frontmatter |
-| Claude Code | `skillOverrides` in `~/.claude/settings.json` |
+| Codex | `[[skills.config]]` in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) |
+| Grok | `[skills].disabled` in `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) and skill frontmatter |
+| ZCode | Skill settings in `~/.zcode/cli/config.json` |
+| agy, Kimi, MiMo | Invocation fields in `SKILL.md` frontmatter only |
 
-Raw values are not effective runtime results; when global rules, permissions, same-name shadowing, or plugin overrides cannot be ruled out, status is marked "unverified". Exact host paths follow the [built-in agent catalog](../../crates/app/catalog/agents.json) and respect native environment variables such as `CODEX_HOME`.
-
-To change invocation behavior, detail views show the file path and copyable commands: if managed by `chezmoi`, run `mo config edit <path>` followed by single-file `mo config apply <path>`; otherwise use the host's own settings mechanism. `mo` never writes these config files directly.
+For a separate config file managed by chezmoi, run `mo config edit <path>` and review `mo config apply <path> --preview` before applying that file. For an unmanaged file, use the host's settings. `mo` never writes these settings directly.
 
 ### Host Capability Packs
 
-In `mo pack`, you can pick a specific host interactively, or pass `--host <claude|agy|continue|windsurf>` directly. Preview shows the concrete skill directory while the native UI handles installation, auditing, and confirmation.
+In `mo pack`, you can pick a specific host interactively, or pass `--host <agy|continue|windsurf>` directly. Preview shows the concrete skill directory while the native UI handles installation, auditing, and confirmation.
 
 | Host | User-Level Skill Directory |
 | --- | --- |
-| `claude` | Official `~/.claude/skills` |
 | `agy` | `~/.gemini/config/skills` (shared by Antigravity CLI and desktop) |
 | `continue` | `~/.continue/skills` |
 | `windsurf` | `~/.codeium/windsurf/skills` |
 
-Example: `mo pack install mattpocock/skills --host claude --preview`. `install` uses Vercel CLI to copy the whole pack from source. `upgrade` refreshes the pack from the same source, overwriting existing members and adding new ones while preserving local members removed upstream. Vercel stores per-host install records under that host's `.local/state/skills/.skill-lock.json`; skills lacking a recorded source can be adopted via one explicit install.
+Example: `mo pack install mattpocock/skills --host continue --preview`. `install` uses Vercel CLI to copy the whole pack from source. `upgrade` refreshes the pack from the same source, overwriting existing members and adding new ones while preserving local members removed upstream. Vercel stores per-host install records under that host's `.local/state/skills/.skill-lock.json`; skills lacking a recorded source can be adopted via one explicit install.
 
 `uninstall` selects the exact recorded members belonging to that pack. If a same-named shared skill exists, uninstall stops because native cleanup may also touch the shared copy. Because the native tool can retain provenance entries even after private files are removed, listings also cross-check actual files and directory creation timestamps; if a same-named directory was recreated after the lockfile updated, run an explicit pack install first to establish provenance before refreshing or uninstalling.
 
@@ -71,9 +68,11 @@ Hosted refresh must account for every previously verified member, even when the 
 
 ## Plugins
 
-Plugins are keyed by `manager + native id + scope`. `claude plugin` targets the official `~/.claude` directory with an explicit `user`, `project`, or `local` `--layer`. `project` and `local` are offered only when the working directory is an actual repository; requesting `project` layer from `$HOME` fails immediately. Marketplace paths are registered inside `~/.claude/plugins/marketplaces/`.
+`mo plugin ls` and `mo market ls` query Codex directly. Omitting `--host` preserves the host column in scripted lists. Direct plugin and marketplace writes require `--host codex`.
 
-`mo plugin ls` and `mo market ls` prompt for a host in an interactive terminal and combine Claude Code and Codex by default in scripts. Limit the query with `--host claude` or `--host codex`. Read local records first and use native queries when needed. Missing or conflicting state stays unverified. Claude project and local layers match worktree identity. Before launch, verify the selected marketplace origin and location, even when only the repository changed. Codex requires one local marketplace for a plugin write. A partial query keeps its diagnostics.
+Use `--scope DIR` to choose a Codex home for both queries and writes. The default is `$CODEX_HOME` or `~/.codex`. The plugin list includes installed plugins and available candidates. Incomplete marketplace queries, duplicate plugin IDs and configuration-only records produce read-only details. When the cache is the only version evidence, a single directory identifies the candidate. Multiple directories yield `version: null` and the common cache path in JSON.
+
+Use `mo plugin show NAME@MARKET --json` to inspect a plugin. To preview a write, run `mo plugin install NAME@MARKET --host codex --preview` or `mo plugin uninstall NAME@MARKET --host codex --preview`. The marketplace and plugin must each resolve uniquely. The selected Codex home, market root and source must still match at launch. Partial queries keep their diagnostics.
 
 `mo plugin` manages plugins. `mo market` adds, refreshes and removes marketplaces. Adding the same name can replace a source. Removal can also uninstall plugins, so the preview lists known installations. Codex refresh applies to Git marketplaces.
 
@@ -81,9 +80,7 @@ Post-install hints appear only when the next step is genuinely applicable (for e
 
 ## Read-Only Inspection
 
-`mo skill show` and `mo plugin show` display read-only host status and provenance (see [Skill and Plugin Inspection](interaction.md#skill-and-plugin-inspection)). Skill detail shows 6 shared-discovery hosts (Codex, Grok, agy, Kimi, MiMo, ZCode) together with native config paths, copyable `mo config edit` / `mo config apply --preview` guidance, official `~/.claude` `skillOverrides`, and symlink checks. `mo skill ls` includes the `Mode` column (`auto` / `manual`) and supports `--mode auto|manual` filtering.
-
-Raw `skillOverrides` distinguishes unset, `on`, `name-only`, `user-invocable-only`, and `off` without computing effective results. Inspecting Claude details reads only `~/.claude` settings, plugins, and skill locations without following links to enumerate shared skill directories. See [Claude skill visibility settings](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings).
+See [Skill and Plugin Inspection](interaction.md#skill-and-plugin-inspection) for host settings and provenance. `mo skill ls` shows invocation mode and supports `--mode auto|manual`.
 
 Codex does not merge same-named skills and may list duplicates simultaneously; Grok deduplicates by directory precedence. Read-only status reports provenance rather than making a product guarantee about which directory a host will load.
 
@@ -95,4 +92,4 @@ Codex does not merge same-named skills and may list duplicates simultaneously; G
 - Never directly rewrite native configs or copy plugin payloads.
 - Available verbs, member granularity, and config fields follow the active native command version.
 
-[Product Spec](native-first-rebuild.md) · [Interaction & CLI](interaction.md) · [Claude Code Instances](claude-code-instances.md) · [Native Tools Reference](../development/native-tools.md)
+[Product Spec](native-first-rebuild.md) · [Interaction & CLI](interaction.md) · [Native Tools Reference](../development/native-tools.md)

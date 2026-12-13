@@ -3,8 +3,13 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::sync::atomic::{AtomicU8, Ordering};
 static FMT: AtomicU8 = AtomicU8::new(0);
 const PREVIEW: &str = "Print the native command and scope without executing";
-const LAYER: &str = "Claude plugin scope layer: user, project, or local";
-const CX_SC: &str = "Codex home override (Codex only)";
+#[derive(Clone, Copy)]
+pub(crate) struct Context<'a> {
+    pub(crate) caller: Option<&'a str>,
+    pub(crate) project: Option<&'a str>,
+}
+
+const CX_SC: &str = "Codex home override";
 pub(crate) fn set_output_format(cli: &Cli) {
     let f = cli.format.unwrap_or(OutputFormat::Text) as u8;
     FMT.store([f, 1][usize::from(cli.json)], Ordering::Relaxed);
@@ -155,8 +160,6 @@ pub(crate) enum SkillCommand {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum PackHost {
-    #[value(alias = "claude-code")]
-    Claude,
     #[value(alias = "antigravity-cli")]
     Agy,
     Continue,
@@ -256,7 +259,6 @@ pub(crate) enum AppCommand {
     #[command(visible_alias = "ls")]
     List(TargetArgs),
     Show(TargetArgs),
-    Pin(PreviewTarget),
     #[command(visible_alias = "add")]
     Install(PreviewTarget),
     #[command(visible_alias = "update")]
@@ -272,7 +274,7 @@ pub(crate) enum AppCommand {
 }
 #[derive(Debug, Args)]
 pub(crate) struct NamedSel {
-    #[arg(value_name = "AGENT")]
+    #[arg(value_name = "AGENT", conflicts_with = "id")]
     pub(crate) name: Option<String>,
     #[command(flatten)]
     pub(crate) selector: ObjectArgs,
@@ -286,63 +288,22 @@ pub(crate) enum AgentCommand {
     Upgrade(PreviewTarget),
     #[command(visible_aliases = ["rm", "remove"])]
     Uninstall(PreviewTarget),
-    Pin(PreviewTarget),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum PluginHost {
-    Claude,
     Codex,
 }
+
 #[derive(Debug, Args)]
-pub(crate) struct PluginTarget {
-    #[arg(value_name = "NAME@MARKET")]
-    pub(crate) id: String,
-    #[arg(long, value_enum, value_name = "HOST", default_value_t = PluginHost::Claude)]
-    pub(crate) host: PluginHost,
-    #[arg(long, value_name = "LAYER", default_value = "user", help = LAYER)]
-    pub(crate) layer: String,
+pub(crate) struct PluginScope {
+    #[arg(long, value_enum, value_name = "HOST")]
+    pub(crate) host: Option<PluginHost>,
     #[arg(long, value_name = "DIR", help = CX_SC)]
     pub(crate) scope: Option<String>,
 }
+
 #[derive(Debug, Args)]
-pub(crate) struct PluginWrite {
-    #[command(flatten)]
-    pub(crate) target: PluginTarget,
-    #[arg(long, help = PREVIEW)]
-    pub(crate) preview: bool,
-}
-#[derive(Debug, Args)]
-pub(crate) struct ClaudePluginWrite {
-    #[arg(value_name = "NAME@MARKET")]
-    pub(crate) id: String,
-    #[arg(long, value_name = "LAYER", default_value = "user", help = LAYER)]
-    pub(crate) layer: String,
-    #[arg(long, help = PREVIEW)]
-    pub(crate) preview: bool,
-}
-#[derive(Debug, Subcommand)]
-pub(crate) enum PluginCommand {
-    #[command(visible_alias = "ls")]
-    List {
-        #[arg(long, value_enum, value_name = "HOST")]
-        host: Option<PluginHost>,
-        #[arg(long, value_name = "LAYER", help = LAYER)]
-        layer: Option<String>,
-        #[arg(long, value_name = "DIR", help = CX_SC)]
-        scope: Option<String>,
-    },
-    Show(PluginTarget),
-    #[command(visible_alias = "add")]
-    Install(PluginWrite),
-    #[command(visible_alias = "update")]
-    Upgrade(ClaudePluginWrite),
-    #[command(visible_aliases = ["rm", "remove"])]
-    Uninstall(PluginWrite),
-    Enable(ClaudePluginWrite),
-    Disable(ClaudePluginWrite),
-}
-#[derive(Debug, Args)]
-pub(crate) struct MarketScope {
+pub(crate) struct PluginWriteScope {
     #[arg(long, value_enum, value_name = "HOST")]
     pub(crate) host: PluginHost,
     #[arg(long, value_name = "DIR", help = CX_SC)]
@@ -350,33 +311,53 @@ pub(crate) struct MarketScope {
     #[arg(long, help = PREVIEW)]
     pub(crate) preview: bool,
 }
+
+#[derive(Debug, Args)]
+pub(crate) struct PluginWrite {
+    #[arg(value_name = "NAME@MARKET")]
+    pub(crate) id: String,
+    #[command(flatten)]
+    pub(crate) target: PluginWriteScope,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PluginCommand {
+    #[command(visible_alias = "ls")]
+    List(PluginScope),
+    Show {
+        #[arg(value_name = "NAME@MARKET")]
+        id: String,
+        #[command(flatten)]
+        target: PluginScope,
+    },
+    #[command(visible_alias = "add")]
+    Install(PluginWrite),
+    #[command(visible_aliases = ["rm", "remove"])]
+    Uninstall(PluginWrite),
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum MarketCommand {
     #[command(visible_alias = "ls")]
-    List {
-        #[arg(long, value_enum, value_name = "HOST")]
-        host: Option<PluginHost>,
-        #[arg(long, value_name = "DIR", help = CX_SC)]
-        scope: Option<String>,
-    },
+    List(PluginScope),
     Add {
         #[arg(value_name = "SOURCE")]
         source: String,
         #[command(flatten)]
-        target: MarketScope,
+        target: PluginWriteScope,
     },
     Refresh {
         #[arg(value_name = "MARKETPLACE")]
         name: String,
         #[command(flatten)]
-        target: MarketScope,
+        target: PluginWriteScope,
     },
     #[command(visible_alias = "rm")]
     Remove {
         #[arg(value_name = "MARKETPLACE")]
         name: String,
         #[command(flatten)]
-        target: MarketScope,
+        target: PluginWriteScope,
     },
 }
 #[derive(Debug, Args)]

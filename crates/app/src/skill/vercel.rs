@@ -215,7 +215,12 @@ pub(crate) fn vercel_lock_at(anchor: &Path, path: &Path) -> Res<Lock> {
         "cap.err_vercel_lock_format",
     )?))
 }
-pub(crate) struct Npx(pub(crate) Launch, Identity, pub(crate) Workspace, Identity);
+pub(super) struct Npx {
+    pub(super) launch: Launch,
+    executable: Identity,
+    pub(super) workspace: Workspace,
+    prefix: Identity,
+}
 fn npx_on_path() -> Res<(PathBuf, OsString)> {
     let raw = env::var_os("PATH").unwrap_or_default();
     let keep = |d: &PathBuf| d.is_absolute() && !d.ends_with("node_modules/.bin");
@@ -252,16 +257,22 @@ impl Npx {
         ];
         let mut launch = Launch::with_env(path, env);
         launch.leading = lead.map(str::to_owned).into();
-        Ok(Self(launch, prog, ws, id))
+        Ok(Self {
+            launch,
+            executable: prog,
+            workspace: ws,
+            prefix: id,
+        })
     }
     pub(crate) fn check(&self) -> Res {
         let (sel, path) = npx_on_path()?;
-        let ok = sel == self.0.program && self.0.env.get(&OsString::from("PATH")) == Some(&path);
+        let ok = sel == self.launch.program
+            && self.launch.env.get(&OsString::from("PATH")) == Some(&path);
         ok_or(ok, t("cap.err_npx_path_changed"))?;
-        self.3.check()?;
-        let mut rd = fs::read_dir(&self.3.path).map_err(|e| e.to_string())?;
+        self.prefix.check()?;
+        let mut rd = fs::read_dir(&self.prefix.path).map_err(|e| e.to_string())?;
         ok_or(rd.next().is_none(), t("cap.err_npm_prefix_changed"))?;
-        self.1.check()
+        self.executable.check()
     }
     pub(crate) fn op<'a>(
         &'a self,
@@ -269,7 +280,11 @@ impl Npx {
         args: &'a [String],
         proj: bool,
     ) -> Operation<'a> {
-        Operation::new(a, (&self.0, &self.2.cwd, args), (proj, &["PATH"]))
+        Operation::new(
+            a,
+            (&self.launch, &self.workspace.cwd, args),
+            (proj, &["PATH"]),
+        )
     }
 }
 fn push_native(args: &mut Vec<String>, flag: Option<&str>, vals: &[String], msg: &str) -> Res {
@@ -311,11 +326,7 @@ fn add_native_opts(
     }
     Ok(())
 }
-pub(crate) fn run_native(
-    cmd: &NativePack,
-    pv: bool,
-    (cal, proj): (Option<&str>, Option<&str>),
-) -> Res<Io> {
+pub(crate) fn run_native(cmd: &NativePack, pv: bool, ctx: super::Context<'_>) -> Res<Io> {
     let (inter, mut args, mut miss) = (tty(), Vec::<String>::new(), Vec::new());
     let (target, yes) = match cmd {
         NativePack::Add {
@@ -386,7 +397,7 @@ pub(crate) fn run_native(
     if yes {
         args.push("--yes".into());
     }
-    let cwd = dispatch::cwd(cal, proj)?;
+    let cwd = dispatch::cwd(ctx)?;
     let npx = Npx::open(&cwd.path)?;
     let key = ObjectKey::new("skills", &target, &util::disp(&cwd.path));
     let head = (t("cap.native_op_title"), &key, t("cap.native_op_impact"));

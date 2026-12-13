@@ -2,54 +2,47 @@
 
 # mo 技术架构
 
-本页定义原生工具、共用引擎与入口的职责。迁移顺序和当前状态见 [实施计划](../development/native-first-rebuild-plan.md#实施顺序)。
+本页定义原生工具、共用模块与命令入口的职责。迁移顺序和当前状态见 [实施计划](../development/native-first-rebuild-plan.md#实施顺序)。
 
 ## 原生工具优先
 
-mo 提供统一的对象名称、动作和范围选择。安装、卸载、插件市场、配置与原生状态由实际管理这些对象的工具处理：Homebrew、npm、pnpm、mise、chezmoi、`gh skill`、Vercel Skills CLI、`claude plugin`、Codex 插件命令。适配器按原工具划分，负责读取事实、生成原生 argv 和读回结果。`app`、`agent`、`skill`、`pack`、`plugin`、`market`、`config` 只是对适配器的筛选视图，不要按类别再做一层抽象管理器，也不要为 `app` 和 `agent` 各写一套 mise 调用。
+mo 提供统一的对象名称、动作和范围选择。安装、卸载、插件市场、配置与原生状态由实际管理这些对象的工具处理：Homebrew、npm、pnpm、mise、chezmoi、`gh skill`、Vercel Skills CLI、Codex 插件命令。适配器按原工具划分，负责读取事实、生成原生 argv 和读回结果。`app`、`agent`、`skill`、`pack`、`plugin`、`market`、`config` 只是对适配器的筛选视图，不要按类别再做一层抽象管理器，也不要为 `app` 和 `agent` 各写一套 mise 调用。
 
 mo 不替原生工具做它们本来负责的事：不给只读查询套沙箱，不对程序或目录树做哈希，不在启动前比对 inode 和 ctime，不为原生命令加锁或事务。mise 的配置解析、brew 的锁、chezmoi 的状态库锁都留给原工具。mo 只保留会导致写错目标的写前拒绝（见 [写前拒绝](#写前拒绝)）。
 
-面向用户的动作是薄薄一层：允许不同类别露出不同原动词，对不上一个中文词时露出原动词并加短释义。不必为 Claude 发明一套动词。
+容易混淆的动作保留原生动词，并配一句简短说明。
 
 ```mermaid
 flowchart LR
-  A["CLI 或浏览界面"] --> B["Engine.resolve"]
-  B --> C["适配器：list / verbs / guard"]
-  C --> D["Engine.preview"]
-  D --> E["Engine.handoff：原生命令"]
-  E --> F["Engine.readback：同键读回"]
-  F --> A
+  A["命令或菜单"] --> B["确定对象和动作"]
+  B --> C["预览原生命令与范围"]
+  C --> D["复核目标"]
+  D --> E["交给原生工具"]
+  E --> F["支持读回时核验同一对象"]
 ```
 
 ## 对象身份
 
-用户和脚本指定「这一份对象」的键是 `ObjectKey { manager, id, scope }`。范围可以是全局、项目、配置目录或安装路径；配置和 Claude 插件在这组字段上扩展范围，不另造私有键。
+交互和直达命令共用 `ObjectKey { manager, id, scope }`。选择器只接受适配器提供的别名。共用匹配逻辑保留原生标识里的 `@`。
 
 - Node 可同时出现在 Homebrew 和 mise 中，按管理器、版本和安装路径区分。
-- Claude Code 使用单一 mise 托管二进制（键为 `mise`、`aqua:anthropics/claude-code`、全局）与单一官方 `~/.claude` 配置目录。见 [Claude Code 实例与配置范围](claude-code-instances.md)。
+- `app` 与 `agent` 在 `agent/resolve.rs` 按入口和动作解析目标，精确 ID 优先于别名。只读注册项不能因别名相同而转成可写内置项。
 - Homebrew 的标识含 formula/cask 类型和包名，范围带前缀及安装位置。npm、pnpm 保留完整包名（含 `@scope/name`），范围指向实际 npm prefix 或 pnpm 全局根。
-- 配置的键是 `chezmoi`、相对目标路径和实际 `destDir`。
-- 技能的用户级范围是 `~/.agents/skills`，项目级是仓库的 `.agents/skills`；宿主私有根只用于显式选择宿主的整包操作。插件的范围带宿主配置目录和作用层。
+- 配置键使用 `chezmoi`、相对目标路径和实际 `destDir`。会话分别记录受管类型、磁盘类型和源码路径。详情、动作菜单和执行共用写入条件。
+- 技能的用户级范围是 `~/.agents/skills`，项目级是仓库的 `.agents/skills`；宿主私有根只用于显式选择宿主的整包操作。Codex 插件使用 `NAME@MARKET` 和选中的 Codex 配置根。
 
 只指定名称而某个来源未能核实是否命中时，不以剩下的一行推断唯一。写入只分派给所选适配器一次，不回退到其他管理器。
 
 ## 主线
 
-共用代码分两层：
-
-| 层 | 内容 |
+| 职责 | 实现 |
 | --- | --- |
-| Model | `ObjectKey`、`Item`（键、名称、版本、路径、事实、可用动作）、`Plan`（程序、argv、cwd、环境差异、范围说明）、`Verb`、`Error` |
-| Engine | `resolve`（选择器或歧义失败）、`preview`（语义命令和范围）、`handoff`（唯一一份终端交接）、`readback`（已变化 / 未变化 / 已移除 / 待核验） |
+| 对象识别 | `object::ObjectKey` 保存完整标识，`object::Selector` 按已给出的字段匹配。 |
+| 业务规则 | 各领域定义自己的记录和动作。例如 `config` 检查受管状态，`plugin` 定位选中的 Codex 配置根和市场。 |
+| 原生操作 | `dispatch::Operation` 保存对象、命令、工作目录、环境和影响范围。`run_plan` 先显示预览，再调用适配器的启动前检查。 |
+| 终端与结果 | `terminal::handoff` 运行原生命令。适配器提供读回函数时，`dispatch::readback` 按原键核验结果。 |
 
-适配器声明 `list`、`verbs` 和可选的 `guard`。新增一个动作就是在适配器的 `verbs` 里加一项；浏览、直达、预览、交接和读回都走引擎，不在入口里重写。动作集只由对象和原生能力决定，与从哪个入口进入无关。
-
-| 主线 | 流程 |
-| --- | --- |
-| 查询 | 并发读取各来源 → 合并成跨管理器列表 → 筛选与详情 |
-| 写入 | 选动作和对象 → 适配器生成 `Plan` → 预览 → `guard` → 交出终端 → 同键读回 |
-| 故障 | 显示原生结果和退出状态 → 按需只读重查；不提供重试整段事务 |
+新增动作时，把可用条件写在一处，菜单和直达命令共用。原生参数的生成和结果核验留在适配器。测试两条路径时，核对预期范围、命令与最终状态是否一致。
 
 先完成必要的原生查询，再就地核对所选对象、工作树和路径类型，随后交付一次。读回失败时允许按原键再读一次。纯原生交接仅报告原生结果。
 
@@ -57,13 +50,13 @@ flowchart LR
 
 ## 读取原生事实
 
-只读查询优先直接读取原生工具的稳定元数据文件：Homebrew 的 receipt 和 Cellar/Caskroom 目录、mise 的安装目录与配置文件、npm/pnpm 全局包的 `package.json`、`SKILL.md` 的 frontmatter、Claude 的 `settings.json` 与插件记录、Codex 的配置。不建缓存，每次运行重新读取。各来源用 `std::thread::scope` 并发读取。没有稳定文件可读时才调用原生 CLI 的只读子命令，并优先使用不执行用户模板或插件的参数。各来源的读取位置见 [原生命令参考](../development/native-tools.md)。
+只读查询优先直接读取原生工具的稳定元数据文件：Homebrew 的 receipt 和 Cellar/Caskroom 目录、mise 的安装目录与配置文件、npm/pnpm 全局包的 `package.json`、`SKILL.md` 的 frontmatter、Codex 的配置。不建缓存，每次运行重新读取。各来源用 `std::thread::scope` 并发读取。没有稳定文件可读时才调用原生 CLI 的只读子命令，并优先使用不执行用户模板或插件的参数。各来源的读取位置见 [原生命令参考](../development/native-tools.md)。
 
-JSON 用 `serde_json`、TOML 用 `toml`、frontmatter 用 `serde` 派生结构解析，不手写解析器。某个来源失败时单独报告原因，其他来源的结果照常展示。
+JSON 和 TOML 记录用 `serde` 配合 `serde_json` 和 `toml` 解析。`skill/vercel.rs` 从 `SKILL.md` 文件开头限量读取 frontmatter，提取顶层标量字段。数据不受支持或无法读取时，技能状态可能待核验，其他来源仍可查看。
 
 ## 写前拒绝
 
-预览和启动使用同一份 `Plan`。启动前只重查会导致写错目标的事实：
+预览和启动共用原生命令与范围。启动前只重查以下事实。
 
 - 对象键仍唯一，没有出现第二个匹配。
 - 路径仍在所选范围内，配置目标仍在实际 `destDir` 内。

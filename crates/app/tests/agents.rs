@@ -3,7 +3,7 @@ mod common;
 pub mod property;
 use property::check_prop;
 
-use common::{TestEnv, init_git_repo, install_step6_plugin, stderr, stdout, text};
+use common::{TestEnv, stderr, stdout, text};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt as _, symlink},
@@ -156,81 +156,51 @@ fn ce_e8_agent_show_respects_explicit_manager_and_scope_flags() {
 }
 
 #[test]
-fn claude_entries_never_scan_shared_agents_skills_and_reject_home_git_project_scope() {
-    let env = TestEnv::new("agent-claude-boundaries");
-
-    // Seed `~/.agents/skills/shared-only` (shared skill dir) and official `~/.claude`
+fn agent_show_requires_a_known_target_and_does_not_read_shared_skills() {
+    let env = TestEnv::new("agent-boundaries");
     env.write(
         "home/.agents/skills/shared-only/SKILL.md",
         "---\nname: shared-only\n---\n",
     );
-    env.write("home/.claude/settings.json", r#"{"enabledPlugins":{}}"#);
-
-    // Install fake claude binary inside PATH
-    install_step6_plugin(&env.bin.join("claude"));
-
-    // #4 test gap: chmod 000 ~/.agents/skills proves `mo agent show claude` never opens/enumerates it.
-    let shared_skills = env.home.join(".agents/skills");
-    fs::set_permissions(&shared_skills, fs::Permissions::from_mode(0o000)).unwrap();
-    let show = env.run(&["agent", "show", "claude"]);
-    fs::set_permissions(&shared_skills, fs::Permissions::from_mode(0o700)).unwrap();
-    let show_text = text(&show);
-    assert!(show.status.success(), "{show_text}");
-    assert!(show_text.contains(".claude"), "{show_text}");
-    assert!(
-        !show_text.contains("shared-only"),
-        "Claude entry must never scan ~/.agents/skills:\n{show_text}"
-    );
-    // Custom multi-Claude profiles are rejected
-    let custom = env.run(&["agent", "show", "claude-kimi"]);
-    assert!(
-        !custom.status.success(),
-        "custom Claude profile must be rejected:\n{}",
-        text(&custom)
-    );
-
-    // 2. Even if `$HOME` itself has `.git` metadata, `--layer project` and `local` MUST fail with zero writes!
-    init_git_repo(&env.home);
-    let log = env.home.join(".claude/plugins/native.log");
-    for layer in ["project", "local"] {
-        let out = env.run_in(
-            &env.home,
-            &[
-                "plugin",
-                "install",
-                "demo@fixture",
-                "--host",
-                "claude",
-                "--layer",
-                layer,
-            ],
-        );
-        assert!(
-            !out.status.success(),
-            "$HOME/.git with --plugin-scope {layer} must be rejected:\n{}",
-            text(&out)
-        );
+    let marker = r#"#!/bin/sh
+echo "$*" >> "$HOME/unexpected"
+exit 99
+"#;
+    for exe in ["codex", "mise", "other"] {
+        env.write_exec(&format!("bin/{exe}"), marker);
     }
-    assert!(
-        !log.exists(),
-        "home .git plugin scope refusal must trigger zero writes"
-    );
+    let shared = env.home.join(".agents/skills");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o000)).unwrap();
+    let show = env.run(&["agent", "show", "codex"]);
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(show.status.success(), "{}", text(&show));
+    assert!(stdout(&show).contains("Codex"));
+    assert!(!text(&show).contains("shared-only"));
+    let none = env.run(&["agent", "show", "--json"]);
+    assert_eq!(none.status.code(), Some(2), "{}", text(&none));
+    assert_eq!(none.stdout, b"");
+    for verb in ["show", "upgrade", "uninstall"] {
+        let unknown = env.run(&["agent", verb, "--id", "other"]);
+        assert!(!unknown.status.success(), "{}", text(&unknown));
+        assert!(!stdout(&unknown).contains("Codex"));
+    }
+    assert!(!env.home.join("unexpected").exists());
 }
 
 #[test]
-fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
-    let env = TestEnv::new("agent-claude-uninstalled-shims");
-    env.write("home/.claude/settings.json", r#"{"enabledPlugins":{}}"#);
+fn uninstalled_codex_with_shims_and_config_dir_is_omitted_from_agent_list() {
+    let env = TestEnv::new("agent-codex-uninstalled-shims");
+    env.write("home/.codex/config.toml", "[plugins]");
 
     // Seed mise/shims, cmux-cli-shims, and a regular bin symlink pointing into cmux-cli-shims
-    let mise_shim = env.write_exec("mise/shims/claude", "#!/bin/sh\nexit 0\n");
+    let mise_shim = env.write_exec("mise/shims/codex", "#!/bin/sh\nexit 0\n");
     let cmux_shim = env.write_exec(
-        "cmux/cmux-cli-shims/SESSION-123/claude",
+        "cmux/cmux-cli-shims/SESSION-123/codex",
         "#!/bin/sh\nexit 0\n",
     );
     let link_dir = env.root.join("linked-bin");
     fs::create_dir_all(&link_dir).unwrap();
-    symlink(&cmux_shim, link_dir.join("claude")).unwrap();
+    symlink(&cmux_shim, link_dir.join("codex")).unwrap();
 
     let shim_path = format!(
         "{}:{}:{}:/usr/bin:/bin",
@@ -239,7 +209,7 @@ fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
         link_dir.display(),
     );
 
-    // With only shims + ~/.claude config dir (and no mise/real binary), Claude Code must NOT be listed
+    // With only shims + ~/.codex config dir (and no mise/real binary), Codex must NOT be listed
     let listed = env
         .mo()
         .env("PATH", &shim_path)
@@ -250,12 +220,12 @@ fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
     assert_eq!(
         stdout(&listed).trim(),
         "[]",
-        "uninstalled Claude Code must not appear due to shims or ~/.claude:\n{}",
+        "uninstalled Codex must not appear due to shims or ~/.codex:\n{}",
         stdout(&listed)
     );
 
     // When a real executable exists later in PATH, launcher must skip shims and resolve the real binary
-    let real_bin = env.write_exec("real/bin/claude", "#!/bin/sh\nexit 0\n");
+    let real_bin = env.write_exec("real/bin/codex", "#!/bin/sh\nexit 0\n");
     let full_path = format!("{shim_path}:{}", real_bin.parent().unwrap().display());
     let with_real = env
         .mo()
@@ -266,15 +236,15 @@ fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
     assert!(with_real.status.success(), "{}", text(&with_real));
     let rows: serde_json::Value = serde_json::from_str(&stdout(&with_real)).unwrap();
     let arr = rows.as_array().unwrap();
-    assert_eq!(arr.len(), 1, "expected exactly Claude Code row: {rows}");
-    assert_eq!(arr[0]["Terminal Agent"], "Claude Code");
+    assert_eq!(arr.len(), 1, "expected exactly Codex row: {rows}");
+    assert_eq!(arr[0]["Terminal Agent"], "Codex");
     assert_eq!(
         arr[0]["Source"],
         real_bin.display().to_string(),
         "must resolve real executable instead of shims: {rows}"
     );
 
-    // #15b: plain text `mo agent list` must ALSO omit uninstalled Claude Code (no `no global declaration`).
+    // #15b: plain text `mo agent list` must ALSO omit uninstalled Codex.
     let text_uninstalled = env
         .mo()
         .env("PATH", &shim_path)
@@ -282,8 +252,8 @@ fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
         .output()
         .unwrap();
     assert!(
-        !stdout(&text_uninstalled).contains("no global declaration"),
-        "plain text agent list must match --json and omit uninstalled Claude:\n{}",
+        !stdout(&text_uninstalled).contains("Codex"),
+        "plain text agent list must match --json and omit uninstalled Codex:\n{}",
         text(&text_uninstalled)
     );
 
@@ -307,6 +277,27 @@ fn uninstalled_claude_with_shims_and_config_dir_is_omitted_from_agent_list() {
     assert!(zjson.status.success(), "{}", text(&zjson));
     let zv: serde_json::Value = serde_json::from_str(&stdout(&zjson)).unwrap();
     assert_eq!(zv["executable"], "zcode");
+    for domain in ["agent", "app"] {
+        let scoped = env
+            .mo()
+            .env("PATH", &zpath)
+            .args([
+                domain,
+                "show",
+                "--id",
+                "zcode",
+                "--manager",
+                "mise",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !scoped.status.success() && scoped.stdout.is_empty(),
+            "{}",
+            text(&scoped)
+        );
+    }
 }
 
 #[test]
@@ -591,6 +582,7 @@ fn prop_ambiguous_registration_lists_each_candidate_and_preserves_exact_id() {
             let id = "aqua:openai/codex";
             for args in [
                 vec!["agent", "show", key, "--json"],
+                vec!["app", "show", key, "--json"],
                 vec!["agent", "upgrade", "--id", key, "--preview"],
             ] {
                 let out = env.run(&args);
@@ -616,7 +608,7 @@ fn prop_ambiguous_registration_lists_each_candidate_and_preserves_exact_id() {
 }
 
 #[test]
-fn prop_path_only_agent_and_json_queries_need_no_claude_declaration() {
+fn prop_path_only_agent_and_json_queries_need_no_global_declaration() {
     property::check_prop(
         "launcher-only discovery and machine output",
         1022,
@@ -624,7 +616,11 @@ fn prop_path_only_agent_and_json_queries_need_no_claude_declaration() {
         |r| (r.range(10000), r.bool()),
         |(n, zh)| {
             let env = TestEnv::new("launcher");
-            env.write("home/.claude/settings.json", "{}");
+            env.write("home/.codex/config.toml", "[plugins]");
+            env.write_exec(
+                "xdg/data/mise/installs/http-kimi/1.2.3/bin/kimi",
+                "#!/bin/sh\nexit 88\n",
+            );
             env.write_exec("bin/mise", "#!/bin/sh\necho '[]'\n");
             let dir = format!("custom {n}");
             let launch = env.write_exec(&format!("{dir}/zcode"), "#!/bin/sh\nexit 88\n");
@@ -652,7 +648,7 @@ fn prop_path_only_agent_and_json_queries_need_no_claude_declaration() {
                 let out = run(&args);
                 if !out.status.success()
                     || !stdout(&out).contains("ZCode")
-                    || stdout(&out).contains("Claude Code")
+                    || stdout(&out).contains("Codex")
                 {
                     return Err(text(&out));
                 }
@@ -663,10 +659,7 @@ fn prop_path_only_agent_and_json_queries_need_no_claude_declaration() {
                     vec!["agent", "show", "zcode", "--json"],
                     launch.to_str().unwrap(),
                 ),
-                (
-                    vec!["app", "show", "claude", "--json"],
-                    "aqua:anthropics/claude-code",
-                ),
+                (vec!["app", "show", "kimi", "--json"], "http:kimi"),
                 (
                     vec!["skill", "doctor", "--fix", "--json"],
                     "skill_doctor_fix",
@@ -682,6 +675,148 @@ fn prop_path_only_agent_and_json_queries_need_no_claude_declaration() {
                 if !out.status.success() || !doc.to_string().contains(expected) {
                     return Err(format!("{args:?} {}", text(&out)));
                 }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_targeted_agent_queries_isolate_unrelated_installation_errors() {
+    check_prop(
+        "selected agent inventory",
+        0xA027,
+        8,
+        |r| (r.range(100), r.bool()),
+        |&(patch, registered)| {
+            let env = TestEnv::new("agent-targeted");
+            env.write("xdg/data/mise/installs/http-grok", "not a directory");
+            env.write_exec(
+                "bin/mise",
+                "#!/bin/sh\necho unexpected >> \"$HOME/log\"\nexit 70\n",
+            );
+            let version = format!("1.2.{patch}");
+            let (target, expected) = if registered {
+                env.write(
+                    "xdg/config/mo/agents.json",
+                    r#"{"schema_version":1,"agents":[{"name":"Example","executable":"example"}]}"#,
+                );
+                env.write_exec("bin/example", "#!/bin/sh\nexit 90\n");
+                ("example", "Example")
+            } else {
+                env.write_exec(
+                    &format!("xdg/data/mise/installs/aqua-openai-codex/{version}/bin/codex"),
+                    "#!/bin/sh\nexit 90\n",
+                );
+                ("codex", "Codex")
+            };
+            let list = env.run(&["agent", "list", "--json"]);
+            if !list.status.success()
+                || !stderr(&list).contains("http:grok")
+                || !stdout(&list).contains(expected)
+            {
+                return Err(text(&list));
+            }
+            for domain in ["agent", "app"] {
+                let out = env.run(&[domain, "show", target, "--json"]);
+                let detail: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+                if !out.status.success()
+                    || detail["agent"] != expected
+                    || !out.stderr.is_empty()
+                    || env.home.join("log").exists()
+                {
+                    return Err(format!("{domain} {target} {}", text(&out)));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_app_candidates_round_trip_without_inventing_mise_ownership_or_versions() {
+    check_prop(
+        "agent selection round trip",
+        1071,
+        4,
+        |r| r.range(8000),
+        |n| {
+            let env = TestEnv::new("registration-round-trip");
+            let path_only = format!("tool{n}");
+            env.write_exec(&format!("bin/{path_only}"), "#!/bin/sh\nexit 90\n");
+            env.write_exec(
+                "xdg/data/mise/installs/aqua-openai-codex/1.0.0/bin/codex",
+                "#!/bin/sh\nexit 90\n",
+            );
+            env.write(
+                "xdg/config/mo/agents.json",
+                &serde_json::json!({
+                    "schema_version":1, "agents":[
+                        {"name":"Codex","executable":path_only},
+                        {"name":path_only,"executable":"alternate"},
+                        {"name":"Registered","executable":"mytool","mise_id":"custom"}
+                    ]
+                })
+                .to_string(),
+            );
+            let versions: Vec<_> = ["1.0.0", "2.0.0"]
+                .iter()
+                .map(|v| {
+                    let root = env.root.join(format!("xdg/data/mise/installs/custom/{v}"));
+                    env.write_exec(
+                        &format!("xdg/data/mise/installs/custom/{v}/bin/mytool"),
+                        "#!/bin/sh\nexit 90\n",
+                    );
+                    serde_json::json!({"version":v,"installed":true,"install_path":root})
+                })
+                .collect();
+            env.write_exec(
+                "bin/mise",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+                    serde_json::json!({"custom":versions})
+                ),
+            );
+
+            let ambiguous = env.run(&["app", "show", "codex", "--json"]);
+            let suggestion = format!("mo agent show --id {path_only}");
+            if ambiguous.status.code() != Some(3)
+                || !stderr(&ambiguous).contains(&suggestion)
+                || stderr(&ambiguous).contains(&format!("--manager mise --id {path_only}"))
+            {
+                return Err(text(&ambiguous));
+            }
+            let versioned = env.run(&["app", "show", "codex@1.0.0", "--json"]);
+            let row: serde_json::Value =
+                serde_json::from_slice(&versioned.stdout).map_err(|_| text(&versioned))?;
+            if !versioned.status.success() || row["id"] != "aqua:openai/codex@1.0.0" {
+                return Err(text(&versioned));
+            }
+            let by_name = env.run(&["agent", "show", &path_only, "--json"]);
+            if by_name.status.code() != Some(3) || !stderr(&by_name).contains(&suggestion) {
+                return Err(text(&by_name));
+            }
+            let retry = env.run(&["agent", "show", "--id", &path_only, "--json"]);
+            let doc: serde_json::Value =
+                serde_json::from_slice(&retry.stdout).map_err(|_| text(&retry))?;
+            if !retry.status.success() || doc["executable"] != path_only || !doc["id"].is_null() {
+                return Err(text(&retry));
+            }
+            for token in [format!("{path_only}@99"), "custom@9.0.0".into()] {
+                let out = env.run(&["app", "show", "--id", &token, "--json"]);
+                if out.status.success() || !out.stdout.is_empty() {
+                    return Err(text(&out));
+                }
+            }
+            let out = env.run(&["app", "show", "--id", "custom@2.0.0", "--json"]);
+            let doc: serde_json::Value =
+                serde_json::from_slice(&out.stdout).map_err(|_| text(&out))?;
+            if !out.status.success()
+                || doc["version"] != "2.0.0"
+                || doc["installs"].as_array().map(Vec::len) != Some(1)
+            {
+                return Err(text(&out));
             }
             Ok(())
         },

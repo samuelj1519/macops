@@ -16,7 +16,7 @@
 - **Pre-write guard**: Before handing off any write command, `mo` re-verifies that the object key is still unique, the target path remains within the resolved scope/`destDir`, and the target type has not changed (e.g., file replaced by directory).
 - **No flag injection**: User-supplied targets and identifiers are passed in fixed positional slots or after `--`, preventing native tools from interpreting user input as CLI flags.
 - **Safe config persistence**: `mo lang set` refuses to write through symlinks when updating `macops/config.toml` and writes via an atomic temporary file swap.
-- **Strict directory isolation**: Claude Code profiles never scan `~/.agents/skills`; `mo` does not read `~/.cursor` and does not read or write the legacy `~/.local/state/macops` directory.
+- **Strict directory isolation**. Host pack operations target a single private root. `mo` does not read `~/.cursor` or access legacy state under `~/.local/state/macops`.
 - **Terminal escape sanitization**: Untrusted metadata strings rendered in the inline terminal UI pass through a single sanitizer that neutralizes control characters, ANSI/OSC escape sequences, and bidirectional override characters.
 - **No unsafe Rust**: The workspace sets `unsafe_code = "forbid"` in `Cargo.toml`.
 

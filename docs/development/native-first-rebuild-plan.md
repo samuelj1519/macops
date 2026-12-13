@@ -14,13 +14,13 @@ The package version remains **v0.1.0**. For the current revision verify object s
 | Build and binary size | `[profile.release]` uses `opt-level = "z"`, `lto`, `strip`, `panic = "abort"`; release binary ~**1.20 MB** | 66.4% smaller (was 3.74 MB) |
 | Read-only performance | Direct reads for Homebrew / npm / pnpm / mise / skill locks and first-4KB frontmatter + `std::thread::scope` concurrency; pure-Rust `worktree()` with no `git` subprocess | Homebrew / npm listing reduced to 0 subprocesses, millisecond response |
 | Runtime i18n | `crates/app/src/i18n.rs` + embedded `crates/app/locales/{en,zh-CN}.toml`; English default, resolved in order `--lang` > `MO_LANG` > `~/.config/macops/config.toml` (configurable via `mo lang <en|zh>`) > English default | Lightweight bilingual runtime with zero extra external dependencies and bilingual doc mirrors |
-| Tests and formal checks | Local checks at the phase baseline included property tests, 3 exhaustive models and 13 negative controls. Mutation results apply only to the tested changes. | Added regression checks for A26, CE-A1..F3, localization, doctor and 10 missed mutations |
+| Tests and formal checks | Local checks at the phase baseline included property tests, 3 exhaustive models and 13 negative controls. Mutation results apply only to the tested changes. | Added regression checks for CE-A1..F3, localization, doctor and 10 missed mutations |
 | Independent review | Independent review session exercised `./target/release/macops`, closed residual `CE-E1` env-passthrough issues, and ran PTY smoke checks | All 12 P1 counterexamples and 3 UI discrepancies resolved |
 
 Items remaining for host acceptance and external release workflows:
 
 - Trigger remote CI and GitHub Release publishing on demand.
-- Run `just native` and same-starting-state cross-tool host comparisons (`chezmoi` / `mise` / `brew` / `claude` / `codex` / PTY).
+- Run `just native` and same-starting-state cross-tool host comparisons (`chezmoi` / `mise` / `brew` / `codex` / PTY).
 
 Known limitations (still in effect):
 
@@ -36,9 +36,9 @@ The following 7 decisions are approved and enforced as current rules:
 
 1. **Dependencies**: Use `serde`, `serde_json`, `toml`, `unicode-width`, and `unicode-segmentation`; remove `ratatui` completely and use a `crossterm` inline renderer handling `Event::Resize`; no tokio—use `std::thread::scope` for concurrency.
 2. **Defense-shell slimming**: Remove `sandbox-exec` around read-only queries, `/usr/bin/openssl` hashing, full-field inode/ctime pre-launch comparisons, and all `MO_*` production test hooks; read-only queries read native metadata directly with zero cache, and pre-launch checks verify only key uniqueness, path containment, and unchanged target type.
-3. **All write-safety red lines preserved**: Single-file `chezmoi apply`, unique object keys, no flag injection, pre-write preview with native TTY handoff, no default `--no-tty` / `--yes` / `--force`, no access to `~/.local/state/macops`, Claude never scans `~/.agents`, never read `~/.cursor`, separate `unuse` and `uninstall`, and unified exit codes.
+3. **All write-safety red lines preserved**: Single-file `chezmoi apply`, unique object keys, no flag injection, pre-write preview with native TTY handoff, no default `--no-tty` / `--yes` / `--force`, no access to `~/.local/state/macops`, never read `~/.cursor`, separate `unuse` and `uninstall`, and unified exit codes.
 4. **Narrowed scope**: `skill/invocation.rs` remains a read-only host config path and matrix view folded directly into `mo skill show` (editing goes through `mo config edit` + single-file `apply`); see [Skills and Plugins](../design/skills-and-plugins.md). `recommend` is removed from the CLI and handled by the [dedicated mo Skill](../../skills/mo/SKILL.md).
-5. **Interface and interaction**: Flat seven-domain CLI (`app`, `agent`, `skill`, `pack`, `plugin`, `market`, `config`) plus `lang [en|zh]` with short verb aliases (`ls`/`add`/`update`/`rm`); single official `~/.claude` scope; `/` fuzzy matching; main menu loop (Esc returns from sub-entries, `q` exits at root); action dock with "preview is focus"; pack members hoist common root above aligned columns; verified successful writes auto-return to browse; `--json` and `--format tsv`; non-empty `NO_COLOR` respected.
+5. **Interface and interaction**: Flat seven-domain CLI (`app`, `agent`, `skill`, `pack`, `plugin`, `market`, `config`) plus `lang [en|zh]` with short verb aliases (`ls`/`add`/`update`/`rm`); `/` fuzzy matching; main menu loop (Esc returns from sub-entries, `q` exits at root); action dock with "preview is focus"; pack members hoist common root above aligned columns; verified successful writes auto-return to browse; `--json` and `--format tsv`; non-empty `NO_COLOR` respected.
 6. **Runtime i18n and bilingual docs**: `crates/app/build.rs` compiles `crates/app/locales/{en,zh-CN}.toml` into a sorted table for `crates/app/src/i18n.rs` with English as default and `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, and `mo lang <en|zh>`, guarded by `crates/app/tests/unit/i18n.rs` for key and placeholder parity. Documentation defaults to English under `docs/` with one-to-one Simplified Chinese mirrors under `docs/zh-CN/`.
 7. **Regression checks**. TLA+ models are frozen (see [Model Freeze and Drift Lessons](invariants-and-proofs.md#model-freeze-and-drift-lessons)); every defect and safety red line is protected by real property or contract tests (see [Defect and Property-Test Mapping](invariants-and-proofs.md#defect-and-property-test-mapping)).
 
@@ -47,7 +47,7 @@ The following 7 decisions are approved and enforced as current rules:
 | Phase | Scope | Status |
 | --- | --- | --- |
 | Phase 0 Docs & build convergence | Remove `ratatui`, adopt `serde`/`toml`, configure `[profile.release]` | Done |
-| Phase 1 Bleeding-stop fixes & real property tests | Fix all 12 P1s, CE-F1..F7, and 3 UI mismatches; restore `A26`; upgrade `ddmin` shrinker and eliminate 10 escaping mutations and tautological proofs | Done |
+| Phase 1 Bleeding-stop fixes & real property tests | Fix all 12 P1s, CE-F1..F7, and 3 UI mismatches; upgrade `ddmin` shrinker and eliminate 10 escaping mutations and tautological proofs | Done |
 | Phase 2 Dependency & parser slimming | Delete `json.rs`, `guide.rs`, `recommend.rs`, and hand-rolled parsers; migrate entire workspace to `serde_json` / `toml` | Done |
 | Phase 3 Shared engine & direct-read speedup | Extract `util` / `object` / `dispatch` / `terminal`, remove defense shell and `MO_*` hooks, cut production code > 53%, switch reads to direct file access + concurrency | Done |
 | Phase 4 UI redesign & independent review | Ship zero-`ratatui` TUI, shortcuts, action dock, matrices, pack column alignment, runtime i18n, and bilingual doc mirrors; pass independent review and full offline gates | Done |

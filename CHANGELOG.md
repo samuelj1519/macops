@@ -9,25 +9,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Seven-domain flat CLI & short aliases**: Simplified the command tree to `app`, `agent`, `skill`, `pack`, `plugin`, `market`, `config`, and `lang [en|zh] [--preview]`, with `ls` / `add` / `update` / `rm` aliases, hidden `--caller-dir`, and `--manager skills` default on `mo pack catalog`.
-- **Unified plugin & marketplace model**: Replaced `--manager claude-plugin|codex-plugin` and `--plugin-scope` with `--host claude|codex` and `--layer user|project|local`; `mo plugin ls` and `mo market ls` now aggregate Claude Code (`~/.claude`) and Codex (`~/.codex`) concurrently by default.
-- **Single official Claude Code scope**: Removed multi-custom-Claude profile discovery and drift comparison (`~/.claude-*`, `--profile`); `mo` manages only official `~/.claude` and rejects custom `.claude-*` scopes before dispatch.
-- **Modular layout & health checks**: Reorganized skill and plugin code under `crates/app/src/skill/` and `crates/app/src/plugin/` (keeping every production file ≤ 600 lines), added `tools/check_health.py` and `.devnorm/config.json` `healthCmds`, and added a reverse-reachability guard in `tests/unit/i18n.rs`.
+- Plugin and marketplace commands use Codex. Queries default to the active Codex home. Direct writes require `--host codex` so an older command cannot silently write to a different host.
+- Agent and app commands share target resolution. Terminal details include launchers and verified installation paths. User registrations remain read-only.
+- Health checks enforce module boundaries, workspace lints and locale consistency. Source length and documentation size no longer determine acceptance.
 
 ### Added
 
-- **`mo skill doctor [--fix] [--preview]`**: Scans `~/.claude/skills`, `~/.agents/skills`, and project roots for dangling symlinks, queries `chezmoi managed --include=symlinks,files` to skip managed symlinks, and fails closed when `chezmoi` verification errors.
+- **`mo skill doctor [--fix] [--preview]`**: Scans user and project `.agents/skills` roots for dangling symlinks, queries `chezmoi managed --include=symlinks,files` to skip managed symlinks, and fails closed when `chezmoi` verification errors.
 - **Skill invocation mode & `--all-agents`**: Added `Mode` (`auto` / `manual`) column and `--mode auto|manual` filter to `mo skill ls`; added `--all-agents` (`--agent '*'`) to `mo skill uninstall` / `mo pack uninstall`.
 - **Direct Codex `[plugins.*]` reads**: Reads `$CODEX_HOME/config.toml` `[plugins.*]` and plugin cache versions directly alongside local Codex marketplaces.
 
 ### Fixed
 
 - Fail closed with a non-zero exit code when `mo skill uninstall` / `mo pack uninstall` readback shows a skill is still present.
-- Decoupled read-only official `~/.claude` plugin and marketplace JSON queries from `mise` template checks.
+- Keep configuration-only plugins read-only and avoid guessing a version from multiple cache directories.
+- Keep pack selection cancellation, local-source previews and actual update arguments consistent. Reject re-adding or forgetting unmanaged configuration directories.
 - Silenced `gh-skill` stderr noise in repositories without `.agents/skills`, aligned `agy` and `MiMo` frontmatter invocation detection, reported exact missing `--agent <HOST>` flags on `mo pack native remove`, and fixed `--lang zh --help` subcommand localization.
 
 ### Removed
 
-- Retired `mo cap`, `mo agent plugin`, `mo agent marketplace`, `mo skill configure`, `mo pack configure`, `mo pack doctor`, `mo tldr`, `mo lang show|set`, `--profile`, `--plugin-scope`, and `--manager claude-plugin|codex-plugin`.
+- Retired `mo cap`, `mo agent plugin`, `mo agent marketplace`, `mo skill configure`, `mo pack configure`, `mo pack doctor`, `mo tldr`, `mo lang show|set`, `--profile`, `--plugin-scope`, and the legacy plugin manager flags.
+- Removed Claude Code integration, including dedicated version pinning, skill locations, plugin layers and marketplace commands.
 
 ## [0.1.0]
 

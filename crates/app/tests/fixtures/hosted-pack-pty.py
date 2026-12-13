@@ -1,5 +1,6 @@
 import errno
 import fcntl
+import json
 import os
 import pty
 import select
@@ -27,8 +28,17 @@ if "LLVM_PROFILE_FILE" in os.environ:
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 140, 0, 0))
 saved = termios.tcgetattr(slave)
+shared = scenario in ("skills", "gh-skill", "local")
+if scenario == "escape":
+    args = ["pack"]
+elif scenario in ("cancel", "manage"):
+    args = ["--lang", "zh", "pack"]
+else:
+    manager = "skills" if scenario in ("local", "incomplete") else scenario
+    args = ["pack", "list", "--manager", manager]
+
 process = subprocess.Popen(
-    [program, "--lang", "zh", "pack"],
+    [program, *args],
     stdin=slave,
     stdout=slave,
     stderr=slave,
@@ -50,31 +60,56 @@ def read_until(label, offset):
 
 try:
     consumed = 0
-    steps = [
-        ("╭─ 能力包", b"2\r"),
-        ("╭─ 选择技能包宿主", b"1\r"),
-    ]
-    if scenario == "cancel":
-        steps.extend([
-            ("╭─ Claude Code", b"1\r"),
-            ("能力包来源", b"owner/pack\r"),
-            ("Native fixture confirmation [y/N]", b"n\r"),
-        ])
+    if scenario == "escape":
+        steps = [("Specific host", b"\x1b")]
+    elif scenario in ("invalid", "incomplete"):
+        steps = []
+    elif shared:
+        source = "/tmp/pack" if scenario == "local" else "owner/pack"
+        steps = [
+            (source, b"\r"),
+            ("View members", b"\x1b"),
+            (source, b"\x1b"),
+        ]
     else:
-        assert scenario == "manage"
+        steps = [
+            ("╭─ 能力包", b"2\r"),
+            ("╭─ 选择技能包宿主", b"2\r"),
+        ]
+        if scenario == "cancel":
+            steps.extend([
+                ("╭─ Continue", b"1\r"),
+                ("能力包来源", b"owner/pack\r"),
+                ("Native fixture confirmation [y/N]", b"n\r"),
+            ])
+        else:
+            assert scenario == "manage"
+            steps.extend([
+                ("╭─ Continue", b"1\r"),
+                ("╭─ 能力包 · owner/pack", b"1\r"),
+                ("╭─ Continue", b"1\r"),
+                ("╭─ 能力包 · owner/pack", b"2\r"),
+            ])
         steps.extend([
-            ("╭─ Claude Code", b"1\r"),
-            ("╭─ 能力包 · owner/pack", b"1\r"),
-            ("╭─ Claude Code", b"1\r"),
-            ("╭─ 能力包 · owner/pack", b"2\r"),
+            ("╭─ Continue", b"\x1b"),
         ])
-    steps.extend([
-        ("╭─ Claude Code", b"\x1b"),
-    ])
     for text, answer in steps:
         consumed = read_until(text, consumed)
-        if text.startswith("╭─ "):
+        if shared or scenario == "escape" or text.startswith("╭─ "):
             consumed = read_until("\r\n╰ ", consumed)
+        if text == "View members":
+            frame = transcript[:consumed]
+            assert b"Upgrade pack" in frame, frame
+            assert b"Agent invocation matrix" in frame, frame
+            if scenario == "gh-skill":
+                assert b"Uninstall pack" not in frame, frame
+                assert b"gh skill update demo --dir" in frame, frame
+            else:
+                assert b"Uninstall pack" in frame, frame
+                lock = json.loads((home / ".agents/.skill-lock.json").read_text())
+                raw_source = lock["skills"]["demo"]["source"]
+                cmd = f"npx skills update --global --source {raw_source}"
+                assert cmd.encode() in frame, frame
         os.write(master, answer)
 
     while process.poll() is None:
@@ -87,7 +122,15 @@ try:
             except OSError as error:
                 if error.errno != errno.EIO:
                     raise
-    assert process.wait(timeout=1) == 0, transcript.decode(errors="replace")
+    expected = 1 if scenario == "invalid" else 0
+    assert process.wait(timeout=1) == expected, transcript.decode(errors="replace")
+    while select.select([master], [], [], 0)[0]:
+        transcript.extend(os.read(master, 65536))
+    if scenario == "invalid":
+        assert b"Manager must be skills or gh-skill" in transcript, transcript
+    if scenario == "incomplete":
+        lines = transcript.decode(errors="replace").replace("▍ ", "")
+        assert "Vercel skills lock format could not be verified" in " ".join(lines.split()), lines
     assert termios.tcgetattr(slave) == saved
 finally:
     if process.poll() is None:

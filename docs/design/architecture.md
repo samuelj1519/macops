@@ -2,54 +2,47 @@ English | [简体中文](../zh-CN/design/architecture.md)
 
 # mo Architecture
 
-This document defines the responsibilities of native tools, the shared engine, and user-facing entries. See the [Implementation Plan](../development/native-first-rebuild-plan.md) for migration order and current baseline.
+This document defines the responsibilities of native tools, shared modules and user-facing commands. See the [Implementation Plan](../development/native-first-rebuild-plan.md) for migration order and current baseline.
 
 ## Native-First Principle
 
-`mo` provides uniform object naming, action discovery, and scope selection. Installation, removal, plugin marketplaces, configuration, and persistent state belong to the native tools that actually own those objects: Homebrew, npm, pnpm, mise, `chezmoi`, `gh skill`, Vercel Skills CLI, `claude plugin`, and Codex plugin commands. Adapters are partitioned by native tool and are responsible for reading facts, generating native `argv`, and reading results back. `app`, `agent`, `skill`, `pack`, `plugin`, `market`, and `config` are filtered views over those adapters — never add an intermediate category manager layer or duplicate mise invocations separately for `app` and `agent`.
+`mo` provides uniform object naming, action discovery, and scope selection. Installation, removal, plugin marketplaces, configuration, and persistent state belong to the native tools that actually own those objects: Homebrew, npm, pnpm, mise, `chezmoi`, `gh skill`, Vercel Skills CLI, and Codex plugin commands. Adapters are partitioned by native tool and are responsible for reading facts, generating native `argv`, and reading results back. `app`, `agent`, `skill`, `pack`, `plugin`, `market`, and `config` are filtered views over those adapters — never add an intermediate category manager layer or duplicate mise invocations separately for `app` and `agent`.
 
 `mo` does not duplicate responsibilities native tools already own: no sandboxing around read-only queries, no hashing of binaries or directory trees, no pre-launch inode/ctime diffing, and no locks or transactions around native commands. mise config resolution, Homebrew locks, and `chezmoi` state DB locks remain with the native tools. `mo` enforces only the pre-write refusals needed to prevent acting on the wrong target (see [Pre-Write Refusal](#pre-write-refusal)).
 
-User-facing actions stay thin: different domains may expose native verbs directly with a short gloss when no single translated word fits. Do not invent synthetic verb sets for tools like Claude.
+Expose the native verb with a short gloss when users need to tell similar actions apart.
 
 ```mermaid
 flowchart LR
-  A["CLI or Browse UI"] --> B["Engine.resolve"]
-  B --> C["Adapter: list / verbs / guard"]
-  C --> D["Engine.preview"]
-  D --> E["Engine.handoff: native command"]
-  E --> F["Engine.readback: same-key query"]
-  F --> A
+  A["Command or menu"] --> B["Resolve object and action"]
+  B --> C["Preview native command and scope"]
+  C --> D["Recheck target"]
+  D --> E["Hand off to native tool"]
+  E --> F["Read back the same object when supported"]
 ```
 
 ## Object Identity
 
-Both interactive users and scripts identify a concrete item with `ObjectKey { manager, id, scope }`. `scope` may be global, project, a config directory, or an install path; configuration and Claude plugins extend these fields rather than inventing private per-entry keys.
+Interactive and direct commands identify an object with `ObjectKey { manager, id, scope }`. A selector only accepts aliases supplied by its adapter. The shared matcher treats `@` as part of the native ID.
 
 - Node may appear in both Homebrew and mise simultaneously, distinguished by manager, version, and install path.
-- Claude Code uses the single mise-managed binary (`mise`, `aqua:anthropics/claude-code`, global) and the single official `~/.claude` configuration directory (see [Claude Code Scope](claude-code-instances.md)).
+- `app` and `agent` resolve exact IDs before aliases in `agent/resolve.rs`. Resolution takes the requested action and entry point. A read-only registration cannot become a writable built-in by alias.
 - Homebrew IDs include formula/cask kind and package name, with prefix and install location in scope. npm and pnpm preserve full package names (including `@scope/name`) with the active npm prefix or pnpm global root in scope.
-- Configuration keys use `chezmoi`, the relative target path, and the active `destDir`.
-- User-level skills use `~/.agents/skills`, project-level skills use the repository's `.agents/skills`, and host-private roots are used only for explicit host pack operations. Plugin scopes carry host config directory and plugin layer.
+- Configuration keys use `chezmoi`, the relative target path and the active `destDir`. A session observes the managed kind, on-disk type and source path. Details, the action menu and execution share the same write checks.
+- User-level skills use `~/.agents/skills`, project-level skills use the repository's `.agents/skills`, and host-private roots are used only for explicit host pack operations. Codex plugin keys use `NAME@MARKET` and the selected Codex home.
 
 When a user specifies only a name and one source fails to verify whether it matched, `mo` does not assume the remaining row is unique. Writes dispatch once to the chosen adapter and never fall back to another manager.
 
 ## Core Pipeline
 
-Shared code is split into two layers:
-
-| Layer | Contents |
+| Responsibility | Implementation |
 | --- | --- |
-| Model | `ObjectKey`, `Item` (key, name, version, path, facts, available actions), `Plan` (program, argv, cwd, env deltas, scope description), `Verb`, `Error` |
-| Engine | `resolve` (picker or ambiguity failure), `preview` (semantic command and scope), `handoff` (single terminal handoff implementation), `readback` (changed / unchanged / removed / unverified) |
+| Identification | `object::ObjectKey` holds the full identity. `object::Selector` matches the supplied fields. |
+| Business rules | Each domain owns its records and actions. For instance, `config` checks managed membership and `plugin` resolves the selected Codex home and marketplace. |
+| Native operation | `dispatch::Operation` holds the object, command, working directory, environment and impact. `run_plan` previews them and calls the adapter's final check before launch. |
+| Terminal and result | `terminal::handoff` runs the native command. `dispatch::readback` checks the same key when the adapter supplies a readback function. |
 
-Adapters declare `list`, `verbs`, and an optional `guard`. Adding an action means adding an entry to an adapter's `verbs`; browsing, direct CLI execution, preview, handoff, and readback all flow through the engine rather than being re-implemented per entry. Available actions depend solely on the object and native capabilities, regardless of entry point.
-
-| Flow | Steps |
-| --- | --- |
-| Query | Read sources concurrently -> merge into cross-manager list -> filter & detail |
-| Write | Select action and object -> adapter builds `Plan` -> preview -> `guard` -> terminal handoff -> same-key readback |
-| Failure | Show native output and exit status -> re-query read-only as needed; no "retry whole transaction" |
+When adding an action, define its eligibility once and use it for both the menu and the direct command. Keep native argument construction and effect checks in the adapter. Exercise both paths against the same expected scope, command and final state.
 
 Finish native discovery before the final local checks. Revalidate the selected object, worktree and path types, then hand off once. A failed readback permits one more read of the same key. Native handoff without readback reports only the native outcome.
 
@@ -57,13 +50,13 @@ Multi-step cross-tool workflows are executed step by step by the user. `mo` expo
 
 ## Reading Native Facts
 
-Read-only queries read stable native metadata files directly wherever possible: Homebrew receipts and Cellar/Caskroom directories, mise install directories and config files, npm/pnpm global `package.json` files, `SKILL.md` frontmatter, Claude `settings.json` and plugin records, and Codex config files. No cross-run cache is kept; each run reads fresh state using `std::thread::scope` concurrency. Only when no stable metadata file exists does `mo` invoke a read-only native CLI subcommand, preferring flags that avoid executing user templates or plugins. Exact metadata paths are documented in [Native Tools Reference](../development/native-tools.md).
+Read-only queries read stable native metadata files directly wherever possible: Homebrew receipts and Cellar/Caskroom directories, mise install directories and config files, npm/pnpm global `package.json` files, `SKILL.md` frontmatter, and Codex config files. No cross-run cache is kept; each run reads fresh state using `std::thread::scope` concurrency. Only when no stable metadata file exists does `mo` invoke a read-only native CLI subcommand, preferring flags that avoid executing user templates or plugins. Exact metadata paths are documented in [Native Tools Reference](../development/native-tools.md).
 
-Parsing uses `serde_json` for JSON, `toml` for TOML, and `serde`-derived structs for frontmatter — no hand-rolled parsers. If one source fails, its reason is reported independently while other sources render normally.
+JSON and TOML records use `serde` with `serde_json` and `toml`. For `SKILL.md`, `skill/vercel.rs` extracts top-level scalar fields from a bounded prefix. Unsupported or unreadable data can leave a skill's status unverified. Other sources remain visible.
 
 ## Pre-Write Refusal
 
-Preview and execution share the exact same `Plan`. Immediately before launch, `mo` re-checks only facts that could cause acting on the wrong target:
+Preview and execution use the same native command and scope. Immediately before launch, `mo` checks the following facts.
 
 - The object key is still unique (no second match appeared).
 - The path remains within the chosen scope, and config targets remain inside the active `destDir`.

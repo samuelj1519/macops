@@ -4,10 +4,11 @@ use crate::cli::{self, ConfigCommand};
 use crate::dispatch::Operation;
 use crate::i18n::{t, tf1};
 use crate::native_app::execution::Launch;
+use crate::terminal::operation::stop_code;
 use crate::terminal::picker::{self, ActionItem, Flow};
 use crate::terminal::presentation::{PanelLine as Pl, tty};
 use crate::terminal::{self, operation};
-use crate::{app, util};
+use crate::util;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::process::{Command, ExitCode, Stdio};
@@ -64,28 +65,6 @@ pub(crate) fn run(command: Option<&ConfigCommand>) -> io::Result<ExitCode> {
         Some(ConfigCommand::Forget(w)) => (Verb::Forget, w.preview, w.path.as_deref()),
     };
     direct(verb, prev, path, ui)
-}
-pub(crate) fn open_range_settings(path: &Path) -> io::Result<ExitCode> {
-    let (raw, ui) = (util::disp(path), tty());
-    let ok = |e: &Entry| e.managed_file();
-    let msg = |m: String| {
-        if ui {
-            picker::message(&raw, &[m]).map(|()| ExitCode::FAILURE)
-        } else {
-            app::stop(&m)
-        }
-    };
-    match Session::open().and_then(|s| Ok((s.open_path(&raw)?, s))) {
-        Ok((mut es, _)) if es.len() == 1 && ok(&es[0]) && ui => {
-            focus(&es.remove(0)).map(|_| ExitCode::SUCCESS)
-        }
-        Ok((mut es, s)) if es.len() == 1 && ok(&es[0]) => {
-            perform(&s, Verb::Show, &es.remove(0), false)
-        }
-        Err(e) if !ui => adapt(&e),
-        Err(e) => msg(chezmoi::error_reason(&e)),
-        Ok(_) => msg(t("config.err.not_managed").into()),
-    }
 }
 fn browse() -> io::Result<ExitCode> {
     let (mut err, hdr) = (false, [t("config.col.home_path"), t("config.col.diff")]);
@@ -208,7 +187,7 @@ fn view_entry(e: &Entry, diff: bool) -> io::Result<()> {
         Err(err) => return picker::message(title, &[chezmoi::error_reason(&err)]),
     };
     let dir = crate::mise::unique_dir("macops-config-diff")
-        .map_err(|x| io::Error::other(crate::mise::claude::reason(&x)))?;
+        .map_err(|x| io::Error::other(crate::mise::reason(&x)))?;
     let res = (|| -> io::Result<()> {
         let mut opt = fs::OpenOptions::new();
         opt.write(true).create_new(true).mode(0o600);
@@ -238,7 +217,7 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
         } else {
             tf1("config.err.no_target", "verb", verb.info().0)
         };
-        return app::stop_code(if verb == Verb::Apply { 4 } else { 2 }, &msg);
+        return stop_code(if verb == Verb::Apply { 4 } else { 2 }, &msg);
     };
     let (ses, mut hits) = match Session::open().and_then(|s| Ok((s.open_path(raw)?, s))) {
         Ok((h, s)) => (s, h),
@@ -249,7 +228,7 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
     } else if !ui {
         let list: Vec<_> = hits.iter().map(|x| x.display.as_str()).collect();
         let items = list.join("\n");
-        return app::stop_code(3, &tf1("config.err.ambiguous_list", "items", &items));
+        return stop_code(3, &tf1("config.err.ambiguous_list", "items", &items));
     } else {
         let rows: Vec<_> = hits.iter().map(|x| vec![x.display.clone()]).collect();
         let hdr = [t("config.col.home_path")];
@@ -258,7 +237,7 @@ fn direct(verb: Verb, preview: bool, raw: Option<&str>, ui: bool) -> io::Result<
         };
         match ses.open_path(&util::disp(&hits[i].path)) {
             Ok(mut v) if v.len() == 1 => v.remove(0),
-            Ok(_) => return app::stop_code(3, t("config.err.ambiguous")),
+            Ok(_) => return stop_code(3, t("config.err.ambiguous")),
             Err(e) => return adapt(&e),
         }
     };
@@ -296,7 +275,7 @@ fn perform(ses: &Session, verb: Verb, e: &Entry, preview: bool) -> io::Result<Ex
         };
     }
     if let Some(msg) = blocked_write(verb, e) {
-        return app::stop_code(4, &msg);
+        return stop_code(4, &msg);
     }
     let (arg, action, _) = verb.info();
     let args = chezmoi::write_args(arg, e.scope(), &e.path);
@@ -473,7 +452,7 @@ fn adapt(err: &AdapterError) -> io::Result<ExitCode> {
         AdapterError::Failed(o) => {
             operation::query_output("chezmoi", o).map(|()| util::exit_code(o.status))
         }
-        AdapterError::Start(m) => app::stop_code(6, m),
-        e @ AdapterError::Text(_) => app::stop_code(4, &chezmoi::error_reason(e)),
+        AdapterError::Start(m) => stop_code(6, m),
+        e @ AdapterError::Text(_) => stop_code(4, &chezmoi::error_reason(e)),
     }
 }

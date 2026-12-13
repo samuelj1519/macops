@@ -1,5 +1,5 @@
 //! mise adapter: read-only queries invoke native mise or read its data directory directly; writes verify before execution.
-use crate::i18n::{t, tf1};
+use crate::i18n::{t, tf1, tf2};
 use crate::object::ObjectKey;
 use crate::util::{self, canon_or, disp as d, env_path as ep};
 use source::Listed;
@@ -8,12 +8,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitCode, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, ffi::OsStr, fs, io};
 use toml::Value as Tv;
 pub(crate) mod agents;
-pub(crate) mod claude;
+
 pub(crate) type FileId = (u64, u64);
 type Res<T> = Result<T, MiseError>;
 #[derive(Debug)]
@@ -71,19 +71,26 @@ impl Class {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Request(
-    pub(crate) ObjectKey,
-    pub(crate) String,
-    pub(crate) Class,
-    pub(crate) bool,
-    pub(crate) PathBuf,
-    FileId,
-    pub(crate) Option<&'static str>,
-    usize,
-);
+pub(crate) struct Request {
+    pub(crate) key: ObjectKey,
+    pub(crate) literal: String,
+    pub(crate) class: Class,
+    pub(crate) active: bool,
+    pub(crate) canonical: PathBuf,
+    file_id: FileId,
+    pub(crate) blocked: Option<&'static str>,
+    count: usize,
+}
 impl Request {
     pub(crate) fn note(&self) -> &str {
-        self.6.unwrap_or_else(|| self.2.note())
+        self.blocked.unwrap_or_else(|| self.class.note())
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.class == other.class
+            && self.canonical == other.canonical
+            && self.file_id == other.file_id
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,37 +101,66 @@ pub(crate) struct Install {
     pub(crate) installed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct World(
-    pub(crate) Option<PathBuf>,
-    pub(crate) PathBuf,
-    pub(crate) Vec<Request>,
-    pub(crate) Vec<Install>,
-    pub(crate) Option<String>,
-);
+pub(crate) struct World {
+    pub(crate) project: Option<PathBuf>,
+    pub(crate) neutral: PathBuf,
+    pub(crate) requests: Vec<Request>,
+    pub(crate) installs: Vec<Install>,
+    pub(crate) notice: Option<String>,
+}
 impl World {
     pub(crate) fn empty() -> Self {
-        Self(None, "/".into(), vec![], vec![], None)
+        Self {
+            project: None,
+            neutral: "/".into(),
+            requests: Vec::new(),
+            installs: Vec::new(),
+            notice: None,
+        }
+    }
+    pub(crate) fn directory(&self) -> &Path {
+        self.project.as_deref().unwrap_or(&self.neutral)
     }
     pub(crate) fn cd_for(&self, c: Class) -> Option<&Path> {
         match c {
-            Class::Project => self.0.as_deref(),
-            _ => Some(&self.1),
+            Class::Project => self.project.as_deref(),
+            _ => Some(&self.neutral),
         }
     }
 }
-pub(crate) struct NodePlan(
-    pub(crate) PathBuf,
-    pub(crate) Vec<String>,
-    PathBuf,
-    String,
-    Option<Request>,
-    RefCell<Vec<(String, usize)>>,
-);
-// 0: ceiling, 1: neutral, 2: mise, 3: project, 4: data_dir
-pub(crate) struct Session(PathBuf, PathBuf, PathBuf, Option<PathBuf>, PathBuf);
+pub(crate) struct NodePlan<'a> {
+    pub(crate) directory: PathBuf,
+    action: Vec<String>,
+    target: NodeTarget<'a>,
+}
+impl NodePlan<'_> {
+    pub(crate) fn command_line(&self) -> String {
+        util::command_line(Path::new("mise"), &self.action)
+    }
+    pub(crate) fn argv(&self) -> Vec<String> {
+        let mut args = vec!["--cd".to_owned(), d(&self.directory)];
+        args.extend_from_slice(&self.action);
+        args
+    }
+}
+enum NodeTarget<'a> {
+    Unuse {
+        request: &'a Request,
+        neighbors: RefCell<Vec<(String, usize)>>,
+    },
+    Uninstall(&'a Install),
+}
+
+pub(crate) struct Session {
+    ceiling: PathBuf,
+    neutral: PathBuf,
+    mise: PathBuf,
+    project: Option<PathBuf>,
+    data_dir: PathBuf,
+}
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.ceiling);
     }
 }
 pub(crate) fn resolve(
@@ -170,19 +206,19 @@ pub(crate) fn open(proj: Option<&Path>) -> Res<Session> {
     let neutral = ceiling.join("dir");
     let mk_e = |e: io::Error| err(tf1("mise.err.create_neutral_dir", "err", &e.to_string()));
     fs::create_dir_all(&neutral).map_err(mk_e)?;
-    Ok(Session(
+    Ok(Session {
         ceiling,
         neutral,
         mise,
-        proj.map(Path::to_path_buf),
+        project: proj.map(Path::to_path_buf),
         data_dir,
-    ))
+    })
 }
 impl Session {
     pub(crate) fn discover(&self) -> Res<World> {
         let cs = ceilings()?;
-        let base = if self.3.is_some() {
-            self.config_ls_at(&self.1, true)?
+        let base = if self.project.is_some() {
+            self.config_ls_at(&self.neutral, true)?
         } else {
             vec![]
         };
@@ -230,7 +266,7 @@ impl Session {
             let l = origin.unwrap_or(row);
             let canon = l.entry.canonicalize().map_err(unverified)?;
             let (reqs, multi_alias) = l.requests(&canon)?;
-            let global = origin.is_some() || self.3.is_none() && in_cfg(&l.entry);
+            let global = origin.is_some() || self.project.is_none() && in_cfg(&l.entry);
             let late_global = global_path.as_deref().and_then(file_id) == Some(id);
             let (class, blk) = self.classify(l, &canon, &cs, global, in_cfg(&canon), late_global);
             let edit = matches!(class, Class::Project | Class::Global);
@@ -246,74 +282,88 @@ impl Session {
                 let wb = blk
                     .or_else(|| (edit && multi_alias).then(|| t("mise.note.no_remove")))
                     .or_else(|| dup.then(|| t("mise.note.dup_request")));
-                requests.push(Request(
+                requests.push(Request {
                     key,
-                    lit.clone(),
+                    literal: lit.clone(),
                     class,
-                    eff,
-                    canon.clone(),
-                    id,
-                    wb,
+                    active: eff,
+                    canonical: canon.clone(),
+                    file_id: id,
+                    blocked: wb,
                     count,
-                ));
+                });
             }
         }
-        let (ins, ins_err) = match self.installed_node_checked() {
+        let (installs, notice) = match self.installed_node_checked() {
             Ok(v) => (v, None),
-            Err(e) => (Vec::new(), Some(claude::reason(&e))),
+            Err(e) => (Vec::new(), Some(reason(&e))),
         };
-        Ok(World(
-            self.3.clone(),
-            self.1.clone(),
+        Ok(World {
+            project: self.project.clone(),
+            neutral: self.neutral.clone(),
             requests,
-            ins,
-            ins_err,
-        ))
+            installs,
+            notice,
+        })
     }
-    pub(crate) fn recheck(&self, p: &NodePlan) -> Res<()> {
-        if let Some(req) = &p.4 {
-            let rows = self.discover()?.2;
-            let same = |r: &&Request| r.0 == req.0 && r.2 == req.2 && r.4 == req.4 && r.5 == req.5;
-            let mut hits = rows.iter().filter(same);
-            let ok = hits.next().is_some_and(|r| r.note().is_empty()) && hits.next().is_none();
-            ok_or(ok, t("mise.err.source_changed"))?;
-            let siblings = rows.into_iter().filter(|r| r.4 == p.2 && r.1 != p.3);
-            p.5.replace(siblings.map(|r| (r.1, r.7)).collect());
-            return Ok(());
-        }
-        let rows = self.installed_node_checked()?;
-        let ok = unique_install(&rows, &p.3).is_some_and(|i| i.canonical == p.2);
-        ok_or(ok, t("mise.err.install_changed"))
-    }
-    pub(crate) fn read_removed(&self, p: &NodePlan) -> Res<bool> {
-        if p.4.is_some() {
-            let after = match fs::read_to_string(&p.2) {
-                Ok(txt) => node_requests(&p.2, &p.2, &txt)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(rb_err(&read_file_msg(&p.2, &e))),
-            };
-            let remaining = request_counts(&after);
-            let lost = |(s, n): &(String, usize)| remaining.get(s.as_str()).is_none_or(|m| m < n);
-            if p.5.borrow().iter().any(lost) {
-                return Err(rb_err(t("mise.err.neighbor_changed")));
+    pub(crate) fn recheck(&self, plan: &NodePlan<'_>) -> Res<()> {
+        match &plan.target {
+            NodeTarget::Unuse { request, neighbors } => {
+                let rows = self.discover()?.requests;
+                let mut hits = rows.iter().filter(|row| row.same_source(request));
+                let ok = hits.next().is_some_and(|r| r.note().is_empty()) && hits.next().is_none();
+                ok_or(ok, t("mise.err.source_changed"))?;
+                let others = rows
+                    .into_iter()
+                    .filter(|r| r.canonical == request.canonical && r.literal != request.literal);
+                neighbors.replace(others.map(|r| (r.literal, r.count)).collect());
+                Ok(())
             }
-            return Ok(!remaining.contains_key(p.3.as_str()));
+            NodeTarget::Uninstall(target) => {
+                let rows = self.installed_node_checked()?;
+                let ok = unique_install(&rows, &target.version)
+                    .is_some_and(|i| i.canonical == target.canonical);
+                ok_or(ok, t("mise.err.install_changed"))
+            }
         }
-        match fs::symlink_metadata(&p.2) {
-            Ok(_) => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(rb_err(&read_file_msg(&p.2, &e))),
+    }
+
+    pub(crate) fn read_removed(&self, plan: &NodePlan<'_>) -> Res<bool> {
+        match &plan.target {
+            NodeTarget::Unuse { request, neighbors } => {
+                let path = &request.canonical;
+                let after = match fs::read_to_string(path) {
+                    Ok(txt) => node_requests(path, path, &txt)?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => return Err(rb_err(&read_file_msg(path, &e))),
+                };
+                let remaining = request_counts(&after);
+                let lost =
+                    |(s, n): &(String, usize)| remaining.get(s.as_str()).is_none_or(|m| m < n);
+                if neighbors.borrow().iter().any(lost) {
+                    return Err(rb_err(t("mise.err.neighbor_changed")));
+                }
+                Ok(!remaining.contains_key(request.literal.as_str()))
+            }
+            NodeTarget::Uninstall(target) => {
+                let path = &target.canonical;
+                match fs::symlink_metadata(path) {
+                    Ok(_) => return Ok(false),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(rb_err(&read_file_msg(path, &e))),
+                }
+                let rows = self
+                    .installed_node_checked()
+                    .map_err(|e| rb_err(&reason(&e)))?;
+                let expected = canon_or(path.clone());
+                Ok(!rows
+                    .iter()
+                    .any(|i| i.installed && i.version == target.version && i.canonical == expected))
+            }
         }
-        let rows = self
-            .installed_node_checked()
-            .map_err(|e| rb_err(&claude::reason(&e)))?;
-        let exp = canon_or(p.2.clone());
-        Ok(!rows
-            .iter()
-            .any(|i| i.installed && i.version == p.3 && i.canonical == exp))
     }
     pub(crate) fn installed_node_checked(&self) -> Res<Vec<Install>> {
-        let dir = self.4.join("installs/node");
+        let dir = self.data_dir.join("installs/node");
         let rd_e = |p: &Path, e: &io::Error| err(read_file_msg(p, e));
         let Some(entries) = util::read_dir_checked(&dir).map_err(|e| rd_e(&dir, &e))? else {
             return Ok(Vec::new());
@@ -339,7 +389,7 @@ impl Session {
                 match p.canonicalize() {
                     Ok(t) if t.is_dir() && !t.starts_with(&root_c) => (t, false),
                     Ok(_) => continue,
-                    Err(x) if crate::skill::doctor::is_dangling_err(&x) => continue,
+                    Err(x) if util::is_dangling_err(&x) => continue,
                     Err(x) => return Err(rd_e(&p, &x)),
                 }
             } else {
@@ -357,7 +407,10 @@ impl Session {
         Ok(rows)
     }
     fn config_ls(&self) -> Res<Vec<Listed>> {
-        self.config_ls_at(self.3.as_deref().unwrap_or(&self.1), self.3.is_none())
+        self.config_ls_at(
+            self.project.as_deref().unwrap_or(&self.neutral),
+            self.project.is_none(),
+        )
     }
     fn config_ls_at(&self, cd: &Path, ceiling: bool) -> Res<Vec<Listed>> {
         let val = self.json_in(cd, ceiling, &["config", "ls", "--json"])?;
@@ -368,10 +421,14 @@ impl Session {
         Ok(rows)
     }
     pub(super) fn json(&self, args: &[&str]) -> Res<serde_json::Value> {
-        self.json_in(self.3.as_deref().unwrap_or(&self.1), self.3.is_none(), args)
+        self.json_in(
+            self.project.as_deref().unwrap_or(&self.neutral),
+            self.project.is_none(),
+            args,
+        )
     }
     fn json_in(&self, cd: &Path, ceiling: bool, args: &[&str]) -> Res<serde_json::Value> {
-        let mut cmd = Command::new(&self.2);
+        let mut cmd = Command::new(&self.mise);
         cmd.args(["--no-env", "--no-hooks", "--cd"]).arg(cd);
         cmd.args(args).stdin(Stdio::null());
         cmd.envs([("MISE_SAFE", "1"), ("MISE_OFFLINE", "1"), ("NO_COLOR", "1")]);
@@ -379,7 +436,7 @@ impl Session {
             cmd.env("MISE_DISABLE_BACKENDS", "asdf,vfox");
         }
         if ceiling {
-            cmd.env("MISE_CEILING_PATHS", &self.0);
+            cmd.env("MISE_CEILING_PATHS", &self.ceiling);
         }
         let map_e = |e: io::Error| match e.kind() {
             io::ErrorKind::NotFound => MiseError::NotFound,
@@ -400,50 +457,46 @@ pub(super) fn is_system(path: &Path) -> bool {
     let hit = |p: &Path| p.starts_with(&sdir) || sfile.as_deref() == Some(p);
     hit(path) || hit(&canon_or(path.to_path_buf()))
 }
-pub(crate) fn unuse_plan(cd: &Path, req: &Request) -> Res<NodePlan> {
+pub(crate) fn unuse_plan<'a>(cd: &Path, req: &'a Request) -> Res<NodePlan<'a>> {
     if !req.note().is_empty() {
-        let p = d(&req.4);
+        let p = d(&req.canonical);
         let m = crate::i18n::tf2("mise.err.cannot_unuse", "note", req.note(), "path", &p);
         return Err(MiseError::Refused(m));
     }
-    let (cds, cs, n) = (d(cd), d(&req.4), format!("node@{}", req.1));
-    let args = ["--cd", &cds, "unuse", "--no-prune", "--path", &cs, &n].map(String::from);
-    Ok(NodePlan(
-        cd.into(),
-        args.into(),
-        req.4.clone(),
-        req.1.clone(),
-        Some(req.clone()),
-        RefCell::default(),
-    ))
+    Ok(NodePlan {
+        directory: cd.into(),
+        action: vec![
+            "unuse".into(),
+            "--no-prune".into(),
+            "--path".into(),
+            d(&req.canonical),
+            req.key.id.clone(),
+        ],
+        target: NodeTarget::Unuse {
+            request: req,
+            neighbors: RefCell::default(),
+        },
+    })
 }
-pub(crate) fn unique_install<'a>(all: &'a [Install], version: &str) -> Option<&'a Install> {
+fn unique_install<'a>(all: &'a [Install], version: &str) -> Option<&'a Install> {
     let mut hits = all.iter().filter(|i| i.installed && i.version == version);
     let first = hits.next()?;
     hits.next().is_none().then_some(first)
 }
-pub(crate) fn uninstall_plan(cd: &Path, i: &Install, all: &[Install]) -> Res<NodePlan> {
+pub(crate) fn uninstall_plan<'a>(cd: &Path, i: &'a Install, all: &[Install]) -> Res<NodePlan<'a>> {
     if !i.installed {
         return Err(MiseError::Refused(t("mise.err.not_installed").into()));
     }
     if unique_install(all, &i.version).is_none() {
         return Err(MiseError::Refused(t("mise.err.multi_install_paths").into()));
     }
-    let (cds, n) = (d(cd), format!("node@{}", i.version));
-    let args = ["--cd", &cds, "uninstall", &n].map(String::from);
-    Ok(NodePlan(
-        cd.into(),
-        args.into(),
-        i.canonical.clone(),
-        i.version.clone(),
-        None,
-        RefCell::default(),
-    ))
+    Ok(NodePlan {
+        directory: cd.into(),
+        action: vec!["uninstall".into(), i.key.id.clone()],
+        target: NodeTarget::Uninstall(i),
+    })
 }
-pub(crate) fn dynamic_reason(text: &str) -> Option<&'static str> {
-    dynamic_reason_in(text, toml::from_str::<Tv>(text).ok().as_ref())
-}
-fn dynamic_reason_in(text: &str, parsed: Option<&Tv>) -> Option<&'static str> {
+pub(crate) fn dynamic_reason_in(text: &str, parsed: Option<&Tv>) -> Option<&'static str> {
     fn scan(v: &Tv) -> Option<&'static str> {
         match v {
             Tv::Table(m) => m.iter().find_map(|(k, x)| match k.as_str() {
@@ -575,4 +628,34 @@ fn is_toml(p: &Path) -> bool {
 }
 fn file_id(p: &Path) -> Option<FileId> {
     fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+pub(crate) fn reason(e: &MiseError) -> String {
+    match e {
+        MiseError::Text(m) | MiseError::Refused(m) => m.clone(),
+        MiseError::Native(o) => {
+            let (st, se) = (o.status.to_string(), String::from_utf8_lossy(&o.stderr));
+            tf2("mise.err.mise_exit", "status", &st, "stderr", se.trim())
+        }
+        MiseError::NotFound => t("mise.err.mise_not_found").to_owned(),
+        MiseError::Start(x) => x.to_string(),
+    }
+}
+
+pub(crate) fn report_error(error: MiseError) -> io::Result<ExitCode> {
+    use crate::terminal::operation::{self as op, stop, stop_code};
+    match error {
+        MiseError::Text(m) => stop(&m),
+        MiseError::Refused(m) => stop_code(4, &m),
+        MiseError::NotFound => stop_code(6, t("app.err.mise_not_found")),
+        MiseError::Start(e) => stop_code(6, &tf1("app.err.start_failed", "err", &e.to_string())),
+        MiseError::Native(out) => {
+            op::query_output("mise", &out)?;
+            let _ = stop(t("app.err.query_incomplete"));
+            Ok(if out.status.success() {
+                ExitCode::FAILURE
+            } else {
+                util::exit_code(out.status)
+            })
+        }
+    }
 }

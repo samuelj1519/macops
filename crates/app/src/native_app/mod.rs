@@ -3,8 +3,9 @@ pub(crate) mod brew;
 pub(crate) mod execution;
 pub(crate) mod node;
 use crate::i18n::{t, tf, tf1};
+use crate::terminal::operation::{stop, stop_code};
 use crate::util::{self, ok_or as ensure};
-use crate::{app, dispatch::Operation, object::ObjectKey, terminal::operation as op};
+use crate::{dispatch::Operation, object::ObjectKey, terminal::operation as op};
 use execution::{Launch, Workspace, physical};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -300,7 +301,7 @@ impl Inventory {
             XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME";
         let cwd = match self.cwd(pl) {
             Ok(c) => c,
-            Err(r) => return app::stop(&r),
+            Err(r) => return stop(&r),
         };
         let keys = pl.before.launch.env.keys();
         let mut env: Vec<_> = keys
@@ -330,14 +331,14 @@ impl Inventory {
                 "native_app.notice.pending",
                 &[("manager", n.0.name()), ("msg", &n.1)],
             );
-            let _ = app::stop(&msg);
+            let _ = stop(&msg);
         }
         if inv.entries.is_empty() && inv.notices.iter().any(|n| n.1 == nb) {
-            return app::stop_code(6, nb);
+            return stop_code(6, nb);
         }
         match inv.install_plan(mgr, id, sc) {
             Ok(p) => inv.deliver("install", &p, pv, false),
-            Err(r) => app::stop_code(4, &r),
+            Err(r) => stop_code(4, &r),
         }
     }
 }

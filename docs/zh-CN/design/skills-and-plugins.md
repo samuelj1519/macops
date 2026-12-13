@@ -2,12 +2,11 @@
 
 # 技能与插件
 
-技能默认装到用户级 `~/.agents/skills` 或项目的 `.agents/skills`，只装一份。显式选择宿主的整包操作只落到该宿主的一个原生技能根。插件按宿主各装。mo 调用原生工具并读回所选范围；同名时详情显示各份来源和位置，不合并、不删除。
+技能默认装到用户级 `~/.agents/skills` 或项目的 `.agents/skills`，只装一份。显式选择宿主的整包操作只落到该宿主的一个原生技能根。插件由选中的 Codex 配置根管理。mo 调用原生工具并读回所选范围；同名时详情显示各份来源和位置，不合并、不删除。
 
 | 原生来源 | 能力边界 |
 | --- | --- |
 | `gh skill`、Vercel Skills CLI | 各自解释来源和成员；写入以选定的共享根或宿主私有根为范围；来源不明的磁盘条目只显示可证实的状态 |
-| Claude Code | 以配置目录、完整插件 ID 和 `user`、`project`、`local` 层定位；项目层绑定有效工作树 |
 | Codex | 在已配置的本地市场内按完整插件 ID 执行 `add`、`remove`；候选和已安装分别读回 |
 
 未确认粒度或范围时，详情只展示可证实的状态并说明原因。
@@ -16,7 +15,7 @@
 
 技能安装走 `npx skills` 或 `gh skill`。会扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode，以及终端工具 dsh、Kimi、MiMo，它们都读这一份。mo 不维护 Cursor 桌面，不读取 `~/.cursor`。
 
-官方 Claude Code（`~/.claude`）不扫描 `.agents`。`~/.claude/skills/` 用链接或官方 `skillOverrides` 管理自动、仅手动（`user-invocable-only`）和关闭（`off`）；悬空软链可用 `mo skill doctor [--fix]` 诊断与清理（跳过 chezmoi 托管链接）。不要把 `skill-profiles.json` 当作控制面，也不要改 `.agents` 里的 `SKILL.md` 来开关调用方式：安装器更新或覆盖目录时，写在该文件里的字段通常会丢失。
+`mo skill doctor` 检查用户与项目 `.agents/skills` 下的悬空软链。用 `--fix --preview` 预览清理范围，清理会跳过 chezmoi 托管的链接。
 
 显式项目目录无效时，`mo skill doctor --fix` 在清理前停止，家目录也保持原样。宿主设置的已知字段类型错误时标为待核验，其他宿主仍可查看。
 
@@ -40,30 +39,28 @@
 
 ### 宿主技能配置路径
 
-技能详情只读列出各宿主的技能配置文件路径和当次读到的原值，不推断运行期有效结果，也不生成启停计划：
+`mo skill show <名称>` 只读展示本次查询到的六个宿主的设置。矩阵反映当前可核实的状态。运行时行为还可能受权限、全局规则或同名技能影响。
 
 | 宿主 | 读取内容 |
 | --- | --- |
-| Codex | `config.toml` 中的技能配置 |
-| Grok、agy、Kimi、MiMo、ZCode | 各自的用户配置文件和技能 frontmatter 中的调用字段 |
-| Claude Code | `~/.claude/settings.json` 中的 `skillOverrides` |
+| Codex | `$CODEX_HOME/config.toml` 中的 `[[skills.config]]`，默认路径为 `~/.codex/config.toml` |
+| Grok | `$GROK_HOME/config.toml` 中的 `[skills].disabled` 和技能 frontmatter，默认配置路径为 `~/.grok/config.toml` |
+| ZCode | `~/.zcode/cli/config.json` 中的技能设置 |
+| agy、Kimi、MiMo | 只读 `SKILL.md` 的 frontmatter 调用字段 |
 
-原值不等于有效结果；无法排除全局规则、权限、同名覆盖或插件影响时标为「待核验」。各宿主的具体路径以 [内置技能宿主声明](../../../crates/app/catalog/agents.json) 为准，并尊重 `CODEX_HOME` 等原生环境变量。
-
-需要更改调用方式时，详情给出该配置文件的路径和可复制的命令：受 chezmoi 管理时用 `mo config edit <路径>` 修改源文件，再用单文件 `mo config apply <路径>` 套用；未受管的文件用宿主自己的设置入口。mo 不直接写这些配置。
+独立配置文件已由 chezmoi 管理时，用 `mo config edit <路径>` 编辑，再用 `mo config apply <路径> --preview` 预览，确认后单独应用该文件。未受管的文件用宿主自己的设置入口。mo 不直接写这些配置。
 
 ### 宿主能力包
 
-`mo pack` 可先选「指定宿主」，直达命令用 `--host <claude|agy|continue|windsurf>`。预览显示实际技能目录，原生界面继续处理安装、审计和确认。
+`mo pack` 可先选「指定宿主」，直达命令用 `--host <agy|continue|windsurf>`。预览显示实际技能目录，原生界面继续处理安装、审计和确认。
 
 | 宿主 | 用户级技能目录 |
 | --- | --- |
-| `claude` | 官方 `~/.claude/skills` |
 | `agy` | `~/.gemini/config/skills`，供 Antigravity CLI 与桌面版使用 |
 | `continue` | `~/.continue/skills` |
 | `windsurf` | `~/.codeium/windsurf/skills` |
 
-例如 `mo pack install mattpocock/skills --host claude --preview`。`install` 用 Vercel CLI 从来源复制整包。`upgrade` 从同一来源刷新整包，覆盖现有成员并添加新成员，保留上游已移除的本地成员。Vercel 按宿主保存安装记录，位于该宿主目录的 `.local/state/skills/.skill-lock.json`；记录中没有来源的技能，可用一次显式安装加入管理。
+例如 `mo pack install mattpocock/skills --host continue --preview`。`install` 用 Vercel CLI 从来源复制整包。`upgrade` 从同一来源刷新整包，覆盖现有成员并添加新成员，保留上游已移除的本地成员。Vercel 按宿主保存安装记录，位于该宿主目录的 `.local/state/skills/.skill-lock.json`；记录中没有来源的技能，可用一次显式安装加入管理。
 
 `uninstall` 选择记录中属于该包的确切成员。存在同名共享技能时停止，因为原生清理也可能触及共享副本。原生工具可能在移除私有文件后仍保留来源记录；列表同时核对实际文件和目录的创建时间，同名目录在记录更新后重建时，先显式安装整包确认来源，再刷新或卸载。
 
@@ -71,9 +68,11 @@
 
 ## 插件
 
-插件对象按「管理器 + 原生标识 + 范围」区分。`claude plugin` 固定面向官方 `~/.claude` 目录，并显式指定 `user`、`project` 或 `local` 层（`--layer`）。project 和 local 只在当前目录是真正仓库时提供；在家目录请求 project 层直接报错。市场路径登记在 `~/.claude/plugins/marketplaces/` 内。
+`mo plugin ls` 和 `mo market ls` 直接查询 Codex。脚本列表省略 `--host` 时保留宿主列。直接写入插件或市场必须传 `--host codex`。
 
-`mo plugin ls` 与 `mo market ls` 在交互终端先选宿主，非交互时默认汇总 Claude Code 和 Codex，可用 `--host claude` 或 `--host codex` 限定宿主。先读本机记录，必要时回退原生查询。状态缺证或冲突时标为待核验。Claude 的 project 和 local 层按实际工作树匹配。启动前核对选中市场的来源和落点，即使目录相同也不能换仓库。Codex 插件写入要求唯一的本地市场。部分查询失败时保留诊断。
+查询和写入都可用 `--scope DIR` 指定 Codex 配置根，默认取 `$CODEX_HOME`，未设置时使用 `~/.codex`。插件列表包含已装插件和可安装的候选。当市场查询不完整、插件标识重复或只有配置记录时，详情仅供查看。仅凭缓存判断版本时，必须只有一个候选目录。多个版本并存时，JSON 返回 `version: null` 和缓存根路径。
+
+使用 `mo plugin show NAME@MARKET --json` 查看插件。用 `mo plugin install NAME@MARKET --host codex --preview` 或 `mo plugin uninstall NAME@MARKET --host codex --preview` 预览写入。市场与插件都须唯一。启动前核对选中的 Codex 配置根、市场根和来源。部分查询失败时保留诊断。
 
 `mo plugin` 管理插件，`mo market` 登记、刷新或移除市场。登记同名市场可能替换来源，移除市场可能连带卸载插件，预览列出能查到的安装项。Codex 刷新适用于 Git 市场。
 
@@ -81,9 +80,7 @@
 
 ## 只读检查
 
-`mo skill show` 与 `mo plugin show` 提供只读的宿主状态与来源核查（见 [技能与插件检查](interaction.md#技能与插件检查)）。技能详情展示 6 个共享发现宿主（Codex、Grok、agy、Kimi、MiMo、ZCode）的状态、原生配置路径与可复制的 `mo config edit` / `mo config apply --preview` 指引，同时检查官方 `~/.claude` 的 `skillOverrides` 与软链状态。`mo skill ls` 包含 `Mode` 列（`auto` / `manual`）并支持 `--mode auto|manual` 过滤。
-
-`skillOverrides` 原值区分未配置、`on`、`name-only`、`user-invocable-only` 和 `off`，只展示原值，不计算有效结果。查询 Claude 详情时只读 `~/.claude` 下的设置、插件和技能位置，不沿链接枚举共享技能目录。[Claude 技能调用设置](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings)
+宿主配置与来源见[技能与插件检查](interaction.md#技能与插件检查)。`mo skill ls` 显示调用模式并支持 `--mode auto|manual`。
 
 Codex 对同名技能不合并，选择列表里可同时出现；Grok 按目录优先级去重。只读状态标明来源，不把「一定读某一目录」写成产品保证。
 
@@ -95,4 +92,4 @@ Codex 对同名技能不合并，选择列表里可同时出现；Grok 按目录
 - 不直接改写原生配置，不复制插件载荷。
 - 各宿主开放的动词、成员粒度和配置字段以当版原生命令为准。
 
-[产品方案](native-first-rebuild.md) · [界面与交互](interaction.md) · [Claude Code 实例](claude-code-instances.md) · [原生命令参考](../development/native-tools.md#技能与插件)
+[产品方案](native-first-rebuild.md) · [界面与交互](interaction.md) · [原生命令参考](../development/native-tools.md#技能与插件)

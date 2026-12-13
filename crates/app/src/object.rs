@@ -32,7 +32,6 @@ pub(crate) struct Selector<'a> {
     pub(crate) id: Option<&'a str>,
     pub(crate) scope: Option<&'a str>,
 }
-#[allow(dead_code, reason = "shared selector helpers tested by unit/object.rs")]
 impl<'a> Selector<'a> {
     pub(crate) fn new(
         manager: Option<&'a str>,
@@ -41,28 +40,14 @@ impl<'a> Selector<'a> {
     ) -> Self {
         Self { manager, id, scope }
     }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.manager.is_none() && self.id.is_none() && self.scope.is_none()
+    pub(crate) fn matches(&self, key: &ObjectKey) -> bool {
+        self.matches_named(key, &key.id)
     }
-    pub(crate) fn matches(&self, k: &ObjectKey) -> bool {
-        self.manager.is_none_or(|m| k.manager == m)
-            && self.id.is_none_or(|i| k.id == i)
-            && self.scope.is_none_or(|s| k.scope == s)
-    }
-    pub(crate) fn matches_named(&self, k: &ObjectKey, name: &str) -> bool {
-        let hit =
-            |i: &str| k.id == i || name == i || k.id.split_once('@').is_some_and(|(b, _)| b == i);
-        self.manager.is_none_or(|m| k.manager == m)
-            && self.scope.is_none_or(|s| k.scope == s)
-            && self.id.is_none_or(hit)
-    }
-    pub(crate) fn filter<'k, T>(
-        &self,
-        xs: &'k [T],
-        key: impl Fn(&T) -> &ObjectKey,
-    ) -> impl Iterator<Item = &'k T> {
-        let s = *self;
-        xs.iter().filter(move |x| s.matches(key(x)))
+
+    pub(crate) fn matches_named(&self, key: &ObjectKey, name: &str) -> bool {
+        self.manager.is_none_or(|m| key.manager == m)
+            && self.scope.is_none_or(|s| key.scope == s)
+            && self.id.is_none_or(|id| key.id == id || name == id)
     }
 }
 #[cfg(test)]

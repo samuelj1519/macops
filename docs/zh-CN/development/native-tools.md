@@ -11,7 +11,7 @@
 
 ## 技能与插件
 
-核对版本为 gh `2.103.2`、Vercel Skills CLI `1.10.1`（由 `npx` 固定版本）、Claude Code `2.1.332`、Codex `0.173.0`。共享根 `ROOT` 为 `~/.agents/skills` 或 `<仓库>/.agents/skills`。宿主私有整包与插件见[技能与插件](../design/skills-and-plugins.md)。
+核对版本为 gh `2.103.2`、Vercel Skills CLI `1.10.1`（由 `npx` 固定版本）、Codex `0.173.0`。共享根 `ROOT` 为 `~/.agents/skills` 或 `<仓库>/.agents/skills`。宿主私有整包与插件见[技能与插件](../design/skills-and-plugins.md)。
 
 ### 技能
 
@@ -39,39 +39,12 @@ mo 只发现并显示各宿主的调用配置，不生成启停计划，不改 `
 | Kimi 2.9.0 | frontmatter `disableModelInvocation` 及两个别名、`type: flow` |
 | MiMo 0.1.18 | frontmatter `disable-model-invocation`、`hidden`；不跑会迁移数据库的 `mimo debug skill` |
 | ZCode 0.17.3 | `~/.zcode/cli/config.json` 的 `skills` 路径映射与 `enable`；不跑 `zcode skills list` |
-| Claude Code | 各层 settings 的 `skillOverrides`，见下节 |
 
-扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode、dsh、Kimi、MiMo；官方 Claude Code（`~/.claude`）不扫描。mo 不读 `~/.cursor`。
-
-### Claude 插件
-
-读配置目录 `C` 下的 `plugins/installed_plugins.json`、`plugins/known_marketplaces.json` 和 `settings.json` 的 `enabledPlugins`；project 层为仓库 `.claude/settings.json`，local 层为 `.claude/settings.local.json`。回退：`CLAUDE_CONFIG_DIR=C claude plugin list --json`（无 `--scope`，`--available` 才列候选）、`claude plugin marketplace list --json`。`plugin details` 无 JSON、不能选层，不用于定点。
-
-写入：`CLAUDE_CONFIG_DIR=C claude plugin <install|update|uninstall|enable|disable> --scope <user|project|local> NAME@MARKET`，每次一个动词一个 ID。
-
-- `CLAUDE_CONFIG_DIR` 只传给子进程；本版无 `--config-dir`，`--settings` 和 `--scope` 都不能替代它。
-- 必须显式 `--scope`，省略会自动选层。project、local 只在真正的仓库中提供，家目录请求 project 直接拒绝。
-- 不批量停用、不自动登记市场、不代答提示。市场只登记到本配置目录。
-- 安装或启用可能连带依赖，卸载可能清理插件数据，更新可能要求重启，预览说明。依赖拒绝停用时保留原生状态，不代跑建议命令。
-
-读回：按同一 ID 和层重读 `installed_plugins.json` 与该层 `enabledPlugins`。
-
-2.1.332 的市场记录区分 `source` 与可能缺失的 `installLocation`，不把市场名或上游地址当本地位置。普通技能看带出处的 `skillOverrides`，「未配置」与「显式同值」分列。插件技能在 `followsSyncedSkillState` 不为真时只看 `enabledPlugins`，为真时按来源和名称匹配 `skillOverrides`；无法判断时标「待核验」。原生 `/skills` 菜单写入项目 local 层。[插件作用层](https://code.claude.com/docs/en/plugins/install#choose-an-install-scope) · [技能调用设置](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings)
+扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode、dsh、Kimi、MiMo。mo 不读 `~/.cursor`。
 
 ### Codex 插件
 
 查询：`codex plugin list --marketplace MARKET --json`，`installed[]` 的 `pluginId`、`marketplaceName`、`installed`、`enabled` 区分 ID 和状态，版本可能缺失；`--available` 才列候选。不限定市场时远端失败只在 stderr 警告并返回 0 和部分列表，遗漏项待核验。写入：`codex plugin add NAME@MARKET`、`codex plugin remove NAME@MARKET`，仅限已配置的本地市场；无单插件启停，remove 可能清缓存，remote-global 会改账号状态，不提供。[0.173.0 实现](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/cli/src/plugin_cmd.rs)
-
-## Claude Code
-
-使用 mise 管理的 `aqua:anthropics/claude-code` 和官方唯一配置目录 `~/.claude`，见 [Claude Code 范围](../design/claude-code-instances.md)。已核对 mise `2026.10.19`。
-
-| 用途 | 原生调用 |
-| --- | --- |
-| 安装 | 读全局 mise 配置 `[tools]` 的请求，对应安装目录中实际的 `claude`。回退：中性目录 `mise ls --global --json` 与 `mise ls --installed --backend aqua --json`，均带 `aqua:anthropics/claude-code`。不用 PATH shim 代替 |
-| 固定 | `mise --cd <中性目录> use --global --pin aqua:anthropics/claude-code@<完整版本>`；本版可能按 `write_targets.tools` 选文件，预览前查清 |
-| 升级 | `mise --cd <中性目录> upgrade --global aqua:anthropics/claude-code`；`--global` 含系统请求，有同名系统请求时拒绝。不默认 `--bump`、`--prune`。退出 0 也可能仍是原版本，重读请求、版本和路径 |
-| 配置 | 按[配置查询](#配置查询)确认成员；`chezmoi diff --recursive=false -- <目标>` 对未托管目标报 `not managed` 并退出 1，空 stdout 不代表无差异 |
 
 ## 应用生命周期
 

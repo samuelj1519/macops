@@ -71,7 +71,7 @@ impl Session {
         if matches!(fname, Some(".tool-versions" | ".node-version" | ".nvmrc")) {
             return (Class::VersionFile, None);
         }
-        if let Some(p) = &self.3 {
+        if let Some(p) = &self.project {
             let mut parents = p.ancestors().take_while(|a| !cs.iter().any(|c| c == a));
             if parents.any(|a| l.entry.starts_with(a) && canon.starts_with(a)) {
                 let same_layer =

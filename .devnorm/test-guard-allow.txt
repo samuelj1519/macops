@@ -1,0 +1,7 @@
+# Retired paths only. The replacement files remain fully guarded.
+# Agent discovery, version selection, PATH and read-only contracts moved to agents.rs.
+crates/app/tests/agent_claude.rs
+# These cfg(test) items only re-exported or implemented the retired report parser.
+# Plugin properties now call the production Codex parser directly.
+crates/app/src/plugin/claude.rs
+crates/app/src/plugin/report.rs

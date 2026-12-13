@@ -1,20 +1,24 @@
 //! Individual skill commands (`mo skill`), shared inventory, and `gh-skill` installation.
-pub(crate) mod doctor;
+mod change;
+mod doctor;
 mod gh;
 pub(crate) mod hosted;
 pub(crate) mod invocation;
 pub(crate) mod pack;
 mod pack_browse;
+mod shared;
 pub(crate) mod vercel;
-use crate::cli::{self, ObjectArgs, SkillCommand, SkillMode};
+use crate::cli::{self, Context, ObjectArgs, SkillCommand, SkillMode};
 use crate::dispatch::{self, Identity, Worktree};
 use crate::i18n::{t, tf, tf1, tf2};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::terminal::operation;
+use crate::terminal::operation::{stop, stop_code};
 use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::tty;
 use crate::util::{self, disp, jstr, need, ok_or};
-use crate::{app, catalog, output};
+use crate::{catalog, output};
+use change::{Change, Target, change};
 use gh::install_gh;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
@@ -23,46 +27,53 @@ use std::{env, fs, process::ExitCode};
 use vercel::{Member, names, read_head, skill_name, vercel_name};
 pub(crate) const GH: &str = "gh-skill";
 pub(crate) const VERCEL: &str = "skills";
-type Ctx<'a> = (Option<&'a str>, Option<&'a str>);
 type Res<T = ()> = Result<T, String>;
 type Io = io::Result<ExitCode>;
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Scope(
-    // Execution root, skill directory, original caller for rediscovery, selected worktree.
-    pub(super) Identity,
-    pub(super) PathBuf,
-    pub(super) Identity,
-    pub(super) Option<Worktree>,
-);
+struct Scope {
+    cwd: Identity,
+    skills: PathBuf,
+    start: Identity,
+    worktree: Option<Worktree>,
+}
 impl Scope {
-    pub(super) fn resolve(val: &str, ctx: Ctx<'_>) -> Res<Self> {
+    fn resolve(val: &str, ctx: Context<'_>) -> Res<Self> {
         let valid = matches!(val, "user" | "global" | "project") || Path::new(val).is_absolute();
         ok_or(valid, t("skill.err_invalid_scope"))?;
         let home = dispatch::home()?;
         let user = home.path.join(".agents/skills");
         if matches!(val, "user" | "global") || Path::new(val) == user {
-            return Ok(Self(home.clone(), user, home, None));
+            return Ok(Self {
+                cwd: home.clone(),
+                skills: user,
+                start: home,
+                worktree: None,
+            });
         }
-        let start = dispatch::cwd(ctx.0, ctx.1)?;
+        let start = dispatch::cwd(ctx)?;
         let wt = dispatch::worktree(&start.path, &home.path)?;
         let root = wt.root.path.join(".agents/skills");
         ok_or(
             val == "project" || Path::new(val) == root,
             t("skill.err_scope_choices"),
         )?;
-        Ok(Self(wt.root.clone(), root, start, Some(wt)))
+        Ok(Self {
+            cwd: wt.root.clone(),
+            skills: root,
+            start,
+            worktree: Some(wt),
+        })
     }
 }
-// 0: name, 1: manager, 2: source, 3: version, 4: path, 5: root
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Skill(
-    pub(super) String,
-    pub(super) &'static str,
-    pub(super) String,
-    pub(super) String,
-    pub(super) PathBuf,
-    pub(super) PathBuf,
-);
+pub(crate) struct Skill {
+    name: String,
+    manager: &'static str,
+    source: String,
+    version: String,
+    path: PathBuf,
+    root: PathBuf,
+}
 // Keep duplicate keys distinct from absent ones, even if both records are identical.
 fn unique_by<'a, T, K: Eq + std::hash::Hash>(
     items: impl IntoIterator<Item = &'a T>,
@@ -80,22 +91,29 @@ fn unique_by<'a, T, K: Eq + std::hash::Hash>(
 impl Skill {
     pub(crate) fn new(
         name: String,
-        mgr: &'static str,
-        src: String,
-        (p, r): (PathBuf, PathBuf),
+        manager: &'static str,
+        source: String,
+        (path, root): (PathBuf, PathBuf),
     ) -> Self {
-        Self(name, mgr, src, String::new(), p, r)
+        Self {
+            name,
+            manager,
+            source,
+            version: String::new(),
+            path,
+            root,
+        }
     }
     fn matches(&self, sel: &ObjectArgs, scopes: &[Scope], mode: Option<SkillMode>) -> bool {
         let (manager, id, scope) = sel.parts();
         let in_scope = |v: &str| match v {
             "user" | "global" | "project" => scopes
                 .iter()
-                .any(|sc| sc.1 == self.5 && sc.3.is_some() == (v == "project")),
-            _ => v == self.5.to_string_lossy(),
+                .any(|sc| sc.skills == self.root && sc.worktree.is_some() == (v == "project")),
+            _ => v == self.root.to_string_lossy(),
         };
-        id.is_none_or(|n| self.0 == n)
-            && manager.is_none_or(|m| self.1 == m)
+        id.is_none_or(|n| self.name == n)
+            && manager.is_none_or(|m| self.manager == m)
             && scope.is_none_or(in_scope)
             && mode.is_none_or(|m| match m {
                 SkillMode::Auto => self.mode() == "auto",
@@ -103,21 +121,21 @@ impl Skill {
             })
     }
     fn mode(&self) -> &'static str {
-        invocation::frontmatter_mode(&self.4)
+        invocation::frontmatter_mode(&self.path)
     }
     fn cells(&self, home: &Path, raw_scope: bool) -> Vec<String> {
-        let ch = match (raw_scope, self.1) {
+        let ch = match (raw_scope, self.manager) {
             (false, "disk") => ".agents",
-            _ => self.1,
+            _ => self.manager,
         };
-        let ver = [&self.3, "—"][usize::from(self.3.is_empty())];
-        let src = [&self.2, "—"][usize::from(self.2 == t("skill.unverified"))];
-        let root = match self.5.strip_prefix(home) {
+        let ver = [&self.version, "—"][usize::from(self.version.is_empty())];
+        let src = [&self.source, "—"][usize::from(self.source == t("skill.unverified"))];
+        let root = match self.root.strip_prefix(home) {
             Ok(x) if !raw_scope => format!("~/{}", x.display()),
-            _ => disp(&self.5),
+            _ => disp(&self.root),
         };
         vec![
-            self.0.clone(),
+            self.name.clone(),
             ch.into(),
             self.mode().into(),
             ver.into(),
@@ -125,17 +143,17 @@ impl Skill {
             root,
         ]
     }
-    pub(super) fn line(&self) -> String {
-        let ver = [&self.3, t("skill.unverified")][usize::from(self.3.is_empty())];
+    fn line(&self) -> String {
+        let ver = [&self.version, t("skill.unverified")][usize::from(self.version.is_empty())];
         let (qn, qr, path) = (
-            util::shell_arg(&self.0),
-            util::shell_arg(&disp(&self.5)),
-            disp(&self.4),
+            util::shell_arg(&self.name),
+            util::shell_arg(&disp(&self.root)),
+            disp(&self.path),
         );
         let vs = [
-            ("name", self.0.as_str()),
-            ("manager", self.1),
-            ("source", &self.2),
+            ("name", self.name.as_str()),
+            ("manager", self.manager),
+            ("source", &self.source),
             ("version", ver),
             ("path", &path),
             ("qname", &qn),
@@ -144,8 +162,7 @@ impl Skill {
         tf("skill.detail_line", &vs)
     }
 }
-pub(crate) fn run(c: Option<&SkillCommand>, caller: Option<&str>, proj: Option<&str>) -> Io {
-    let ctx = (caller, proj);
+pub(crate) fn run(c: Option<&SkillCommand>, ctx: Context<'_>) -> Io {
     let Some(inner) = c else {
         return match read_skills(&ObjectArgs::default(), false, None, ctx) {
             Ok(code) => code,
@@ -158,27 +175,34 @@ pub(crate) fn run(c: Option<&SkillCommand>, caller: Option<&str>, proj: Option<&
         SkillCommand::Show(args) => read_skills(&args.resolve(), true, None, ctx),
         SkillCommand::Install { write: w, source } => pack::install_cap(
             &w.args.resolve(),
-            source.as_deref(),
-            &[],
-            (false, w.preview, false),
+            pack::Install::Skill(source.as_deref()),
+            w.preview,
             ctx,
         ),
-        SkillCommand::Upgrade(w) => {
-            pack::change(&w.args.resolve(), (false, false, w.preview, false), ctx)
-        }
+        SkillCommand::Upgrade(w) => change(
+            &w.args.resolve(),
+            Target::Skill,
+            Change::Upgrade,
+            w.preview,
+            ctx,
+        ),
         SkillCommand::Uninstall {
             write: w,
             all_agents,
-        } => pack::change(
+        } => change(
             &w.args.resolve(),
-            (false, true, w.preview, *all_agents),
+            Target::Skill,
+            Change::Uninstall {
+                all_agents: *all_agents,
+            },
+            w.preview,
             ctx,
         ),
         SkillCommand::Doctor { fix, preview } => doctor::run(*fix, *preview, ctx),
     };
-    res.unwrap_or_else(|e| app::stop(&e))
+    res.unwrap_or_else(|e| stop(&e))
 }
-fn read_skills(tgt: &ObjectArgs, show: bool, mode: Option<SkillMode>, ctx: Ctx<'_>) -> Res<Io> {
+fn read_skills(tgt: &ObjectArgs, show: bool, mode: Option<SkillMode>, ctx: Context<'_>) -> Res<Io> {
     let (_, id, sc) = tgt.parts();
     let bad = id.is_some_and(|n| n.is_empty() || n.contains('/'));
     ok_or(!bad, t("cap_skills.err_find_by_skill_name"))?;
@@ -199,9 +223,9 @@ fn read_skills(tgt: &ObjectArgs, show: bool, mode: Option<SkillMode>, ctx: Ctx<'
         if let Some(s) = sc.filter(|_| !abs && show) {
             Scope::resolve(s, ctx)?;
         }
-        let (mut s, ns) = pack::res_scopes_checked(if abs || show { None } else { sc }, ctx)?;
+        let (mut s, ns) = shared::resolve_scopes(if abs || show { None } else { sc }, ctx)?;
         if let Some(p) = sc.filter(|_| abs && !show) {
-            s.retain(|x| x.1 == Path::new(p));
+            s.retain(|x| x.skills == Path::new(p));
         }
         (s, ns)
     };
@@ -211,7 +235,7 @@ fn read_skills(tgt: &ObjectArgs, show: bool, mode: Option<SkillMode>, ctx: Ctx<'
         ctx,
     ))
 }
-pub(super) fn launch(mgr: &str, sc: &Scope, prog: Option<&Identity>) -> Res<Launch> {
+fn launch(mgr: &str, sc: &Scope, prog: Option<&Identity>) -> Res<Launch> {
     const KEYS: &str = "PATH TMPDIR GH_TOKEN GITHUB_TOKEN GH_CONFIG_DIR GH_HOST";
     let bin = match mgr {
         GH => "gh",
@@ -222,7 +246,7 @@ pub(super) fn launch(mgr: &str, sc: &Scope, prog: Option<&Identity>) -> Res<Laun
         Some(p) => p.path.clone(),
         None => dispatch::executable(bin, &["shims"])?.path,
     };
-    let mut env = environment(&sc.0.path)?;
+    let mut env = environment(&sc.cwd.path)?;
     for k in KEYS.split(' ').take([2, 6][usize::from(mgr == GH)]) {
         if let Some(v) = env::var_os(k) {
             env.insert(k.into(), v);
@@ -230,7 +254,7 @@ pub(super) fn launch(mgr: &str, sc: &Scope, prog: Option<&Identity>) -> Res<Laun
     }
     Ok(Launch::with_env(program, env))
 }
-pub(super) fn query(ln: &Launch, sc: &Scope, args: &[String], gh: bool) -> Res<String> {
+fn query(ln: &Launch, sc: &Scope, args: &[String], gh: bool) -> Res<String> {
     let mut cmd = ln.clone();
     let ws;
     if gh {
@@ -247,21 +271,21 @@ pub(super) fn query(ln: &Launch, sc: &Scope, args: &[String], gh: bool) -> Res<S
     for k in vars.split(' ') {
         cmd.env.insert(k.into(), "1".into());
     }
-    dispatch::query(&cmd, &sc.0.path, args)
+    dispatch::query(&cmd, &sc.cwd.path, args)
 }
-pub(super) fn skill_md_ok(p: &Path) -> Res<bool> {
+fn skill_md_ok(p: &Path) -> Res<bool> {
     let mf = p.join("SKILL.md");
     match mf.metadata() {
         Ok(m) => Ok(m.is_file()),
-        Err(e) if doctor::is_dangling_err(&e) => Ok(false),
+        Err(e) if util::is_dangling_err(&e) => Ok(false),
         Err(e) => Err(format!("{} · {e}", disp(&mf))),
     }
 }
 fn gh_rows(ln: &Launch, sc: &Scope, manual: bool) -> Res<Vec<Skill>> {
-    if !util::present(&sc.1)? {
+    if !util::present(&sc.skills)? {
         return Ok(Vec::new());
     }
-    let dir = sc.1.to_string_lossy();
+    let dir = sc.skills.to_string_lossy();
     let flds = "skillName,sourceURL,scope,version,pinned,path";
     let args = ["skill", "list", "--dir", &dir, "--json", flds].map(str::to_owned);
     let err = "skill.err_catalog_unverified";
@@ -274,9 +298,16 @@ fn gh_rows(ln: &Launch, sc: &Scope, manual: bool) -> Res<Vec<Skill>> {
         if p.file_name().is_some_and(|f| f == "SKILL.md") {
             p.pop();
         }
-        if p.parent() == Some(&sc.1) && skill_md_ok(&p)? && (manual || !s.is_empty()) {
+        if p.parent() == Some(&sc.skills) && skill_md_ok(&p)? && (manual || !s.is_empty()) {
             let ver = jstr(r, "version").unwrap_or_default().into();
-            out.push(Skill(n.into(), GH, s.into(), ver, p, sc.1.clone()));
+            out.push(Skill {
+                name: n.into(),
+                manager: GH,
+                source: s.into(),
+                version: ver,
+                path: p,
+                root: sc.skills.clone(),
+            });
         }
     }
     Ok(out)
@@ -325,7 +356,7 @@ fn inventory(
         let rows = disk(&codex, "codex", &HashSet::new());
         let (mut native, mut notices) = (Vec::new(), Vec::new());
         for sc in scs {
-            match pack::vercel_rows(sc, pack::Selection::Read(None)) {
+            match shared::vercel_rows(sc, shared::Selection::Read(None)) {
                 Ok(v) => native.extend(v),
                 Err(e) => notices.push((VERCEL, e)),
             }
@@ -336,8 +367,8 @@ fn inventory(
         }
         (native, notices, rows)
     });
-    let known = native.iter().map(|r| r.4.as_path()).collect();
-    rows.extend(scs.iter().flat_map(|sc| disk(&sc.1, "disk", &known)));
+    let known = native.iter().map(|r| r.path.as_path()).collect();
+    rows.extend(scs.iter().flat_map(|sc| disk(&sc.skills, "disk", &known)));
     rows.append(&mut native);
     if let Err(e) = prog
         && (sel == Some(GH) || (sel.is_none() && rows.is_empty()))
@@ -346,51 +377,64 @@ fn inventory(
     }
     notices.sort();
     notices.dedup();
-    rows.sort_by(|a, b| (&a.2, &a.0, &a.4).cmp(&(&b.2, &b.0, &b.4)));
+    rows.sort_by(|a, b| (&a.source, &a.name, &a.path).cmp(&(&b.source, &b.name, &b.path)));
     (rows, notices)
 }
-pub(super) fn open_skill(row: &Skill, home: &Path, ctx: Ctx<'_>) -> io::Result<picker::Flow> {
+fn command(prefix: &str, args: &[String]) -> String {
+    let quoted: Vec<_> = args.iter().map(|arg| util::shell_arg(arg)).collect();
+    format!("{prefix} {}", quoted.join(" "))
+}
+fn open_skill(row: &Skill, home: &Path, ctx: Context<'_>) -> io::Result<picker::Flow> {
     let notes = [
         tf2(
             "skill.note_channel_source",
             "channel",
-            row.1,
+            row.manager,
             "source",
-            &row.2,
+            &row.source,
         ),
-        tf1("skill.note_location", "path", &disp(&row.4)),
+        tf1("skill.note_location", "path", &disp(&row.path)),
     ];
-    let wr = matches!(row.1, GH | VERCEL) && row.2 != t("skill.unverified");
     let mut acts = Vec::new();
-    if wr {
-        let (qn, qr) = (util::shell_arg(&row.0), util::shell_arg(&disp(&row.5)));
-        let act = if row.1 == GH {
-            let cmd = format!("gh skill update {qn} --dir {qr}");
-            ActionItem::new(t("skill.act_update")).key('u').preview(cmd)
-        } else {
-            let g = ["", " --global"][usize::from(row.5 == home.join(".agents/skills"))];
-            let cmd = format!("npx skills remove {qn} --agent codex{g}");
-            ActionItem::new(t("skill.act_remove"))
-                .key('d')
-                .danger()
-                .preview(cmd)
-        };
-        acts.push(act);
-    }
+    let names = std::slice::from_ref(&row.name);
+    let change_action = match row.manager {
+        _ if row.source == t("skill.unverified") => None,
+        GH => {
+            let args = change::upgrade_args(names, &row.root);
+            acts.push(
+                ActionItem::new(t("skill.act_update"))
+                    .key('u')
+                    .preview(command("gh", &args)),
+            );
+            Some(Change::Upgrade)
+        }
+        VERCEL => {
+            let args = change::remove_args(names, false, row.root == home.join(".agents/skills"));
+            acts.push(
+                ActionItem::new(t("skill.act_remove"))
+                    .key('d')
+                    .danger()
+                    .preview(command("npx skills", &args)),
+            );
+            Some(Change::Uninstall { all_agents: false })
+        }
+        _ => None,
+    };
     let cmp = acts.len();
     acts.extend([
         ActionItem::new(t("skill.act_host_config")).key('c'),
         ActionItem::new(t("skill.act_back")),
     ]);
-    while let Some(i) = picker::dock(&notes, &acts, &row.0)? {
+    while let Some(i) = picker::dock(&notes, &acts, &row.name)? {
         if i == cmp {
-            let mut ls = invocation::guidance(&[row], home).unwrap_or_else(|e| vec![e]);
-            ls.extend(invocation::claude_skill_lines(&row.0, ctx.0, ctx.1));
+            let ls = invocation::guidance(&[row], home).unwrap_or_else(|e| vec![e]);
             picker::message(t("skill.title_source_host_config"), &ls)?;
-        } else if i == 0 && wr {
-            let s = ObjectArgs::of(row.1, &row.0, &disp(&row.5));
-            let r = pack::change(&s, (false, row.1 == VERCEL, false, false), ctx);
-            let code = r.unwrap_or_else(|e| app::stop(&e))?;
+        } else if i == 0
+            && let Some(action) = change_action
+        {
+            let s = ObjectArgs::of(row.manager, &row.name, &disp(&row.root));
+            let r = change(&s, Target::Skill, action, false, ctx);
+            let code = r.unwrap_or_else(|e| stop(&e))?;
             operation::return_if_needed(code == ExitCode::SUCCESS)?;
             return Ok(picker::Flow::Reload);
         } else {
@@ -402,7 +446,7 @@ pub(super) fn open_skill(row: &Skill, home: &Path, ctx: Ctx<'_>) -> io::Result<p
 fn view_inventory(
     (sel, scs, scope_notices): (&ObjectArgs, &[Scope], &[String]),
     (home, show, mode): (&Path, bool, Option<SkillMode>),
-    ctx: Ctx<'_>,
+    ctx: Context<'_>,
 ) -> Io {
     let col_keys = [
         "skill.col_skill",
@@ -433,12 +477,18 @@ fn view_inventory(
         writeln!(io::stderr(), "{msg}")?;
     }
     if show && let [row] = rows.as_slice() {
-        let same: Vec<_> = all.iter().filter(|e| e.0 == row.0 && *e != *row).collect();
+        let same: Vec<_> = all
+            .iter()
+            .filter(|e| e.name == row.name && *e != *row)
+            .collect();
         let inv = invocation::lines(row, home);
-        let cl = invocation::claude_skill_lines(&row.0, ctx.0, ctx.1);
         if cli::output_format() == operation::OutputFormat::Json {
             let sm: Vec<_> = same.iter().map(|o| o.line()).collect();
-            let doc = serde_json::json!({"name":row.0,"manager":row.1,"mode":row.mode(),"source":row.2,"version":row.3,"path":disp(&row.4),"scope":disp(&row.5),"same_name":sm,"hosts":inv,"claude":cl});
+            let doc = serde_json::json!({
+                "name": row.name, "manager": row.manager, "mode": row.mode(),
+                "source": row.source, "version": row.version, "path": disp(&row.path),
+                "scope": disp(&row.root), "same_name": sm, "hosts": inv
+            });
             return operation::emit_json(&doc).map(|()| ExitCode::SUCCESS);
         }
         let cat = catalog::builtin().map_err(io::Error::other)?;
@@ -447,7 +497,7 @@ fn view_inventory(
         for o in same {
             dispatch::print(&tf1("skill.same_name_line", "line", &o.line()))?;
         }
-        inv.iter().chain(&cl).try_for_each(|l| dispatch::print(l))?;
+        inv.iter().try_for_each(|l| dispatch::print(l))?;
         return Ok(ExitCode::SUCCESS);
     }
     if !show && cli::output_format() != operation::OutputFormat::Text {
@@ -462,7 +512,7 @@ fn view_inventory(
         }
     }
     if show {
-        app::stop_code(
+        stop_code(
             if rows.len() > 1 { 3 } else { 4 },
             t("skill.err_missing_or_ambiguous"),
         )
@@ -470,8 +520,8 @@ fn view_inventory(
         Ok(ExitCode::SUCCESS)
     }
 }
-pub(super) fn catalog(ln: &Launch, sc: &Scope, mgr: &str, src: &str) -> Res<Vec<Member>> {
-    let dir = sc.1.to_string_lossy().into_owned();
+fn catalog(ln: &Launch, sc: &Scope, mgr: &str, src: &str) -> Res<Vec<Member>> {
+    let dir = sc.skills.to_string_lossy().into_owned();
     let mut args: Vec<String> = if mgr == GH {
         ["skill", "install", src, "--dir", &dir]
             .map(str::to_owned)
@@ -484,7 +534,7 @@ pub(super) fn catalog(ln: &Launch, sc: &Scope, mgr: &str, src: &str) -> Res<Vec<
     }
     names(&query(ln, sc, &args, mgr == GH)?, mgr)
 }
-pub(super) fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
+fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
     if !Path::new(src).is_absolute() {
         let n = t("skill.notice_network_query");
         let w = match cli::output_format() {
@@ -502,7 +552,7 @@ pub(super) fn package(mgr: &str, src: &str, sc: &Scope) -> Res<Io> {
         if cli::output_format().emit_keys(&["skill.col_member", "skill.col_skill_name"], &cells)? {
             return Ok(ExitCode::SUCCESS);
         }
-        let d = disp(&sc.1);
+        let d = disp(&sc.skills);
         let vs = [("source", src), ("manager", mgr), ("dir", &d)];
         dispatch::print(&tf("skill.pack_header", &vs))?;
         rows.iter()
@@ -521,16 +571,16 @@ fn manifest(dir: &Path) -> Res<Vec<u8>> {
     fs::read(&p).map_err(|e| format!("{} · {e}", disp(&p)))
 }
 fn mutation_paths<'a>(sc: &Scope, names: impl IntoIterator<Item = &'a String>, mgr: &str) -> Res {
-    if let Some(wt) = &sc.3 {
-        let cur = dispatch::worktree(&sc.2.path, &dispatch::home()?.path)?;
+    if let Some(wt) = &sc.worktree {
+        let cur = dispatch::worktree(&sc.start.path, &dispatch::home()?.path)?;
         ok_or(&cur == wt, t("cap_skills.err_changed_after_preview"))?;
     }
-    dispatch::check_leaf(&sc.0.path, &sc.1, true)?;
+    dispatch::check_leaf(&sc.cwd.path, &sc.skills, true)?;
     for n in names {
-        dispatch::check_leaf(&sc.0.path, &sc.1.join(n).join("SKILL.md"), false)?;
+        dispatch::check_leaf(&sc.cwd.path, &sc.skills.join(n).join("SKILL.md"), false)?;
     }
     if mgr == VERCEL {
-        let (a, lock) = pack::vercel_lock_path(sc)?;
+        let (a, lock) = shared::vercel_lock_path(sc)?;
         dispatch::check_leaf(&a, &lock, false)?;
     }
     Ok(())

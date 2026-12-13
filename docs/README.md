@@ -15,9 +15,8 @@ This directory maintains the current product specification, architecture boundar
 - [Product Spec](design/native-first-rebuild.md): Product positioning, scope, configuration workflow, error handling, and development boundaries.
 - [Interaction & CLI](design/interaction.md): Shared command shape, object targeting, filtering, language flags, preview and native handoff, output formats, and exit codes.
 - [Terminal UI](design/terminal-ui.md): Zero-`ratatui` inline rendering, navigation, action dock, pack column alignment, operation transcript, colors, and width rules.
-- [Architecture](design/architecture.md): Native-first principles, object identity, shared engine, pre-write refusal, localization, and dependencies.
-- [Skills & Plugins](design/skills-and-plugins.md): Default skill roots, host capability packs, per-host plugins, and read-only comparison matrices.
-- [Claude Code Instances](design/claude-code-instances.md): Single installation with multiple isolated configuration profiles.
+- [Architecture](design/architecture.md): Native-first principles, object identity, shared operations, pre-write checks, localization, and dependencies.
+- [Skills & Plugins](design/skills-and-plugins.md): Shared skill roots, host capability packs, Codex plugins and marketplaces, and read-only host settings.
 - [Terminal Agent Discovery](design/terminal-agent-discovery.md): Built-in and user-defined agent discovery and display rules.
 
 ## Development & Verification

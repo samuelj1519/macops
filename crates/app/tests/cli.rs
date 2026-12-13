@@ -140,7 +140,7 @@ fn short_aliases_and_clean_subcommands_work_offline() {
 fn retired_and_invalid_commands_exit_before_touching_native_tools() {
     let env = TestEnv::new("cli-retired");
     let log = env.root.join("native.log");
-    for tool in ["chezmoi", "mise", "gh", "npx", "claude", "codex", "brew"] {
+    for tool in ["chezmoi", "mise", "gh", "npx", "codex", "brew"] {
         env.write_exec(
             &format!("bin/{tool}"),
             &format!(
@@ -152,6 +152,20 @@ fn retired_and_invalid_commands_exit_before_touching_native_tools() {
 
     let retired: &[&[&str]] = &[
         &["recommend"],
+        &["agent", "pin", "codex"],
+        &["agent", "show", "kimi", "--id", "codex"],
+        &["app", "pin", "codex"],
+        &["plugin", "ls", "--host", "retired"],
+        &["pack", "install", "test/pack", "--host", "retired"],
+        &["plugin", "install", "a@demo"],
+        &["plugin", "uninstall", "a@demo"],
+        &["market", "remove", "demo"],
+        &[
+            "plugin", "install", "a@demo", "--host", "codex", "--layer", "user",
+        ],
+        &["plugin", "enable", "a@demo"],
+        &["plugin", "disable", "a@demo"],
+        &["plugin", "upgrade", "a@demo"],
         &["tldr"],
         &["cap", "skill", "list"],
         &["cap", "pack", "list"],
