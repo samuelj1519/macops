@@ -21,7 +21,8 @@ This directory maintains the current product specification, architecture boundar
 
 ## Development & Verification
 
-- [Implementation Plan](development/native-first-rebuild-plan.md): v0.1.0 baseline, settled decisions, phase completion record, and known limits.
+- [Implementation Plan](development/native-first-rebuild-plan.md) separates the `dbf8597` baseline, proposed changes, review scope and implementation order.
+- [Decision tests](development/decision-tests.md) define independent expectations, counterexamples and acceptance for each change.
 - [Verification & Acceptance](development/verification.md): Review roles, Cargo check gates, 12 safety redline contracts, and real-host acceptance scenarios.
 - [Invariants & Property Tests](development/invariants-and-proofs.md): Model freeze and drift lessons, pure-logic proofs, and historical bug-to-test mapping.
 - [Native Tools Reference](development/native-tools.md): Direct metadata locations, write commands, and readback paths for each native tool.

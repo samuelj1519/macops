@@ -8,7 +8,7 @@ This document defines the responsibilities of native tools, shared modules and u
 
 `mo` provides uniform object naming, action discovery, and scope selection. Installation, removal, plugin marketplaces, configuration, and persistent state belong to the native tools that actually own those objects: Homebrew, npm, pnpm, mise, `chezmoi`, `gh skill`, Vercel Skills CLI, and Codex plugin commands. Adapters are partitioned by native tool and are responsible for reading facts, generating native `argv`, and reading results back. `app`, `agent`, `skill`, `pack`, `plugin`, `market`, and `config` are filtered views over those adapters — never add an intermediate category manager layer or duplicate mise invocations separately for `app` and `agent`.
 
-`mo` does not duplicate responsibilities native tools already own: no sandboxing around read-only queries, no hashing of binaries or directory trees, no pre-launch inode/ctime diffing, and no locks or transactions around native commands. mise config resolution, Homebrew locks, and `chezmoi` state DB locks remain with the native tools. `mo` enforces only the pre-write refusals needed to prevent acting on the wrong target (see [Pre-Write Refusal](#pre-write-refusal)).
+Native tools own configuration resolution, locks and writes. No query sandbox wrapper, hashing of executables or directory trees, snapshot-wide inode/time comparison, extra locks or transactions. Recheck only [identity, containment and target type](#pre-write-refusal). The path rules below distinguish evidence of identity from a change to unrelated metadata.
 
 Expose the native verb with a short gloss when users need to tell similar actions apart.
 
@@ -35,18 +35,75 @@ When a user specifies only a name and one source fails to verify whether it matc
 
 ## Core Pipeline
 
-| Responsibility | Implementation |
+### Design boundary
+
+The target below replaces the inconsistent decisions recorded against `dbf8597`. It describes the next implementation. Keep the current [native command contracts](../development/native-tools.md) and [dependencies](#dependencies-and-runtime).
+
+| Option | Consequence | Decision |
+| --- | --- | --- |
+| Patch each caller, retaining name lists and strings | Smallest diff, but preview and final check can still apply different installation rules. A shared retry cannot recover a lost root. | Use only for isolated corrections with no shared decision. |
+| Introduce a single generic manager and universal action plan | Forces first installs, configuration edits, multi-member selection and native-only handoff into one schema. Duplicates ownership. | Reject. |
+| Keep per-action decisions next to the native records and reuse the existing runner | Selection, preview, final check and readback consume the same bound choice. Only process mechanics and output are shared. | Adopt incrementally. Remove duplicate candidate scans, checks and label lookups with their last callers. |
+
+### Facts and decisions
+
+These are responsibilities, not a required set of new types. Reuse existing records where they carry the evidence. Prefer named fields and exhaustive variants for decisions that can change the target. Keep raw CLI arguments at the boundary.
+
+| Owner | Input and result | Invariant |
+| --- | --- | --- |
+| CLI and picker | Verb, exact ID or user text, supplied filters and starting directory | Preserve explicit choices and omitted arguments. Return the selected record, never a display string. |
+| Native adapter | Current records and gaps, each attached to a source, root or member | Distinguish present, known absent and unverified. A verified absence requires a complete relevant query. |
+| Domain resolver | Eligible sources for this verb, observed aliases, groups, versions and registrations | Produce no match, a unique choice with capability, genuine alternatives or an unresolved choice. Read-only exact matches never fall through to a writable alias. |
+| Domain action | Selection, affected members, provenance, fixed or delegated scope, expected facts and native invocation | One invocation-local plan. A fixed choice uses the shared key. For native scope selection keep the candidate roots separate until identified. Never turn their joined display value into an object key. |
+| `dispatch::Operation` and `terminal::handoff` | Plan's machine action ID, label, impact, program, argv, cwd and environment delta | Render the same invocation for preview and execution. Only the chosen native writer may perform the requested change. |
+| Adapter and result renderer | Fresh observation under that plan, independent native status, business result and observed change | Adapter establishes facts. Runner controls retry count and exit precedence. Renderer never infers outcomes from a translated description. |
+
+1. Restrict discovery by action and explicit constraints **before** querying. Do not load npm for mise-only `unuse`. Keep unrelated diagnostics local. If a gap could conceal another match, retain the uncertainty even if one row is visible. Read-only views may show partial results with diagnostics.
+2. Bind a selection or first-install spec. Distinguish a target, an affected native group and a choice delegated to the tool. If the native command cannot express the requested granularity, stop before launch. Do not expand a subset, split it into independent writes or substitute another manager.
+3. The menu and direct entry share the domain eligibility rule. Run it on the initial facts, then on fresh relevant facts after the last required external query. Compare with the original selection. Recheck the three [refusal conditions](#pre-write-refusal) immediately before the writer. A changed selection stops this attempt. Refresh starts a new decision. Preserve native prompts and cancellation.
+4. Only start the write once. Separate **native status** (not started, status unknown, exited with code), **verification** (satisfied, confirmed other result, unverified, handoff only) and **change** (observed, unchanged, unknown). Partial effects can coexist with failure. An explicit outcome replaces hidden state passed alongside a `(changed, text)` result. Call the observation with the original action plan on every attempt.
+5. Retry only an unverified required observation once, without a second write. Never turn absence in an unreadable root into a successful removal. Known retention after skill removal is a domain failure. Known retention after `forget` can be a valid native answer. [Exit precedence](interaction.md#output-and-exit-codes) stays independent of changed or unchanged. Interruptions restore the terminal. Re-query before any new action.
+
+No background job, saved transaction or cross-tool sequence is needed. `lang` updates only its preference file. `skill doctor --fix` may remove only identified local dangling links. They preview their own effects without inventing a native invocation.
+
+Use Rust enums where needed for `ProjectContext` (outside, verified worktree, unverified with reason), `ActionId` (stable operation) and `ReadbackOutcome` (verdict and supporting evidence). Retain native records and required fields for exhaustive matching at decision points. Prefer existing path helpers. Keep syntax validation in clap and business validation in the domain. Keep existing metadata parsers, standard library concurrency and inline terminal rendering. An async runtime, second parser stack or UI framework cannot recover discarded selection evidence.
+
+### Decisions after native success
+
+Each plan declares whether to **verify a required effect** or **report the state after native handling**. Both need an observable original target. Native failure or lost status takes [exit precedence](interaction.md#output-and-exit-codes). Report any verified partial effects separately. The owning adapter applies the following rules after native zero.
+
+| Condition | Result and exit | Extra query |
+| --- | --- | --- |
+| All required effects hold | 0. Report the verified effects and separately whether anything changed. | None |
+| A named install member is absent from a complete inventory at the selected root, upgrade lost a known member, the installed package differs from the exact requested version, or `unuse` provably reduced a neighbor count | Verification failed, 5. Keep the compatible `readback unverified` marker and identify the proven discrepancy and affected items. No substitution from adjacent installs or other roots. | None |
+| At least one selected skill is confirmed present after shared or private pack removal | 1. Report retained and removed skills individually. Apply [host rules](skills-and-plugins.md) for a residual private source lock alone. | None |
+| The action promises a state report and that state is known | 0. Retained, unchanged or absent can be reported. Claim fulfillment only when the requested effect was observed. | None |
+| Required query failed, actual scope is unknown, source or path evidence conflicts, or identity is unresolved | Diagnose and classify fresh facts again. If still unknown, report pending verification and 5. | One read-only retry of the original plan |
+
+**Which promise applies.** Targeted skill installs, whole-pack requests and upgrades require the S1 and S2 inventory and source checks. Absence in a complete inventory is a known missing member. Missing locks or fields, conflicting paths or a gh row with inconsistent origin leave identity unverified. Report per-root observations for delegated members. `pack native` is handoff only. Market registration and refresh require a matching registration. Confirmed absence from a complete inventory fails verification (5, no retry).
+
+App and agent lifecycle actions report the selected installation's actual state, with separate verification of explicit exact package versions. For mise `unuse` report whether the request remains and protect neighbors. Report config file and management status in the same root. Still managed after `forget` is valid. Plugins report the actual installed state of the same ID. A complete `market remove` query showing the same registration reports still registered (0, no retry). Only confirmed absence warrants a removal claim. A different source under the same name leaving identity uncertain requires the unknown branch.
+
+For multiple members retain each result. A proven required-effect mismatch takes precedence over other unknowns, with confirmed retention on skill removal taking priority at 1. A terminal verdict does not retry due to another unknown member. Otherwise retry unknowns once. For unmet, partial or unknown outcomes show the original target and how to check it read-only. Pause for inspection in interactive mode. Never initiate a corrective write on a nonzero result.
+
+### Paths and ownership
+
+| Question | Required information |
 | --- | --- |
-| Identification | `object::ObjectKey` holds the full identity. `object::Selector` matches the supplied fields. |
-| Business rules | Each domain owns its records and actions. For instance, `config` checks managed membership and `plugin` resolves the selected Codex home and marketplace. |
-| Native operation | `dispatch::Operation` holds the object, command, working directory, environment and impact. `run_plan` previews them and calls the adapter's final check before launch. |
-| Terminal and result | `terminal::handoff` runs the native command. `dispatch::readback` checks the same key when the adapter supplies a readback function. |
+| What did the user specify? | Preserve original spelling, whitespace and argument boundaries. Resolve relative paths against the documented caller or project root. A fully absolute marketplace path requires no caller lookup. Do not trim a valid name into another target. |
+| Are these two existing locations the same? | Compare resolved paths, and where needed local file identity, after checking whether the native operation addresses a link or its target. Never derive a target directory from the display name when a native record supplies the path. |
+| To which layer does it belong? | Keep native entry path, declaration layer and resolved target separately. A global mise entry linked to a project remains global. Compare equivalent spellings of `MISE_GLOBAL_CONFIG_FILE`, `MISE_DATA_DIR` and reported paths consistently. |
+| Can this leaf be created? | For a permitted missing leaf use a verified existing parent and the exact remaining components. Distinguish missing from inaccessible. Verify containment and type. Do not require the future file to exist. |
+| What may be printed? | Display shortening and localization occur after selection. A formatted path, missing key or translated label cannot establish equality. |
 
-When adding an action, define its eligibility once and use it for both the menu and the direct command. Keep native argument construction and effect checks in the adapter. Exercise both paths against the same expected scope, command and final state.
+`dbf8597` already records device and inode for directories and additional size/time data for files in `dispatch::Identity`. This differs from the former blanket wording. The design permits identity evidence where it determines the actual selected object or scope. Metadata drift alone adds no fourth refusal rule. Audit existing comparisons against their consumers before changing them. Preserve tests for meaningful target changes. No guarantee extends across process launch.
 
-Finish native discovery before the final local checks. Revalidate the selected object, worktree and path types, then hand off once. A failed readback permits one more read of the same key. Native handoff without readback reports only the native outcome.
+### Native admission and readback
 
-Multi-step cross-tool workflows are executed step by step by the user. `mo` exposes standalone native actions and prints next-step hints only when actually applicable — never stateful automatic cross-tool transactions or in-flight journals.
+- Homebrew uses its prefix, kind, rack and native package ID. Only its install check interprets a matching rack directory as occupied. npm uses its package metadata under the selected prefix. pnpm uses the actual direct-member group. A top-level `share` directory alone cannot occupy an npm or pnpm package. Apply the same predicate at planning and recheck. If the native group is not uniquely addressable, stop and show the actual scope.
+- For mise keep the requested spelling, declaring layer and installed version distinct. Limit Node discovery to relevant sources. An unrelated Python selector cannot invalidate a verified Node request. An environmental override may leave the active origin unknown. Retain other confirmed rows. To remove a request compare the selected file and the multiplicity of neighboring requests. To uninstall compare exact installed paths and keep declarations.
+- For chezmoi retain the lexical target relative to the verified destination. Resolve home aliases without accepting unrelated roots. Preserve the one-file boundary, the shared `blocked_write` decision and the no-write behavior of a refused target. See [configuration query scope](#configuration-query-scope).
+- For [terminal agents](terminal-agent-discovery.md) and [skills and plugins](skills-and-plugins.md), domain decisions define which records compete. Query one fresh inventory per required observation. Reuse its indexes only inside that observation.
 
 ## Reading Native Facts
 

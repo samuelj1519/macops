@@ -9,7 +9,7 @@ English | [简体中文](../zh-CN/design/native-first-rebuild.md)
 | Entry | User Task | Native Sources |
 | --- | --- | --- |
 | `app` | Inspect installs, versions, and locations; install, upgrade, uninstall | Homebrew, npm, pnpm, mise |
-| `agent` | Inspect terminal agent versions and launchers | mise, `PATH` |
+| `agent` | Identify launchers and versions, maintain supported built-ins | mise, `PATH` and read-only registration |
 | `skill`, `pack` | Inspect and manage individual skills (with mode & symlink doctor) and capability packs | `gh skill`, Vercel Skills CLI; default root is `.agents/skills` |
 | `plugin`, `market` | Manage Codex plugins and marketplaces | `codex plugin` and `~/.codex/config.toml` |
 | `config` | List managed files and current diffs; view, edit, single-file apply, re-add local edits | chezmoi |
@@ -23,12 +23,27 @@ Recommendations do not live inside the CLI: the dedicated `skills/mo` Agent Skil
 
 | User Task | Observable Completion Criteria |
 | --- | --- |
-| Edit a managed config file | Diff is visible by target path; writes affect only the selected file, and canceling leaves the file untouched |
+| Edit a managed config file | Diff is visible by target path; writes affect only the selected file, and canceling before handoff leaves the file untouched |
 | Handle same-named software | Node in mise and Node in Homebrew appear side by side; removing a project request (`unuse`) and removing an installed version (`uninstall`) have distinct actions, impacts, and readbacks |
 | Manage a Codex plugin | Preview identifies the Codex home, plugin ID, marketplace and source. The same selection is verified after the write. |
-| Install one skill member from a source | Pack and member are distinguishable; preview shows exact destination and granularity; when single-member install is unsupported, falls back to pack-level selection |
+| Install selected skills | Preview the source, members and known destination or explain who chooses it. Never expand a subset to a pack. Verify the selection within the actual root. |
 
 When one source cannot be verified, reliable results from other sources still display normally while missing evidence retains diagnostics. Changes to default behavior, release scope, or data responsibility require product sign-off and must be verified against [Verification & Acceptance](../development/verification.md).
+
+## What counts as success
+
+**Design target for the next implementation, based on `dbf8597`.** The [implementation plan](../development/native-first-rebuild-plan.md) separates outstanding differences from accepted behavior. Start with a user in a repository selecting `alpha` and `beta` from one source. A user-level copy of `alpha` cannot make a project install of just `beta` complete. Adding another entry for the same installed application must likewise leave one selectable installation.
+
+| Decision the user needs | Required evidence | If the evidence is missing |
+| --- | --- | --- |
+| Can I act on this item? | A valid target for the verb and its actual native scope. First installs use an explicit package spec and a destination. | Show verified facts, explain limitations, give a precise retry when possible. Never silently switch manager, version or root. |
+| What will the command affect? | A preview of the arguments and scope, including any group effect or choice left to the native tool. | Stop an implicit scope decision if project membership cannot be established. A known non-project directory permits the documented user default. |
+| Did it work? | Native status plus the [required facts for this action](skills-and-plugins.md). Check explicitly selected members at their actual destination. | Report observations by root. If required evidence is still missing after one read-only retry, preserve a native failure or exit `5` on native success. |
+| Can I try again? | Re-query the original target and distinguish unchanged, partial, unknown and confirmed effects. | Retain diagnostics. A new write requires a new explicit action. |
+
+A tool may choose **members** independently of **scope**. Native selection limits the claims we can make. The preview says which choices are open. The result never treats an existing file as proof that this invocation created it. Pure `pack native` handoff promises the native status only. The [selection rules](terminal-agent-discovery.md), [output contract](interaction.md) and [test cases](../development/decision-tests.md) define the checks for the other entries.
+
+Keep the seven entries, shell commands, bilingual output and local or explicit sources. No new agent host, remote discovery, automatic retry of writes or installation history is proposed. The only local writers owned by mo in this scope are the existing language preference and explicit cleanup of confirmed local dangling links. Package, plugin and managed configuration changes stay with their native owners.
 
 ## Configuration
 

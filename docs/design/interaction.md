@@ -7,7 +7,7 @@ Direct CLI commands and the interactive browser share the same object targeting,
 ## Two Usage Paths
 
 - When you know the action, run it directly: `mo <entry> <action> [target] [qualifiers] [--preview]`.
-- When you want to explore, run `mo` or `mo <entry>`: list -> detail and action dock -> native command -> readback result. When a write succeeds and readback is verified, the UI returns automatically to the object; on failure, unverified readback, or interruption, it pauses for a keypress. If the object was removed, it returns to the parent list.
+- When you want to explore, run `mo` or `mo <entry>`: list -> detail and action dock -> native command -> readback result. Return automatically after verified completion. Pause for a keypress on failure, unmet intent, partial effects, unresolved evidence or interruption. If the object was removed, it returns to the parent list.
 
 ## Help
 
@@ -103,24 +103,44 @@ When a terminal is attached, `mo` previews and then hands the terminal directly 
 
 Without a terminal, complete and unambiguous commands print the preview and execute immediately; `--preview` prints the same preview without executing (preview-only is never the silent non-TTY default). If a native tool cannot complete confirmation without a TTY, its failure is preserved rather than confirmed on its behalf. Non-interactive `app` writes require `--id`.
 
-Cancellation leaves targets untouched across all entries.
+Cancellation before handoff performs no write. After handoff preserve native status and check observable effects, including partial changes on interruption.
 
 ## Output and Exit Codes
 
-Interactive terminals display the inline UI and colored transcripts. `--json` outputs stable JSON to stdout for lists, details, previews, and results while writing diagnostics to stderr; preview JSON includes `argv`, `cwd`, environment deltas, and scope. `--format tsv` outputs a headered tab-separated list. Like `--preview`, `--json` never executes writes.
+Use `--json` or `--format json` for lists, details and previews. Neither executes writes. Use `--format tsv` for tabular lists. TSV alone **does not prevent writes**. Use `--preview` to inspect a write. At `dbf8597` some TSV details still produce human text. Prefer JSON for those details.
 
-On a failed JSON query, diagnostics and any native output fragments go to stderr. After a successful write, failed verification triggers one read-only recheck of the selected object. If required evidence is still missing, exit `5`. A native nonzero exit takes precedence.
+On a failed JSON query, diagnostics and any native output fragments go to stderr. After a write, only unresolved required evidence triggers one read-only recheck of the selected object. If required evidence is still missing, exit `5`. A native nonzero exit takes precedence.
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success, or interactive browse session exited normally |
-| Native code | Native command started; its exit status is returned verbatim (e.g., `130` for `SIGINT`) |
+| `0` | Requirements met, a known state reported as agreed, a successful pure handoff or a normal browse exit. Zero alone cannot establish change. |
+| Native nonzero code | Returned unchanged, including `130` for `SIGINT`. Native zero is subject to required checks. |
 | `1` | Domain error, such as incomplete skill arguments, a required interactive handoff or a skill still present after removal |
 | `2` | Usage error |
 | `3` | Ambiguous target with no interactive terminal |
 | `4` | Refused by `mo`: targetless or full/directory `apply`, out-of-bounds path, invalidated plan |
-| `5` | Readback remains unverified after a native write, or `skill doctor --fix` found unverified items or cleanup failures. This code alone does not prove a write occurred. |
+| `5` | Required effect failed verification or remains unresolved, or `skill doctor --fix` found unverified items or cleanup failures. This code alone does not prove a write occurred. |
 | `6` | Native program failed to start, or exit status unknown |
+
+### Interface target for S6
+
+| Entry | Contract |
+| --- | --- |
+| Queries | Preserve JSON keys, types and top-level shapes including grouped `pack show` arrays. Bare machine-mode `skill` follows `skill ls`. Failure without usable results leaves stdout empty. Partial results retain project, doctor and market diagnostics on stderr. |
+| Previews | Preserve each command's fields and argument boundaries. Generate the existing English `action` (e.g. `Install plugin` or `Apply`) from a stable action ID. Localize `action_label` and explanatory text only. Explain delegated choices in the impact. Keep `lang_set` with path, language and content, and `skill_doctor_fix` with removable and unverified items. Neither local action needs a fictitious native command. |
+| TSV | Preserve existing table headings, order, cell cleanup and the headerless `lang` row (language, source, path). For details and explicit previews falling back to text, use `Field` and `Value` columns. Emit each top-level JSON field with its compact JSON value, or one `result` row for a non-object. No raw tabs or newlines in cells. Use JSON for lossless argv. |
+| Execution and help | TSV without explicit preview preserves write behavior and native output. Explicit help exits 0. Missing the required `pack native` subcommand exits 2 in all formats. Retain browser groups and single-file apply exceptions. |
+
+Keep both Codex list schemas. The following order applies to TSV. JSON objects use the same field names with no key order requirement. In both languages headers stay English. Status values can be localized. Direct writes still require a host.
+
+| List | Host omitted | `--host codex` |
+| --- | --- | --- |
+| `plugin ls` | `Host / Plugin / Scope / Status` | `Plugin / Version / State / Marketplace` |
+| `market ls` | `Host / Marketplace / Source / Location` | `Marketplace / Source / Location` |
+
+In the plugin list, `Scope` is the market name and `Plugin` is the full ID. Missing versions in the explicit-host list display `—`. The JSON detail field `version` retains its nullable type.
+
+An invalidated plan exits 4. Incomplete skill business input remains 1. A failed launch or unknown wait returns 6 even if an observation finds effects. Confirmed retention after a successful skill removal command exits 1 without retry. Missing required evidence follows the single retry rule. [Judge fulfillment by action](architecture.md#decisions-after-native-success). Do not retry a confirmed mismatch. Record each action separately from the browser session exit.
 
 ## Results and Failures
 
@@ -128,7 +148,7 @@ Results present the native exit status and same-key readback separately: changed
 
 Next-step hints appear only when applicable. For example, after editing a managed source, suggest single-file `apply` when readback shows a pending change.
 
-Native `chezmoi forget` can exit `0` whether the user answers `no` or `yes`: readback checks the exact path and reports "still managed" vs. "forgotten", keeping the local file intact in both cases. When a write succeeds but readback fails, `mo` preserves the write status, lists the query error separately, and marks the result unverified (exit code `5`). Without evidence of effect, `mo` never claims success, cancellation, or rollback, and never re-runs the write command.
+Native `chezmoi forget` can exit `0` whether the user answers `no` or `yes`: readback checks the exact path and reports "still managed" vs. "forgotten", keeping the local file intact in both cases. When native succeeds but the required query still fails after a retry, `mo` preserves the write status, lists the query error separately, and marks the result unverified (exit code `5`). Without evidence of effect, `mo` never claims success, cancellation, or rollback, and never re-runs the write command.
 
 ## Status Words and Action Names
 

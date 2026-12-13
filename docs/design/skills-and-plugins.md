@@ -92,4 +92,52 @@ Codex does not merge same-named skills and may list duplicates simultaneously; G
 - Never directly rewrite native configs or copy plugin payloads.
 - Available verbs, member granularity, and config fields follow the active native command version.
 
+## Target behavior for the next implementation
+
+These decisions guide [S1, S2 and S5](../development/native-first-rebuild-plan.md) and their [acceptance cases](../development/decision-tests.md). At `dbf8597`, installation can drop the project diagnostic and pool names across roots. The terminal handoff returns a process status with no receipt identifying the user's choice. Treat the following as design requirements pending implementation.
+
+### S1 · Install into the intended root
+
+For `mo pack install owner/repo --member alpha --member beta`, an existing user copy of `alpha` cannot complete a project install that contains only `beta`. Preserve the selected manager, original source and requested members. Keep each possible root and its records separate, including in the preview. Never use a display string joining two roots as the identity of a destination.
+
+| Context | Decision before handoff |
+| --- | --- |
+| Explicit user scope | Use the user root. No project inference is needed. |
+| Explicit project scope | Require a verified project. Use gh for one member or the whole pack. Vercel does not provide this targeted project action here. Reject unsupported subsets without splitting the write or expanding it to the entire pack. |
+| Default Vercel scope, confirmed outside a repository | Use the user root and pass `--global`. |
+| Default Vercel scope, verified project | Preview both possible roots. In a terminal, leave the choice to Vercel and omit `--global`. |
+| Default scope depends on an unverified project | Explain why the worktree could not be established. Stop with 4 before generating a global write. Offer explicit user scope or a verified project. A Git include alone does not establish that the caller is outside a repository. |
+
+For noninteractive shared installation via Vercel, check first for explicit user scope and a member selection (one or more names or `--all-members`). Missing input returns 1. Preview can still show possible roots. Decide member selection independently of root selection.
+
+| Root | Members specified by the caller | Members chosen by the native tool |
+| --- | --- | --- |
+| Fixed | Require each member's native record, source and actual destination in this root. An unchanged complete set is valid. | Report observed members and changes in this root. Do not infer a requested count or cancellation. |
+| Delegated | Require evidence of the actual choice before applying the fixed-root check. A complete set in one root or a difference between snapshots does not identify the choice. | Report observations separately for each root. Leave the choice unknown without a receipt. |
+
+`--all-members` requests the entire pack. Check the full set when the native catalog establishes it, as for gh. Vercel's `--skill '*'` conveys intent. Without a complete source inventory, require an established root, at least one verified same-source record and verification of all known same-source destinations. Report the coverage limit. Native success with those checks satisfied can return 0 without claiming upstream completeness. Do not add a network lookup to infer the set.
+
+When native chooses the members, native zero with observations available per root can return 0 even if nothing changed. Retry a failed required query of the original candidate roots. Explicit members or a whole-pack request require evidence of the actual scope. Explain the potential for uncertain verification before interactive scope selection. For verifiable named members choose a supported scope explicitly as above.
+
+After the last lookup, recheck the chosen scope or allowed roots, the worktree if relevant and each target's uniqueness and type. Stop a stale plan with 4. [Distinguish confirmed absence from insufficient evidence](architecture.md#decisions-after-native-success) after handoff. A confirmed missing member in a complete inventory yields 5 without retry. Requery the same candidate roots once, read-only, only for insufficient evidence. After native success, unresolved evidence yields 5. Preserve native failures even if some files changed. Never retry the write or select another manager. `pack native` remains a direct handoff.
+
+### S2 · Update, remove and clean up
+
+- Group records by manager and root. Resolve ties interactively or return 3 without a terminal. A confirmed unrelated entry cannot block a targeted action. An unreadable possible competitor for the same destination precludes a unique choice. For a pack, include all known members from the selected source in that root.
+- Use the recorded directory for gh updates even when it differs from the skill name. Check that the native selector identifies that record uniquely. Recheck the original worktree, destination and type after the last query. Refuse an invalidated plan with 4. Read back the same members, paths and source. gh provides no uninstall here.
+- For Vercel updates, keep the recorded source, selected scope and known host impact in the preview. Preserve native handoff. For shared removal, confirm that the **original** root is still observable and that the selected paths and corresponding lock entries are absent. After native success, a confirmed remaining skill gives 1 without a retry. Conflicting or unavailable evidence follows the one-read retry and exit 5 rule. A different empty root cannot establish removal. Host-private packs use the separate lock and file rules above.
+- `skill doctor` preserves project and chezmoi diagnostics on stderr in text, JSON and TSV. An invalid explicit project directory permits no cleanup. If chezmoi ownership cannot be checked, refuse cleanup with 4. Before unlinking, verify that each previewed entry is still the same unmanaged dangling link in the selected root. Skip managed links. Report unresolved entries or failed cleanup with 5.
+
+### S5 · Operate on one Codex home
+
+Keep both list formats compatible, including the host column when the caller omits `--host`. Browsing and direct commands must agree on the selected home, market, plugin ID, local source and permitted action. Retain the explicit host requirement for direct writes.
+
+| Task | Required evidence |
+| --- | --- |
+| Install or remove a plugin | A complete market identity list, a unique local market and one matching `NAME@MARKET` with a usable local source. A relative source needs a verified native base. Recheck the selected home, market root, source and action before dispatch. Afterwards report the installed state for that ID separately from enabled state and version. |
+| Add a market | Match a comparable source uniquely or establish that it is new. Two unknown sources never match. Resolve absolute local paths independently of the caller directory. Resolve relative ones against the project or caller. Preserve significant spaces. Verify the registration by source afterwards. |
+| Refresh or remove a market | Match a unique name and source. Refresh requires a Git market. Preview known affected plugins and disclose gaps in the impact list. Check the same registration after refresh. Report removal only when a complete query confirms absence. If the same registration remains, report still registered and return 0 without retry after native success. |
+
+Distinguish an optional field omitted by Codex from a malformed value. Keep diagnostics for unrelated fields. If any row could change target identity or uniqueness, show read-only details and withhold the write. Config fallback cannot prove absence. After handoff, missing required evidence follows the same retry and exit rules as S1.
+
 [Product Spec](native-first-rebuild.md) · [Interaction & CLI](interaction.md) · [Native Tools Reference](../development/native-tools.md)

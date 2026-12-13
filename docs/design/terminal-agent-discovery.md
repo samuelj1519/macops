@@ -58,3 +58,36 @@ To check an installed version of a registered mise tool, run `mo app show --id h
 - ZCode with only a launcher script: show entry path with unknown version, never executing the script.
 - A missing name on `mo agent show` is a usage error. An unknown name cannot select another application.
 - Adding, editing, or removing user entries before listing: malformed configs, collisions, out-of-bounds links, and unsupported actions trigger no launches or writes, while built-in entries remain queryable.
+
+## Planned target selection for app and agent
+
+This is the S3 design after `dbf8597`. At that baseline, `mo app show codex` can count a Homebrew installation and its own launcher twice. An absent registration called Codex can also make an upgrade ambiguous. The following rules apply to existing targets. First installation uses the [native package specification and scope](../development/native-tools.md).
+
+### Evidence and ownership
+
+`agent` searches the catalog, registrations, launchers and relevant mise installs. Only verified built-in mise installs support writes through `agent`. `app` also considers native packages. For example, Homebrew can manage an installation that `agent` sees only as a launcher. An explicit manager or scope limits discovery from the start. Never query npm to decide a mise-only `unuse`.
+
+The adapter supplies the native key, version, installation path and evidence of launcher ownership. The shared resolver retains the match reason and distinguishes confirmed presence, confirmed absence and an incomplete query. For a registered mise tool, verify `install_path` from `mise --no-config ls --installed --json` against the resolved installs root, version directory and executable. Equivalent spellings of the data root must agree. Preserve the original paths for display.
+
+### Selection rules
+
+Apply the entrypoint, action and explicit filters first. Resolve identity before checking whether a write is allowed.
+
+| Condition | Decision and recovery |
+| --- | --- |
+| Exact native ID | Match the whole ID before parsing a supported version suffix. Preserve `npm:@deepseek-ai/dsh`. An exact npm package wins over a built-in alias. An exact registered `mise_id` reserves its read-only meaning even when absent. Retain competing native packages in `app` for explicit selection. |
+| Ordinary registration name or executable | A registration competes only with evidence of an installation or visible launcher. A known absent alias adds no candidate. For a visible registration without a mise ID, `agent show --id <executable>` disambiguates it from another display name. |
+| Launcher and package | Attach the launcher only with evidence of ownership, such as a target in the verified Homebrew keg's `bin` or the npm package's declared `bin` target. Preserve distinct installs and independent launchers. Names alone prove no relationship. A launcher grants neither a version nor a write action. |
+| Incomplete discovery | Show verified facts with the relevant diagnostic. If missing evidence can change uniqueness, refuse the write and suggest a narrower selector or a fresh query. Do not infer absence. Unrelated failures cannot block the action. ZCode alone needs no mise query. |
+| Requested version | Filter by exact version before counting matches. A different version or launcher alone cannot satisfy the query. Never widen a version-specific upgrade request to a global upgrade. |
+| Multiple equal candidates | Offer a terminal choice. Cancellation makes no write. Without a terminal, return 3 and print replayable selectors with manager, ID and scope or a read-only `agent show` command. Never drop a read-only match to obtain a writable one. |
+
+For both entrypoints, require an explicit version choice before uninstalling a mise agent. With multiple versions, offer each full ID or return 3 without a terminal. Even a sole version needs explicit selection. Reject indistinguishable paths for the same version. Each `action_targets` entry must reproduce the corresponding preview, using the global ID for upgrades and the full versioned ID for removals.
+
+Both entrypoints hand the selected mise key to one adapter. Recheck uniqueness, scope and type after the last query. On drift return 4 and refresh before choosing again. After one write, reread the selected installation and its versions. Preserve the native status and apply the [readback rules](interaction.md). Missing mise prevents delivery (6) but cannot hide a verified competing installation.
+
+### Acceptance contrasts
+
+- Add a launcher for the same Homebrew Codex or npm ZCode installation. `app show` must still find one package. Add a separate mise Codex alongside Homebrew and the short name must require selection.
+- Register a missing executable under the display name Codex beside one installed mise Codex. The short-name upgrade preview must stay the same. Make the alias independently visible and require disambiguation. Set its registered `mise_id` to `codex` and verify that no write falls through to the built-in alias.
+- Keep two versions, select one for removal and check that the other and the configured request survive. An invalid or unverifiable requested version must never select its neighbor.

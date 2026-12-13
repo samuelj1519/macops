@@ -8,6 +8,8 @@ This page specifies review and acceptance standards, unified check commands, tes
 
 Every increment corresponds to a task in the [Implementation Order](native-first-rebuild-plan.md#implementation-order). Starting from user actions and allowed changes, list the evidence that could change the verdict.
 
+Use the [decision tests](decision-tests.md) for the next design. Match each expectation to its implementation stage. Record approval against the exact design tree separately from implementation and product acceptance.
+
 | Role | Required judgments | Hold conditions |
 | --- | --- | --- |
 | Design & test design (non-author) | Verify real tasks, native capabilities, and settled boundaries. Define independent expectations and observation points for success, rejection, failure, and recovery. | Hold affected implementation when key semantics or required evidence are missing. |
@@ -40,7 +42,7 @@ To run a targeted test binary or case, invoke Cargo directly (for example, `carg
 
 The build checks both TOML catalogs and embeds the sorted rows. Runtime localization lives in `crates/app/src/i18n.rs` with embedded catalogs `crates/app/locales/{en,zh-CN}.toml` (English default; `zh-CN` configurable via `--lang`, `MO_LANG`, `~/.config/macops/config.toml`, or `mo lang <en|zh>`). `crates/app/tests/unit/i18n.rs` verifies that English and Simplified Chinese catalogs have identical key sets and placeholders, that language precedence resolves accurately, and that every static key referenced in source exists in `en.toml`.
 
-Standard tests are fully deterministic, offline, and independent of host tool versions. `native` tests probe local `chezmoi`, `mise`, `brew`, and terminal capabilities dynamically, recording `not_run` when prerequisites are absent. Place run logs and build outputs in Git-excluded `artifacts/` or `target/`; keep `artifacts/` only during review.
+Standard tests must be repeatable, offline and independent of host tools and parent TTY. S0 addresses a known parent TTY dependency. `native` tests probe local `chezmoi`, `mise`, `brew`, and terminal capabilities dynamically, recording `not_run` when prerequisites are absent. Place run logs and build outputs in Git-excluded `artifacts/` or `target/`; keep `artifacts/` only during review.
 
 ## Safety Red-Line Contracts
 
@@ -64,7 +66,7 @@ Every red line requires at least one contract test and one property test:
 | Explicit plugin writes | Direct writes require `--host codex`. An unsupported or missing host never starts the native program. | Vary host, home directory, marketplace, ID and action. |
 | Never read `~/.cursor` | No entrypoint accesses `~/.cursor`. | File-access trace across random command sequences. |
 | Separate `unuse` and `uninstall` | `unuse` removes only the chosen config request and keeps installs; `uninstall` removes only the exact full version and keeps config requests. | Random combinations of requests and installed versions. |
-| Exit codes | Pass native exit code through once launched; `mo` rejection, ambiguity, usage error, unverified readback, and launch failure exit 4, 3, 2, 5, and 6 respectively. | Random native exit codes and failure points. |
+| Exit codes | Preserve native nonzero. After native zero apply the [exit contract](../design/interaction.md#output-and-exit-codes), including confirmed skill retention (1) and failed or unresolved required verification (5). Refusal, ambiguity, usage error and launch or status failure exit 4, 3, 2 and 6. | Random native exit codes and failure points. |
 
 ## Real Entry Scenarios
 
@@ -85,4 +87,4 @@ Formal acceptance uses two isolated fixtures starting from identical state: one 
 | Codex selection | Use the same plugin ID under two isolated Codex homes and select one. Compare the dock preview with the direct command. | Only the selected market and home may change. Omitted host on a direct write stops before launch. |
 | Skills | User-level and project-level installs with sentinel files in `~/.cursor/skills` and `~/.codex/skills`. | Installs land only in `~/.agents/skills` or `<repo>/.agents/skills`; private directories remain untouched. |
 | Plugins | `codex plugin add` and `remove` on a Codex local marketplace. | Only the chosen plugin is installed/removed; readback matches full ID. |
-| Readback | Lose one required record after a successful write. Repeat with a nonzero native status or an unknown outcome. | One write at most. After a failed read, recheck the original key once. Unresolved evidence after native success gives 5. Preserve native errors. Unknown outcome or launch failure gives 6. |
+| Readback | Use the [readback cases](decision-tests.md#readback-counterexamples) to simulate known mismatches, missing evidence, native failure and unknown status. | At most one write. No retry on a known outcome. Retry only missing evidence once under the original plan. Preserve native nonzero. Unknown status or launch failure exits 6. |

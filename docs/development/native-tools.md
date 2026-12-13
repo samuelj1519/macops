@@ -21,7 +21,7 @@ Read `ROOT/*/SKILL.md` frontmatter; `gh` writes source metadata into skill files
 | --- | --- |
 | gh install | `gh skill install OWNER/REPO MEMBER --dir ROOT` (add `--from-local` for local sources). Takes one member; explicit whole-pack install replaces `MEMBER` with `--all` |
 | gh update | `gh skill update MEMBER --dir ROOT`; queries upstream (even with `--dry-run`). No uninstall in this version; never uninstall cross-tool |
-| Vercel install | `skills add SOURCE --agent codex --global --skill MEMBER [MEMBER…]`. Pass each selected member as a separate argument after one `--skill`. A full pack uses a literal `*`. Omit `--skill` for native selection. `--all` would select every host. Targeted project installs use gh |
+| Vercel install | `skills add SOURCE --agent codex [--global] --skill MEMBER [MEMBER…]`. Pass `--global` for the user root. For a native choice inside a verified worktree omit it. A successful exit is not a receipt for the chosen root. Pass each selected member as a separate argument after one `--skill`. A full pack uses a literal `*`. Omit `--skill` for native selection. `--all` would select every host. Targeted project installs use gh |
 | Vercel remove | `skills remove MEMBER --agent codex [--global]`; native tool may leave the shared directory behind—verify via readback |
 | Vercel update | For an interactive handoff, `skills update [MEMBER] --global --source SOURCE` targets one member or the installed members of that source. Project updates use `--project`. Other detected hosts can receive links or copies. Scripts must explicitly request native mode to hand off an update |
 
@@ -93,7 +93,7 @@ Verified with chezmoi `v2.73.3`. `D` is the `destDir` returned by bare `chezmoi 
 
 Every query except `target-path` evaluates `.chezmoiignore` and `.chezmoiignore.tmpl`.
 
-Write: `chezmoi edit|re-add|add|forget -- P` and `chezmoi apply --destination D --include=files --recursive=false -- P`. Preserve the native editor and confirmation prompts; committing dotfiles in git is outside config actions.
+Write: `chezmoi --destination D <verb> -- P` for `edit`, `re-add`, `add` or `forget` and `chezmoi --destination D apply --include=files --recursive=false -- P`. Preserve the native editor and confirmation prompts; committing dotfiles in git is outside config actions.
 
 - `apply` accepts only a single managed regular file inside `D`; missing target, full-tree, and directory `apply` are rejected at parse time—never entering the UI and never executing non-interactively.
 - Even with `--include=files --recursive=false`, native chezmoi may still replace a non-empty directory at the target with a source file, so pre-launch checks verify the target is inside `D` and is not a directory. Concurrent swaps after launch match running chezmoi directly; see [Architecture](../design/architecture.md).

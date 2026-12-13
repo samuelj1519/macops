@@ -21,7 +21,7 @@
 | --- | --- |
 | gh 安装 | `gh skill install OWNER/REPO MEMBER --dir ROOT`，本地加 `--from-local`。只收一个成员，显式整包用 `--all` 替换 MEMBER |
 | gh 升级 | `gh skill update MEMBER --dir ROOT`，会查上游（`--dry-run` 亦然）。本版没有卸载，不跨工具卸载 |
-| Vercel 安装 | `skills add SOURCE --agent codex --global --skill MEMBER [MEMBER…]`。多选时在一个 `--skill` 后逐个传入成员，整包传字面量 `*`，交给原生工具选择时省略 `--skill`。`--all` 会选中全部宿主。定点项目安装走 gh |
+| Vercel 安装 | `skills add SOURCE --agent codex [--global] --skill MEMBER [MEMBER…]`。用户级传 `--global`。在已核实工作树内交给原生选择时省略。成功退出无法证明选了哪个根。多选时在一个 `--skill` 后逐个传入成员，整包传字面量 `*`，交给原生工具选择时省略 `--skill`。`--all` 会选中全部宿主。定点项目安装走 gh |
 | Vercel 移除 | `skills remove MEMBER --agent codex [--global]`，原生可能保留共享目录，读回核对 |
 | Vercel 更新 | 交互确认后交付 `skills update [MEMBER] --global --source SOURCE`。指定成员只更新该项，省略成员会更新同源已装成员。项目范围改用 `--project`。其他已发现宿主可能收到链接或副本。脚本交接更新须显式使用原生模式 |
 
@@ -93,7 +93,7 @@ mo 只发现并显示各宿主的调用配置，不生成启停计划，不改 `
 
 除 `target-path` 外，所有查询都会求值 `.chezmoiignore` 与 `.chezmoiignore.tmpl`。
 
-写入：`chezmoi edit|re-add|add|forget -- P`，`chezmoi apply --destination D --include=files --recursive=false -- P`。保留原生编辑器和确认；dotfiles 的 git 提交不属于配置动作。
+写入：`chezmoi --destination D <动词> -- P`（`edit`、`re-add`、`add`、`forget`）和 `chezmoi --destination D apply --include=files --recursive=false -- P`。保留原生编辑器和确认；dotfiles 的 git 提交不属于配置动作。
 
 - `apply` 只接受 `D` 内单个已托管普通文件；无目标、全量和目录 `apply` 在解析时拒绝，不进界面，也不在无终端路径执行。
 - 即使同用 `--include=files --recursive=false`，原生仍可能用源文件替换目标处的非空目录，因此启动前复核目标在 `D` 内且不是目录。启动后的并发替换与直接运行 chezmoi 一致，见[主线](../design/architecture.md#主线)。

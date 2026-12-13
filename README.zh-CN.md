@@ -76,7 +76,7 @@ mo pack --help                                  # 离线查看 pack 子命令用
 - **只看不跑**：任何写操作附加 `--preview`，仅打印语义原生命令和作用范围，不启动底层工具。
 - **指定目标**。使用 `--manager`、`--id`、`--scope` 选择对象。配置使用目标路径，插件和市场的直接写命令须带 `--host codex`。无终端时遇到歧义会列出候选并以 `3` 退出。
 - **高频短动词**：常用子命令同时支持 `ls`、`add`、`update`、`rm` 短别名与 `list`、`install`、`upgrade`、`uninstall`。
-- **机器可读输出**：列表、详情与预览支持 `--json` 和 `--format tsv`（数据写入 stdout，诊断写入 stderr）。
+- 列表、详情和预览用 `--json`，此模式下写命令只预览。表格列表用 `--format tsv`。**单独使用 TSV 仍可能执行写入。** 只查看请加 `--preview`。见[输出与退出码](docs/zh-CN/design/interaction.md#输出与退出码)。
 
 ```sh
 mo config diff ~/.config/mise/config.toml

@@ -34,7 +34,7 @@ Press `Esc` to step back one level. Quit from the main menu with `q` or `Esc`. A
 | `Space` | Toggle a mark in multi-select lists |
 | `Tab` | Move down one row |
 
-Letter keys act as text input only when the search box is focused, and typed input is always visible — there is no hidden input buffer.
+Use `/` to start a search explicitly. At rest, digits select by number and navigation shortcuts retain their actions. Other unbound printable characters can start a visible search. The active search field receives text.
 
 ## Action Dock
 
@@ -48,7 +48,7 @@ The action dock at the bottom of a detail screen lists actions available for the
 | Native output | `── Native command` and `── Native output · <tool>` share the same divider style and magenta color; progress bars, prompts, and editors run directly on the native terminal |
 | Result | First line states the verdict (e.g., `✓ Uninstalled node 22.12.0`), followed by native exit status and same-key readback |
 
-When a menu-initiated write succeeds and readback is verified, the transcript stays in scrollback and `mo` automatically returns to the object's refreshed detail view; when a write fails, remains unverified, or is interrupted, `mo` shows `↵ Back` and waits for `Enter` or `Esc` before resuming browse mode. Uninstalled or forgotten objects return to the parent list. Direct CLI writes return to the shell after readback. `--preview` stops after the preview section.
+After verified completion of a menu action, the transcript stays in scrollback and `mo` automatically returns to the object's refreshed detail view. On failure, unmet intent, partial effects, unresolved evidence or interruption, `mo` shows `↵ Back` and waits for `Enter` or `Esc` before resuming browse mode. Uninstalled or forgotten objects return to the parent list. Direct CLI writes return to the shell after readback. `--preview` stops after the preview section.
 
 ## Color and Symbols
 
@@ -61,17 +61,12 @@ When a menu-initiated write succeeds and readback is verified, the transcript st
 | Native command & output boundaries | Magenta | `$` |
 | Secondary information | Bright black (`90`) | Plain |
 
-Only titles are bold. Color never carries meaning alone — every state has a dedicated symbol. Matrix cells use `✓` enabled, `·` disabled, `?` unverified, `⇄` same target, and `⌀` not found.
+Each state has a visible label. The skill matrix uses `✓` for applicable, `on` for enabled, `off` for disabled, `man` for restricted, `OFF` for globally disabled, `—` for not applicable and `?` for unverified.
 
 Any non-empty `NO_COLOR` disables ANSI color while preserving structure (`NO_COLOR=""` has no effect). When stdout or stderr is redirected, `TERM=dumb`, or `--json` / `--format tsv` is passed, `mo` emits plain text or machine-readable output without drawing the interactive UI. Color mode, interactivity, and display language are determined once at startup and shared across all output.
 
 ## Width
 
-| Terminal Width | Layout |
-| --- | --- |
-| `< 80` columns | List shows only name, status, and version, with manager abbreviation beside the name; matrices transpose |
-| `>= 80` columns | Show all distinguishing columns |
-
-Column compression follows each column's declared priority; distinguishing columns such as paths and IDs may compress but are never dropped. Paths elide the middle while preserving both head and tail. Degraded layouts separate fields with two ASCII spaces, never full-width spaces.
+Reflow from available cells and actual content. If a matrix cannot fit, show the facts under each skill. Keep the selection through a resize. Elide long paths in the middle where possible. The full argument remains available in the preview. The [terminal tests](../development/decision-tests.md) separate wide-layout assertions from normal 80-column use.
 
 References: [Clack Prompts](https://github.com/bombshell-dev/clack/tree/main/packages/prompts) start/end markers, [uv](https://docs.astral.sh/uv/reference/cli/) color detection, [GitHub CLI](https://cli.github.com/manual/gh_help_formatting) TTY vs. script formatting, and [NO_COLOR](https://no-color.org/).

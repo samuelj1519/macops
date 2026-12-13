@@ -76,7 +76,7 @@ mo pack --help                                  # Print offline usage for `pack`
 - **Preview without executing**: Append `--preview` to any write command to print the semantic native command and scope without running the underlying tool.
 - **Choose a target** with `--manager`, `--id` and `--scope`. For config, pass the target path. Direct plugin and marketplace writes require `--host codex`. Ambiguous requests without a terminal list candidates and exit `3`.
 - **Short verbs**: Common subcommands accept short aliases (`ls`, `add`, `update`, `rm`) alongside `list`, `install`, `upgrade`, and `uninstall`.
-- **Machine-readable output**: Lists, details, and previews support `--json` and `--format tsv` (data on stdout, diagnostics on stderr).
+- Use `--json` for lists, details and previews. Write commands in JSON mode only preview. For tabular lists use `--format tsv`. **TSV alone can execute a write.** Add `--preview` to inspect it first. See [output and exit codes](docs/design/interaction.md#output-and-exit-codes).
 
 ```sh
 mo config diff ~/.config/mise/config.toml
