@@ -71,7 +71,7 @@ mo config forget <家目录路径>
 
 mise 示例：`mo app unuse --manager mise --id node@22 --scope project --project-dir ./service`。`node@22` 是配置中的请求。预览显示选中的配置文件、mise 的 `--cd` 目录和完整命令，只在请求唯一时执行。同一请求在多份项目 TOML 中声明时，终端逐份列出来源并标出生效来源；无终端时列出候选并失败，脚本可用候选中配置文件的绝对路径作 `--scope`。同版本的多个安装路径无法用一条原生命令区分时，提示无法单独卸载。
 
-`mo app show --id <ID@VERSION> --manager mise --json` 按精确安装版本筛选终端 Agent。对于受管的内置 Agent，`action_targets` 给出升级所用的全局工具 ID 和卸载所用的完整安装版本。[用户登记的工具](terminal-agent-discovery.md#添加本机工具)仅供查看。
+`mo app show --id <ID@VERSION> --manager mise --json` 按精确安装版本筛选终端 Agent。对于受管的内置 Agent，`action_targets` 给出升级所用的全局工具 ID 和卸载所用的完整安装版本。对 mise Agent 执行 `mo app upgrade` 或 `mo agent upgrade` 时可传 `--bump`，跨固定版本或版本范围升至新版并同步更新 mise 全局配置（`--bump` 与 pnpm 的 `--latest` 互斥，且拒绝用于非 mise 管理器）。[用户登记的工具](terminal-agent-discovery.md#添加本机工具)仅供查看。
 
 ## 列表、筛选与入口归属
 

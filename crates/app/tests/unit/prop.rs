@@ -1668,12 +1668,12 @@ fn prop_builtin_agent_catalog_rejects_traversal_and_collisions() {
     let bad_execs = ["../evil", "a/b", "", "-flag", "tool\x07"];
     let bad_dirs = ["../escape", "/abs", "a/b", ""];
 
-    for case in 0..80 {
+    for case in 0..100 {
         let mut doc: serde_json::Value =
             serde_json::from_str(include_str!("../../catalog/agents.json")).unwrap();
         let arr = doc["agents"].as_array_mut().unwrap();
         let idx = rng.range(arr.len());
-        match rng.range(6) {
+        match rng.range(10) {
             0 => {
                 // Inject bad executable
                 arr[idx]["executable"] = serde_json::Value::String((*rng.pick(&bad_execs)).into());
@@ -1696,6 +1696,35 @@ fn prop_builtin_agent_catalog_rejects_traversal_and_collisions() {
             }
             4 => {
                 doc["skill_hosts"]["shared"][0]["agent"] = serde_json::json!("missing-tool");
+            }
+            5 => {
+                // Alternate with bad mise_directory
+                arr[0]["mise_alternates"] = serde_json::json!([
+                    { "id": "npm:@example/alt", "mise_directory": *rng.pick(&bad_dirs) }
+                ]);
+            }
+            6 => {
+                // Alternate with bad id
+                arr[0]["mise_alternates"] = serde_json::json!([
+                    { "id": "-bad-id", "mise_directory": "bad-id" }
+                ]);
+            }
+            7 => {
+                // Duplicate alternate id colliding with primary id
+                let dup_id = arr[0]["id"].as_str().unwrap().to_owned();
+                arr[1]["mise_alternates"] = serde_json::json!([
+                    { "id": dup_id, "mise_directory": "unique-alt-dir" }
+                ]);
+            }
+            8 => {
+                // Attach mise_alternates to non-mise agent (ZCode)
+                if let Some(z) = arr.iter_mut().find(|a| a["mise_directory"].is_null()) {
+                    z["mise_alternates"] = serde_json::json!([
+                        { "id": "npm:@example/z", "mise_directory": "npm-example-z" }
+                    ]);
+                } else {
+                    doc["schema_version"] = serde_json::json!(99 + case);
+                }
             }
             _ => {
                 // Corrupt schema version

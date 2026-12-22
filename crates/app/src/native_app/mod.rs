@@ -181,12 +181,13 @@ fn native_name(manager: Manager, name: &str) -> String {
     }
 }
 #[derive(Debug)]
-pub(crate) struct Notice(
-    pub(crate) Manager,
-    pub(crate) String,
-    pub(crate) bool,
-    pub(crate) bool,
-);
+pub(crate) struct Notice {
+    pub(crate) manager: Manager,
+    pub(crate) message: String,
+    pub(crate) incomplete: bool,
+    pub(crate) listed: bool,
+    pub(crate) target: Option<String>,
+}
 #[derive(Debug, Default)]
 pub(crate) struct Inventory {
     workspaces: BTreeMap<Manager, Workspace>,
@@ -245,6 +246,18 @@ impl Inventory {
         }
         if exact.is_empty() { named } else { exact }
     }
+    pub(crate) fn incomplete_for(&self, manager: Opt<'_>, target: Opt<'_>) -> bool {
+        self.notices.iter().any(|n| {
+            n.incomplete
+                && manager.is_none_or(|m| m == n.manager.name())
+                && match (n.target.as_deref(), target) {
+                    (None, _) | (_, None) => true,
+                    (Some(issue_name), Some(want)) => {
+                        notice_matches_target(n.manager, issue_name, want)
+                    }
+                }
+        })
+    }
     fn unique_global(&self, m: Manager) -> bool {
         let n: usize = self
             .entries
@@ -252,7 +265,11 @@ impl Inventory {
             .filter(|e| e.manager == m)
             .map(|e| e.scopes.len())
             .sum();
-        n == 1 && !self.notices.iter().any(|n| n.0 == m && n.2)
+        n == 1
+            && !self
+                .notices
+                .iter()
+                .any(|n| n.manager == m && n.incomplete && n.target.is_none())
     }
     fn ws(&self, m: Manager) -> Result<&Workspace> {
         self.workspaces
@@ -358,11 +375,11 @@ impl Inventory {
         for n in &inv.notices {
             let msg = tf(
                 "native_app.notice.pending",
-                &[("manager", n.0.name()), ("msg", &n.1)],
+                &[("manager", n.manager.name()), ("msg", &n.message)],
             );
             let _ = stop(&msg);
         }
-        if inv.entries.is_empty() && inv.notices.iter().any(|n| n.1 == nb) {
+        if inv.entries.is_empty() && inv.notices.iter().any(|n| n.message == nb) {
             return stop_code(6, nb);
         }
         match inv.install_plan(mgr, id, sc) {
@@ -371,19 +388,46 @@ impl Inventory {
         }
     }
 }
+fn notice_matches_target(manager: Manager, issue_name: &str, want: &str) -> bool {
+    match manager {
+        Manager::Brew => {
+            issue_name.eq_ignore_ascii_case(want)
+                || want
+                    .rsplit_once('/')
+                    .is_some_and(|(_, leaf)| issue_name.eq_ignore_ascii_case(leaf))
+        }
+        Manager::Npm | Manager::Pnpm => {
+            issue_name == want || node::package_spec(want).is_ok_and(|(pkg, _)| pkg == issue_name)
+        }
+    }
+}
 fn scan_manager(m: Manager) -> Inventory {
     let (mut inv, srcs) = (Inventory::default(), candidates(m));
-    let mut add = |text, listed| inv.notices.push(Notice(m, text, true, listed));
+    let mut add = |message, listed, target| {
+        inv.notices.push(Notice {
+            manager: m,
+            message,
+            incomplete: true,
+            listed,
+            target,
+        });
+    };
     if srcs.is_empty() {
         // An absent manager cannot contribute another target. A failed scan can.
         let missing = t("native_app.err.no_native_bin").into();
-        inv.notices.push(Notice(m, missing, false, false));
+        inv.notices.push(Notice {
+            manager: m,
+            message: missing,
+            incomplete: false,
+            listed: false,
+            target: None,
+        });
         return inv;
     }
     let ws = match Workspace::open() {
         Ok(w) => inv.workspaces.entry(m).or_insert(w),
         Err(r) => {
-            add(r, false);
+            add(r, false, None);
             return inv;
         }
     };
@@ -391,7 +435,7 @@ fn scan_manager(m: Manager) -> Inventory {
         let snap = match inspect(m, &entry, ws) {
             Ok(s) => s,
             Err(r) => {
-                add(format!("{} · {r}", entry.display()), false);
+                add(format!("{} · {r}", entry.display()), false, None);
                 continue;
             }
         };
@@ -408,7 +452,7 @@ fn scan_manager(m: Manager) -> Inventory {
                 .records
                 .iter()
                 .any(|rec| Path::new(&rec.key.scope) == sc);
-            add(msg, listed);
+            add(msg, listed, n.clone());
         }
         inv.entries.push(Arc::new(snap));
     }

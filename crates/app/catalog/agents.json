@@ -11,25 +11,38 @@
       "name": "Grok",
       "id": "http:grok",
       "executable": "grok",
-      "mise_directory": "http-grok"
+      "mise_directory": "http-grok",
+      "mise_alternates": [
+        { "id": "grok", "mise_directory": "grok" },
+        { "id": "aqua:x.ai/cli/grok", "mise_directory": "aqua-x-ai-cli-grok" }
+      ]
     },
     {
       "name": "agy (Antigravity CLI)",
       "id": "github:google-antigravity/antigravity-cli",
       "executable": "agy",
-      "mise_directory": "github-google-antigravity-antigravity-cli"
+      "mise_directory": "github-google-antigravity-antigravity-cli",
+      "mise_alternates": [
+        { "id": "aqua:google-antigravity/antigravity-cli", "mise_directory": "aqua-google-antigravity-antigravity-cli" }
+      ]
     },
     {
       "name": "Kimi",
       "id": "http:kimi",
       "executable": "kimi",
-      "mise_directory": "http-kimi"
+      "mise_directory": "http-kimi",
+      "mise_alternates": [
+        { "id": "npm:@moonshot-ai/kimi-code", "mise_directory": "npm-moonshot-ai-kimi-code" }
+      ]
     },
     {
       "name": "MiMo",
       "id": "http:mimo",
       "executable": "mimo",
-      "mise_directory": "http-mimo"
+      "mise_directory": "http-mimo",
+      "mise_alternates": [
+        { "id": "github:XiaomiMiMo/MiMo-Code", "mise_directory": "github-xiaomi-mi-mo-mi-mo-code" }
+      ]
     },
     {
       "name": "dsh",

@@ -1322,3 +1322,227 @@ esac
         "[tools]\nnode = \"22\"\n"
     );
 }
+
+#[test]
+fn prop_agent_upgrade_bump_supports_alternate_mise_backends_and_rejects_non_mise() {
+    let cases = [
+        ("kimi", "http:kimi", "http-kimi", "kimi"),
+        (
+            "kimi",
+            "npm:@moonshot-ai/kimi-code",
+            "npm-moonshot-ai-kimi-code",
+            "kimi",
+        ),
+        ("grok", "http:grok", "http-grok", "grok"),
+        ("grok", "grok", "grok", "grok"),
+        ("grok", "aqua:x.ai/cli/grok", "aqua-x-ai-cli-grok", "grok"),
+        ("mimo", "http:mimo", "http-mimo", "mimo"),
+        (
+            "mimo",
+            "github:XiaomiMiMo/MiMo-Code",
+            "github-xiaomi-mi-mo-mi-mo-code",
+            "mimo",
+        ),
+    ];
+    check_prop(
+        "agent upgrade --bump across alternate mise backends",
+        0xB041,
+        14,
+        |r| ((r.range(cases.len()), r.range(100)), (r.bool(), r.bool())),
+        |&((case_idx, patch), (app, changed))| {
+            let (alias, tool_id, dir, exe) = cases[case_idx];
+            let env = TestEnv::new("mise-bump-alt");
+            let before = format!("2.1.{patch}");
+            let after = format!("2.1.{}", patch + 1);
+            let rel = |version: &str| format!("xdg/data/mise/installs/{dir}/{version}/bin/{exe}");
+            let current = env.write_exec(&rel(&before), "#!/bin/sh\nexit 99\n");
+            let next = env.root.join(rel(&after));
+            let cfg = env.write(
+                "xdg/config/mise/config.toml",
+                &format!("[tools]\n\"{tool_id}\" = \"{before}\"\n"),
+            );
+            env.write_exec(
+                "bin/mise",
+                r#"#!/bin/sh
+set -eu
+[ "$1" = --cd ] && [ "$2" = "$PWD" ] && [ -d "$MISE_CEILING_PATHS" ] || exit 93
+shift 2
+printf '%s\n' "$*" >> "$HOME/log"
+if [ "$CHANGE" = yes ]; then
+    mkdir -p "$(dirname "$NEXT")"
+    cp "$CURRENT" "$NEXT"
+fi
+"#,
+            );
+            let domain = if app { "app" } else { "agent" };
+            let preview = env
+                .mo()
+                .args([domain, "upgrade", "--bump", "--id", alias, "--preview"])
+                .output()
+                .unwrap();
+            let pv_text = text(&preview);
+            let expected_cmd = format!("upgrade --global --bump {tool_id}");
+            if !preview.status.success()
+                || !pv_text.contains(&expected_cmd)
+                || env.home.join("log").exists()
+            {
+                return Err(format!("preview mismatch: {expected_cmd} vs {pv_text}"));
+            }
+            let out = env
+                .mo()
+                .env("CURRENT", &current)
+                .env("NEXT", &next)
+                .env("CHANGE", if changed { "yes" } else { "no" })
+                .args([domain, "upgrade", "--bump", "--id", alias])
+                .output()
+                .unwrap();
+            let log = fs::read_to_string(env.home.join("log")).unwrap_or_default();
+            if !out.status.success()
+                || log != format!("{expected_cmd}\n")
+                || !current.is_file()
+                || next.exists() != changed
+                || !fs::read_to_string(&cfg).unwrap().contains(tool_id)
+                || !text(&out).contains(&before)
+                || text(&out).contains(&after) != changed
+                || text(&out).contains("no change observed") == changed
+            {
+                return Err(format!(
+                    "changed={changed}, alias={alias}, tool_id={tool_id}, log={log:?}, out={}",
+                    text(&out)
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn upgrade_bump_conflicts_with_latest_and_rejects_non_mise() {
+    // --bump conflicts with --latest (clap usage error 2), and refuses non-mise apps (exit 4).
+    let env = TestEnv::new("mise-bump-reject");
+    let conflict = env.run(&[
+        "app",
+        "upgrade",
+        "--id",
+        "demo",
+        "--latest",
+        "--bump",
+        "--preview",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2), "{}", text(&conflict));
+    let non_mise = env.run(&[
+        "app",
+        "upgrade",
+        "--manager",
+        "homebrew",
+        "--id",
+        "homebrew/core/demo",
+        "--bump",
+        "--preview",
+    ]);
+    assert_eq!(non_mise.status.code(), Some(4), "{}", text(&non_mise));
+    assert!(stderr(&non_mise).contains("--bump"), "{}", text(&non_mise));
+}
+
+#[test]
+fn multi_backend_mise_agents_require_disambiguation_and_replay_selected_source() {
+    let env = TestEnv::new("mise-multi-backend");
+    let log = env.home.join("writes");
+    env.write_exec(
+        "xdg/data/mise/installs/http-kimi/2.8.1/kimi",
+        "#!/bin/sh\nexit 99\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/npm-moonshot-ai-kimi-code/2.10.2/node_modules/.bin/kimi",
+        "#!/bin/sh\nexit 99\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/http-grok/2.0.15/grok",
+        "#!/bin/sh\nexit 99\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/grok/2.0.25/grok",
+        "#!/bin/sh\nexit 99\n",
+    );
+    env.write_exec(
+        "bin/mise",
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *"config ls --json"*|*" ls "*) printf '[]\n'; exit 0 ;;
+esac
+[ "$1" = --cd ] && shift 2
+printf '%s\n' "$*" >> "$HOME/writes"
+"#,
+    );
+
+    // 1. Both Kimi backends appear in agent ls and app ls.
+    let agent_ls = env.run(&["agent", "ls"]);
+    assert!(agent_ls.status.success(), "{}", text(&agent_ls));
+    assert!(text(&agent_ls).contains("2.8.1") && text(&agent_ls).contains("2.10.2"));
+    let app_ls = env.run(&["app", "ls"]);
+    assert!(app_ls.status.success(), "{}", text(&app_ls));
+    let app_text = text(&app_ls);
+    assert!(
+        app_text.contains("http:kimi@2.8.1")
+            && app_text.contains("npm:@moonshot-ai/kimi-code@2.10.2"),
+        "{app_text}"
+    );
+
+    // 2. Ambiguous kimi upgrade exits 3 with zero writes and lists both keys.
+    for domain in ["agent", "app"] {
+        let amb = env.run(&[domain, "upgrade", "--id", "kimi", "--bump"]);
+        assert_eq!(amb.status.code(), Some(3), "{domain}: {}", text(&amb));
+        let msg = text(&amb);
+        assert!(
+            msg.contains("--manager mise --id http:kimi --scope global")
+                && msg.contains("--manager mise --id npm:@moonshot-ai/kimi-code --scope global"),
+            "{domain}: {msg}"
+        );
+    }
+    assert!(!log.exists(), "ambiguous multi-backend must not write");
+
+    // 3. Replaying npm:@moonshot-ai/kimi-code runs exactly once with --bump.
+    let kimi_npm = env.run(&[
+        "app",
+        "upgrade",
+        "--manager",
+        "mise",
+        "--id",
+        "npm:@moonshot-ai/kimi-code",
+        "--scope",
+        "global",
+        "--bump",
+    ]);
+    assert!(kimi_npm.status.success(), "{}", text(&kimi_npm));
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "upgrade --global --bump npm:@moonshot-ai/kimi-code\n"
+    );
+
+    // 4. Ambiguous grok upgrade exits 3; replaying --manager mise --id grok --scope global selects bare `grok`.
+    let grok_amb = env.run(&["agent", "upgrade", "--id", "grok", "--bump"]);
+    assert_eq!(grok_amb.status.code(), Some(3), "{}", text(&grok_amb));
+    let grok_msg = text(&grok_amb);
+    assert!(
+        grok_msg.contains("--manager mise --id http:grok --scope global")
+            && grok_msg.contains("--manager mise --id grok --scope global"),
+        "{grok_msg}"
+    );
+    let grok_sel = env.run(&[
+        "agent",
+        "upgrade",
+        "--manager",
+        "mise",
+        "--id",
+        "grok",
+        "--scope",
+        "global",
+        "--bump",
+    ]);
+    assert!(grok_sel.status.success(), "{}", text(&grok_sel));
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "upgrade --global --bump npm:@moonshot-ai/kimi-code\nupgrade --global --bump grok\n"
+    );
+}

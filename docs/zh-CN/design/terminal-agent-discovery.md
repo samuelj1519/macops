@@ -20,15 +20,17 @@
 | 名称 | 安装标识 | 入口 |
 | --- | --- | --- |
 | Codex | `aqua:openai/codex` | `codex`，详情提供本地插件和本地市场 |
-| Grok | `http:grok` | `grok`（安装目录为 `http-grok`） |
-| agy (Antigravity CLI) | `github:google-antigravity/antigravity-cli` | `agy` |
-| Kimi、MiMo、dsh | `http:kimi`、`http:mimo`、`npm:@deepseek-ai/dsh` | `kimi`、`mimo`、`dsh` |
+| Grok | `http:grok`（兼容 `grok`、`aqua:x.ai/cli/grok`） | `grok` |
+| agy (Antigravity CLI) | `github:google-antigravity/antigravity-cli`（兼容 `aqua:google-antigravity/antigravity-cli`） | `agy` |
+| Kimi | `http:kimi`（兼容 `npm:@moonshot-ai/kimi-code`） | `kimi` |
+| MiMo | `http:mimo`（兼容 `github:XiaomiMiMo/MiMo-Code`） | `mimo` |
+| dsh | `npm:@deepseek-ai/dsh` | `dsh` |
 | omp (Oh My Pi) | `github:can1357/oh-my-pi` | `omp` |
 | ZCode | `zcode` | `PATH` 上的 `zcode` |
 
-名称、入口、原生标识和技能宿主声明维护在 [内置 Agent 目录](../../../crates/app/catalog/agents.json)，随 mo 发布。
+名称、入口、原生标识、备选 mise 后端（`mise_alternates`）和技能宿主声明维护在 [内置 Agent 目录](../../../crates/app/catalog/agents.json)，随 mo 发布。
 
-对已核实的内置 mise 安装，升级运行 `mise upgrade --global <标识>`。卸载运行 `mise --no-config uninstall <标识>@<完整版本>`，保留配置请求。只在 `PATH` 上发现的入口不提供升级或卸载。Codex 插件和市场入口见[技能与插件](skills-and-plugins.md#插件)。mo 只维护终端 Agent，不读取 Cursor 桌面的目录。
+对已核实的内置 mise 安装，升级默认运行 `mise upgrade --global <标识>`；传入 `--bump`（或在详情动作坞按 `b`）时运行 `mise upgrade --global --bump <标识>`，用于跨固定版本或版本范围升至新版并同步更新 mise 全局配置。同一 Agent 存在多个已安装的 mise 后端时，交互模式提示选择，无终端模式以退出码 `3` 列出可直接重跑的 `--manager mise --id <标识> --scope global` 参数。卸载运行 `mise --no-config uninstall <标识>@<完整版本>`，保留配置请求。只在 `PATH` 上发现的入口不提供升级或卸载。Codex 插件和市场入口见[技能与插件](skills-and-plugins.md#插件)。mo 只维护终端 Agent，不读取 Cursor 桌面的目录。
 
 ## 添加本机工具
 

@@ -2416,3 +2416,101 @@ esac
         text(&exit23)
     );
 }
+
+#[test]
+fn prop_scoped_homebrew_notices_do_not_block_unrelated_app_upgrades() {
+    let broken_names = ["python-certifi", "whisper-cpp", "miniconda"];
+    let valid_targets = ["kimi", "grok", "mimo", "ripgrep"];
+    check_prop(
+        "scoped native notices isolate unrelated upgrades",
+        0xC052,
+        8,
+        |r| (r.range(broken_names.len()), r.range(valid_targets.len())),
+        |&(broken_idx, valid_idx)| {
+            let env = TestEnv::new("apps-scoped-notices");
+            let (brew, _, marker, base) = seed_brew_and_node_stubs(&env);
+            let path = format!("{}:{base}", env.bin.display());
+            // Valid Homebrew formula + valid mise agents.
+            seed_formula(&brew, "homebrew/core", "ripgrep", "14.1.1");
+            env.write_exec("bin/mise", "#!/bin/sh\nexit 0\n");
+            env.write_exec(
+                "xdg/data/mise/installs/http-kimi/2.8.1/kimi",
+                "#!/bin/sh\nexit 99\n",
+            );
+            env.write_exec(
+                "xdg/data/mise/installs/http-grok/2.0.15/grok",
+                "#!/bin/sh\nexit 99\n",
+            );
+            env.write_exec(
+                "xdg/data/mise/installs/http-mimo/0.1.18/mimo",
+                "#!/bin/sh\nexit 99\n",
+            );
+            // Broken Homebrew entries matching real local shapes:
+            // non-local symlink in Cellar and cask directory missing INSTALL_RECEIPT.json.
+            symlink("certifi", brew.join("Cellar/python-certifi")).unwrap();
+            symlink("whisper.cpp", brew.join("Cellar/whisper-cpp")).unwrap();
+            fs::create_dir_all(brew.join("Caskroom/miniconda/.metadata/py311")).unwrap();
+
+            let run = |args: &[&str]| env.mo().env("PATH", &path).args(args).output().unwrap();
+
+            // Unrelated valid target MUST succeed in preview (never blocked by unrelated brew issues).
+            let target = valid_targets[valid_idx];
+            let ok = run(&["app", "upgrade", "--id", target, "--preview"]);
+            if !ok.status.success() {
+                return Err(format!("unrelated {target} was blocked: {}", text(&ok)));
+            }
+
+            // Broken target itself MUST still be refused (exit 4, 0 writes).
+            let broken = broken_names[broken_idx];
+            let blocked = run(&["app", "upgrade", "--id", broken, "--preview"]);
+            if blocked.status.code() != Some(4) {
+                return Err(format!(
+                    "broken {broken} was not blocked: {:?}",
+                    text(&blocked)
+                ));
+            }
+            if broken == "miniconda" {
+                let qual = run(&[
+                    "app",
+                    "upgrade",
+                    "--id",
+                    "homebrew/cask/miniconda",
+                    "--preview",
+                ]);
+                if qual.status.code() != Some(4) {
+                    return Err(format!("qualified miniconda not blocked: {}", text(&qual)));
+                }
+            }
+            if marker.exists() {
+                return Err("preview executed native binary".into());
+            }
+            Ok(())
+        },
+    );
+
+    // Scope-wide failure (unreadable Cellar, target = None) MUST still block unrelated targets!
+    let env = TestEnv::new("apps-scope-wide-fail");
+    let (brew, _, _, base) = seed_brew_and_node_stubs(&env);
+    let path = format!("{}:{base}", env.bin.display());
+    env.write_exec("bin/mise", "#!/bin/sh\nexit 0\n");
+    env.write_exec(
+        "xdg/data/mise/installs/http-kimi/2.8.1/kimi",
+        "#!/bin/sh\nexit 99\n",
+    );
+    let cellar = brew.join("Cellar");
+    fs::create_dir_all(&cellar).unwrap();
+    fs::set_permissions(&cellar, fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = env
+        .mo()
+        .env("PATH", &path)
+        .args(["app", "upgrade", "--id", "kimi", "--preview"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&cellar, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        blocked.status.code(),
+        Some(4),
+        "scope-wide unreadable Cellar must still block:\n{}",
+        text(&blocked)
+    );
+}

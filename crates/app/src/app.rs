@@ -31,7 +31,7 @@ enum Verb {
     List,
     Show,
     Install,
-    Upgrade(bool),
+    Upgrade { latest: bool, bump: bool },
     Unuse,
     Uninstall,
 }
@@ -42,14 +42,15 @@ impl Verb {
     fn agent_intent(self) -> Option<Intent> {
         match self {
             Self::Show => Some(Intent::Show),
-            Self::Upgrade(_) => Some(Intent::Write(AgentAction::Upgrade)),
+            Self::Upgrade { bump, .. } => Some(Intent::Write(AgentAction::Upgrade { bump })),
             Self::Uninstall => Some(Intent::Write(AgentAction::Uninstall)),
             _ => None,
         }
     }
     fn title(self) -> &'static str {
         match self {
-            Self::Upgrade(_) => "upgrade",
+            Self::Upgrade { bump: true, .. } => "upgrade --bump",
+            Self::Upgrade { .. } => "upgrade",
             Self::Unuse => "unuse",
             Self::Uninstall => "uninstall",
             _ => t("app.verb.show"),
@@ -58,12 +59,13 @@ impl Verb {
 }
 struct AgentInstall {
     spec: &'static crate::catalog::BuiltinAgent,
+    tool_id: String,
     key: ObjectKey,
     version: String,
 }
 impl AgentInstall {
     fn upgrade_key(&self) -> ObjectKey {
-        ObjectKey::new("mise", &self.spec.id, "global")
+        ObjectKey::new("mise", &self.tool_id, "global")
     }
 }
 enum Item<'a> {
@@ -191,9 +193,18 @@ pub(crate) fn run(cmd: Option<&AC>, ctx: Context<'_>) -> IoCode {
         Some(AC::List(a)) => (Some(a), Verb::List, false),
         Some(AC::Show(a)) => (Some(a), Verb::Show, false),
         Some(AC::Install(w)) => (Some(&w.args), Verb::Install, w.preview),
-        Some(AC::Upgrade { latest, write: w }) => {
-            (Some(&w.args), Verb::Upgrade(*latest), w.preview)
-        }
+        Some(AC::Upgrade {
+            latest,
+            bump,
+            write: w,
+        }) => (
+            Some(&w.args),
+            Verb::Upgrade {
+                latest: *latest,
+                bump: *bump,
+            },
+            w.preview,
+        ),
         Some(AC::Unuse(w)) => (Some(&w.args), Verb::Unuse, w.preview),
         Some(AC::Uninstall(w)) => (Some(&w.args), Verb::Uninstall, w.preview),
     };
@@ -210,6 +221,9 @@ pub(crate) fn run(cmd: Option<&AC>, ctx: Context<'_>) -> IoCode {
             Ok(Choice::Target(s)) => s,
             Ok(Choice::Builtin(spec)) => return agent::show_application(spec, tty),
             Ok(Choice::Native(s, inventory)) => {
+                if matches!(verb, Verb::Upgrade { bump: true, .. }) {
+                    return stop_code(4, t("app.err.bump_mise_only"));
+                }
                 let (manager, id, scope) = s.parts();
                 let view = View::native(inventory);
                 return dispatch(&view, verb, Selector::new(manager, id, scope), preview, tty);
@@ -240,12 +254,19 @@ pub(crate) fn run(cmd: Option<&AC>, ctx: Context<'_>) -> IoCode {
     if verb == Verb::Unuse && mgr.is_some_and(|m| m != "mise") {
         return stop(t("app.err.unuse_mise_only"));
     }
+    if matches!(verb, Verb::Upgrade { bump: true, .. }) && mgr.is_some_and(|m| m != "mise") {
+        return stop_code(4, t("app.err.bump_mise_only"));
+    }
     if mgr == Some("mise") {
         let spec = id.and_then(agents::managed);
         match verb {
-            Verb::Upgrade(_) if spec.is_none() => return stop(t("app.err.mise_upgrade_direct")),
-            Verb::Upgrade(true) => return stop(t("app.err.mise_upgrade_no_latest")),
-            Verb::Upgrade(false) => return agents::deliver(&args, AgentAction::Upgrade, preview),
+            Verb::Upgrade { .. } if spec.is_none() => {
+                return stop(t("app.err.mise_upgrade_direct"));
+            }
+            Verb::Upgrade { latest: true, .. } => return stop(t("app.err.mise_upgrade_no_latest")),
+            Verb::Upgrade { bump, .. } => {
+                return agents::deliver(&args, AgentAction::Upgrade { bump }, preview);
+            }
             Verb::Uninstall if spec.is_some() || id.and_then(agents::versioned).is_some() => {
                 return agents::deliver(&args, AgentAction::Uninstall, preview);
             }
@@ -287,10 +308,11 @@ impl View {
                     let errors =
                         agents::builtins(view.session.as_ref(), specs, |spec, installs| {
                             for item in installs {
-                                let id = format!("{}@{}", spec.id, item.version);
+                                let id = format!("{}@{}", item.tool_id, item.version);
                                 let key = ObjectKey::new("mise", &id, "global");
                                 view.agents.push(AgentInstall {
                                     spec,
+                                    tool_id: item.tool_id,
                                     key,
                                     version: item.version,
                                 });
@@ -381,7 +403,13 @@ fn print_notices(v: &View) {
         let _ = stop(&tf1("app.notice.mise", "msg", &m));
     }
     for n in &v.native.notices {
-        let m = tf2("app.notice.manager", "manager", n.0.name(), "msg", &n.1);
+        let m = tf2(
+            "app.notice.manager",
+            "manager",
+            n.manager.name(),
+            "msg",
+            &n.message,
+        );
         let _ = stop(&m);
     }
 }
@@ -391,15 +419,22 @@ fn query_notices(v: &View) -> Vec<(String, String)> {
         .iter()
         .map(|e| ("mise".into(), mise::reason(e)));
     let i = v.world.notice.iter().map(|s| ("mise".into(), s.clone()));
-    let ns = v.native.notices.iter().filter(|n| n.2 && !n.3);
+    let ns = v
+        .native
+        .notices
+        .iter()
+        .filter(|n| n.incomplete && !n.listed);
     m.chain(i)
-        .chain(ns.map(|n| (n.0.name().into(), n.1.clone())))
+        .chain(ns.map(|n| (n.manager.name().into(), n.message.clone())))
         .collect()
 }
 fn exec_item(v: &View, verb: Verb, item: &Item<'_>, prev: bool, pause: bool) -> IoCode {
     if let Item::Native(snap, idx) = item {
         let act = match verb {
-            Verb::Upgrade(latest) => Action::Upgrade { latest },
+            Verb::Upgrade { bump: true, .. } => {
+                return stop_code(4, t("app.err.bump_mise_only"));
+            }
+            Verb::Upgrade { latest, .. } => Action::Upgrade { latest },
             Verb::Uninstall => Action::Uninstall,
             _ => return stop(t("app.err.no_native_write")),
         };
@@ -449,7 +484,7 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, prev: bool, tty: bool) -> I
         };
     }
     items.retain(|it| match verb {
-        Verb::Upgrade(_) => matches!(it, Item::Native(..) | Item::Agent(..)),
+        Verb::Upgrade { .. } => matches!(it, Item::Native(..) | Item::Agent(..)),
         Verb::Unuse => matches!(it, Item::Request(_)),
         Verb::Uninstall => !matches!(it, Item::Request(_)),
         _ => true,
@@ -468,7 +503,7 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, prev: bool, tty: bool) -> I
             }
             if sel.manager.is_some()
                 && !v.native.available()
-                && v.native.notices.iter().any(|n| n.1 == nb)
+                && v.native.notices.iter().any(|n| n.message == nb)
             {
                 return stop_code(6, nb);
             }
@@ -480,7 +515,7 @@ fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, prev: bool, tty: bool) -> I
     }
     let abs = sel.manager.is_some() && sel.scope.is_some_and(|s| Path::new(s).is_absolute());
     let pend = ((v.query_error.is_some() || v.world.notice.is_some()) && verb == Verb::Uninstall)
-        || v.native.notices.iter().any(|n| n.2);
+        || v.native.incomplete_for(sel.manager, sel.id);
     let one = items.len() == 1 && (verb == Verb::Show || (!pend || abs) && sel.id.is_some());
     let chosen = if one {
         print_notices(v);
@@ -565,7 +600,14 @@ fn actions_for(world: &World, item: &Item<'_>) -> Vec<(Verb, ActionItem)> {
         let act = ActionItem::new(vb.title()).key(ch).preview(cmd);
         (vb, if dng { act.danger() } else { act })
     };
-    let up = Verb::Upgrade(false);
+    let up = Verb::Upgrade {
+        latest: false,
+        bump: false,
+    };
+    let up_bump = Verb::Upgrade {
+        latest: false,
+        bump: true,
+    };
     match item {
         Item::Request(_) | Item::Node { .. } => {
             let (verb, shortcut) = if matches!(item, Item::Request(_)) {
@@ -585,9 +627,14 @@ fn actions_for(world: &World, item: &Item<'_>) -> Vec<(Verb, ActionItem)> {
             vec![mk(up, 'u', false, u), mk(Verb::Uninstall, 'x', true, d)]
         }
         Item::Agent(row) => {
-            let u = AgentAction::Upgrade.command_line(&row.spec.id);
+            let u = AgentAction::Upgrade { bump: false }.command_line(&row.tool_id);
+            let b = AgentAction::Upgrade { bump: true }.command_line(&row.tool_id);
             let d = AgentAction::Uninstall.command_line(&row.key.id);
-            vec![mk(up, 'u', false, u), mk(Verb::Uninstall, 'x', true, d)]
+            vec![
+                mk(up, 'u', false, u),
+                mk(up_bump, 'b', false, b),
+                mk(Verb::Uninstall, 'x', true, d),
+            ]
         }
         Item::Native(..) => vec![],
     }

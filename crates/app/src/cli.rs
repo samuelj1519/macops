@@ -263,8 +263,14 @@ pub(crate) enum AppCommand {
     Install(PreviewTarget),
     #[command(visible_alias = "update")]
     Upgrade {
-        #[arg(long, help = "Upgrade pnpm package to latest")]
+        #[arg(long, conflicts_with = "bump", help = "Upgrade pnpm package to latest")]
         latest: bool,
+        #[arg(
+            long,
+            conflicts_with = "latest",
+            help = "Upgrade mise agent past configured version range and update mise config"
+        )]
+        bump: bool,
         #[command(flatten)]
         write: PreviewTarget,
     },
@@ -285,7 +291,15 @@ pub(crate) enum AgentCommand {
     List,
     Show(NamedSel),
     #[command(visible_alias = "update")]
-    Upgrade(PreviewTarget),
+    Upgrade {
+        #[arg(
+            long,
+            help = "Upgrade mise agent past configured version range and update mise config"
+        )]
+        bump: bool,
+        #[command(flatten)]
+        write: PreviewTarget,
+    },
     #[command(visible_aliases = ["rm", "remove"])]
     Uninstall(PreviewTarget),
 }

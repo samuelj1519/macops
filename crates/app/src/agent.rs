@@ -23,7 +23,11 @@ pub(crate) fn run(cmd: Option<&AC>) -> IoCode {
             Intent::Show,
             false,
         ),
-        Some(AC::Upgrade(w)) => (w.args.resolve(), Intent::Write(Action::Upgrade), w.preview),
+        Some(AC::Upgrade { bump, write: w }) => (
+            w.args.resolve(),
+            Intent::Write(Action::Upgrade { bump: *bump }),
+            w.preview,
+        ),
         Some(AC::Uninstall(w)) => (
             w.args.resolve(),
             Intent::Write(Action::Uninstall),
@@ -51,7 +55,7 @@ pub(crate) fn run(cmd: Option<&AC>) -> IoCode {
     };
     match intent {
         Intent::Show => stop(&tf1("agent.err.not_found", "name", id)),
-        Intent::Write(Action::Upgrade) if inst::managed(id).is_none() => {
+        Intent::Write(Action::Upgrade { .. }) if inst::managed(id).is_none() => {
             stop(t("agent.err.upgrade_target"))
         }
         Intent::Write(Action::Uninstall) if args.manager.is_none() => {
@@ -131,6 +135,31 @@ impl Tool<'_> {
         [self.entry.name.into(), version, status.into(), source]
     }
     fn print(&self) -> io::Result<()> {
+        let distinct = distinct_tool_ids(self.installs);
+        let active_id = self
+            .launcher
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .and_then(|real| {
+                self.installs
+                    .iter()
+                    .find(|i| i.program.path == real)
+                    .map(|i| i.tool_id.as_str())
+            });
+        let display_id = active_id
+            .or_else(|| {
+                if distinct.len() == 1 {
+                    distinct.first().copied()
+                } else {
+                    None
+                }
+            })
+            .or(self.entry.id);
+        let show_tid = distinct.len() > 1
+            || self
+                .installs
+                .iter()
+                .any(|i| i.tool_id != self.entry.id.unwrap_or(""));
         if cli::output_format() != op::OutputFormat::Text {
             let [agent, version, status, source] = self.cells();
             let installs: Vec<_> = self
@@ -138,19 +167,30 @@ impl Tool<'_> {
                 .iter()
                 .map(|i| {
                     serde_json::json!({
-                        "version": i.version, "path": util::disp(&i.program.path)
+                        "tool_id": i.tool_id,
+                        "version": i.version,
+                        "path": util::disp(&i.program.path)
                     })
                 })
                 .collect();
             return op::emit_structured(&serde_json::json!({
-                "agent":agent,"id":self.entry.id,"executable":self.entry.executable,
+                "agent":agent,"id":display_id,"executable":self.entry.executable,
                 "version":version,"status":status,"source":source,
                 "launcher":self.launcher.as_deref().map(util::disp),"installs":installs,
             }));
         }
         dispatch::print(&self.cells().join(" · "))?;
         for i in self.installs {
-            dispatch::print(&format!("{} · {}", i.version, i.program.path.display()))?;
+            if show_tid {
+                dispatch::print(&format!(
+                    "{} · {} · {}",
+                    i.tool_id,
+                    i.version,
+                    i.program.path.display()
+                ))?;
+            } else {
+                dispatch::print(&format!("{} · {}", i.version, i.program.path.display()))?;
+            }
         }
         Ok(())
     }
@@ -237,7 +277,7 @@ fn show_tool(
     version: Option<&str>,
     interactive: bool,
 ) -> IoCode {
-    let needs_mise = entry.builtin.is_some_and(|s| s.mise_directory.is_some())
+    let needs_mise = entry.builtin.is_some_and(BuiltinAgent::has_mise)
         || users.iter().any(|u| u.mise_id.is_some());
     let session = needs_mise.then(|| mise::open(None));
     let specs = entry.builtin.map_or(&[][..], std::slice::from_ref);
@@ -261,7 +301,7 @@ fn show_tool(
         }
     }
     let Some(tool) = entry.discover(&inv) else {
-        if entry.builtin.is_some_and(|s| s.mise_directory.is_some())
+        if entry.builtin.is_some_and(BuiltinAgent::has_mise)
             && let Some(Err(e)) = session
         {
             return crate::mise::report_error(e);
@@ -276,15 +316,77 @@ fn show_tool(
     Ok(ExitCode::SUCCESS)
 }
 
+fn distinct_tool_ids(installs: &[inst::Installed]) -> Vec<&str> {
+    let mut ids = Vec::new();
+    for item in installs {
+        if !ids.contains(&item.tool_id.as_str()) {
+            ids.push(item.tool_id.as_str());
+        }
+    }
+    ids
+}
+
 #[derive(Clone, Copy)]
-enum DetailAction<'a> {
+enum DetailAction {
     Plugins,
     Markets,
-    Manage(Action, &'a str),
+    Manage(Action),
+}
+fn choose_manage_id(
+    tool: &Tool<'_>,
+    tool_ids: &[&str],
+    action: Action,
+) -> io::Result<Option<String>> {
+    if action == Action::Uninstall {
+        let rows: Vec<_> = tool
+            .installs
+            .iter()
+            .map(|v| {
+                let label = if tool_ids.len() > 1 {
+                    format!("{}@{}", v.tool_id, v.version)
+                } else {
+                    v.version.clone()
+                };
+                vec![label, util::disp(&v.program.path)]
+            })
+            .collect();
+        let hdr = [t("agent.col.version"), t("agent.col.path")];
+        let ttl = t("agent.title.choose_uninstall");
+        let Some(vi) = picker::choose_row(&hdr, &rows, ttl)? else {
+            return Ok(None);
+        };
+        return Ok(Some(format!(
+            "{}@{}",
+            tool.installs[vi].tool_id, tool.installs[vi].version
+        )));
+    }
+    if tool_ids.len() == 1 {
+        return Ok(Some(tool_ids[0].to_owned()));
+    }
+    let rows: Vec<_> = tool_ids
+        .iter()
+        .map(|tid| {
+            let vers = tool
+                .installs
+                .iter()
+                .filter(|v| v.tool_id == *tid)
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>()
+                .join(t("agent.list_sep"));
+            vec![(*tid).to_owned(), vers]
+        })
+        .collect();
+    let hdr = [t("agent.col.source"), t("agent.col.version")];
+    let ttl = t("agent.title.choose_upgrade");
+    let Some(ti) = picker::choose_row(&hdr, &rows, ttl)? else {
+        return Ok(None);
+    };
+    Ok(Some(tool_ids[ti].to_owned()))
 }
 fn application_detail(tool: &Tool<'_>) -> io::Result<()> {
     let mut actions = Vec::new();
     let act = |k, ch| ActionItem::new(t(k)).key(ch);
+    let tool_ids = distinct_tool_ids(tool.installs);
     if tool
         .entry
         .builtin
@@ -296,16 +398,36 @@ fn application_detail(tool: &Tool<'_>) -> io::Result<()> {
     if let Some(spec) = tool
         .entry
         .builtin
-        .filter(|s| s.mise_directory.is_some() && !tool.installs.is_empty())
+        .filter(|s| s.has_mise() && !tool.installs.is_empty())
     {
-        let upgrade = Action::Upgrade.command_line(&spec.id);
-        let remove = Action::Uninstall.command_line(&format!("{}@<version>", spec.id));
+        let up_target = if tool_ids.len() == 1 {
+            tool_ids[0]
+        } else {
+            "<tool>"
+        };
+        let rm_target = if tool_ids.len() > 1 {
+            "<tool>@<version>".to_owned()
+        } else {
+            let rm_base = if tool_ids.len() == 1 {
+                tool_ids[0]
+            } else {
+                spec.id.as_str()
+            };
+            format!("{rm_base}@<version>")
+        };
+        let upgrade = Action::Upgrade { bump: false }.command_line(up_target);
+        let upgrade_bump = Action::Upgrade { bump: true }.command_line(up_target);
+        let remove = Action::Uninstall.command_line(&rm_target);
         actions.push((
-            DetailAction::Manage(Action::Upgrade, &spec.id),
+            DetailAction::Manage(Action::Upgrade { bump: false }),
             act("agent.action.upgrade_global", 'u').preview(upgrade),
         ));
         actions.push((
-            DetailAction::Manage(Action::Uninstall, &spec.id),
+            DetailAction::Manage(Action::Upgrade { bump: true }),
+            act("agent.action.upgrade_global_bump", 'b').preview(upgrade_bump),
+        ));
+        actions.push((
+            DetailAction::Manage(Action::Uninstall),
             act("agent.action.uninstall_version", 'x')
                 .danger()
                 .preview(remove),
@@ -314,19 +436,31 @@ fn application_detail(tool: &Tool<'_>) -> io::Result<()> {
     let (keys, items): (Vec<_>, Vec<_>) = actions.into_iter().unzip();
     let [_, ver, st, src] = tool.cells();
     let mut fields = vec![
-        (t("agent.col.version"), ver),
-        (t("agent.col.status"), st),
-        (t("agent.col.source"), src),
+        (t("agent.col.version").to_owned(), ver),
+        (t("agent.col.status").to_owned(), st),
+        (t("agent.col.source").to_owned(), src),
     ];
     if let Some(path) = tool.launcher.as_deref() {
-        fields.push((t("agent.col.launcher"), util::disp(path)));
+        fields.push((t("agent.col.launcher").to_owned(), util::disp(path)));
     }
-    fields.extend(
-        tool.installs
+    let show_tid = tool_ids.len() > 1
+        || tool
+            .installs
             .iter()
-            .map(|i| (i.version.as_str(), util::disp(&i.program.path))),
-    );
-    let notes = picker::field_notes(&fields);
+            .any(|i| i.tool_id != tool.entry.id.unwrap_or(""));
+    fields.extend(tool.installs.iter().map(|i| {
+        let lbl = if show_tid {
+            format!("{} · {}", i.tool_id, i.version)
+        } else {
+            i.version.clone()
+        };
+        (lbl, util::disp(&i.program.path))
+    }));
+    let field_refs: Vec<(&str, String)> = fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let notes = picker::field_notes(&field_refs);
     if items.is_empty() {
         return picker::message(tool.entry.name, &notes);
     }
@@ -334,21 +468,9 @@ fn application_detail(tool: &Tool<'_>) -> io::Result<()> {
         match keys[i] {
             DetailAction::Plugins => _ = plugin::codex::view(None, None)?,
             DetailAction::Markets => _ = plugin::market::view(None)?,
-            DetailAction::Manage(action, tool_id) => {
-                let id = if action == Action::Uninstall {
-                    let rows: Vec<_> = tool
-                        .installs
-                        .iter()
-                        .map(|v| vec![v.version.clone(), util::disp(&v.program.path)])
-                        .collect();
-                    let hdr = [t("agent.col.version"), t("agent.col.path")];
-                    let ttl = t("agent.title.choose_uninstall");
-                    let Some(vi) = picker::choose_row(&hdr, &rows, ttl)? else {
-                        continue;
-                    };
-                    format!("{tool_id}@{}", tool.installs[vi].version)
-                } else {
-                    tool_id.to_owned()
+            DetailAction::Manage(action) => {
+                let Some(id) = choose_manage_id(tool, &tool_ids, action)? else {
+                    continue;
                 };
                 let sel = ObjectArgs::of("mise", &id, "global");
                 let result = inst::deliver(&sel, action, false)?;

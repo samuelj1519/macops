@@ -46,23 +46,31 @@ impl Session {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Installed {
+    pub(crate) tool_id: String,
     pub(crate) version: String,
     pub(crate) program: Program,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
-    Upgrade,
+    Upgrade { bump: bool },
     Uninstall,
 }
 
 impl Action {
-    fn args(self, id: &str) -> [String; 3] {
+    fn args(self, id: &str) -> Vec<String> {
         match self {
-            Self::Upgrade => ["upgrade", "--global", id],
-            Self::Uninstall => ["--no-config", "uninstall", id],
+            Self::Upgrade { bump: false } => vec!["upgrade".into(), "--global".into(), id.into()],
+            Self::Upgrade { bump: true } => {
+                vec![
+                    "upgrade".into(),
+                    "--global".into(),
+                    "--bump".into(),
+                    id.into(),
+                ]
+            }
+            Self::Uninstall => vec!["--no-config".into(), "uninstall".into(), id.into()],
         }
-        .map(str::to_owned)
     }
 
     pub(crate) fn command_line(self, id: &str) -> String {
@@ -71,28 +79,46 @@ impl Action {
 }
 
 pub(crate) type Inventory = BTreeMap<String, Vec<Installed>>;
-pub(crate) fn managed(id: &str) -> Option<&'static BuiltinAgent> {
-    catalog::builtin()
-        .ok()?
-        .agents
-        .iter()
-        .find(|s| s.id == id && s.mise_directory.is_some())
+pub(crate) fn managed(id: &str) -> Option<(&'static BuiltinAgent, &'static str, &'static str)> {
+    let agents = &catalog::builtin().ok()?.agents;
+    agents.iter().find_map(|s| {
+        let (tool_id, dir) = s.find_mise_source(id)?;
+        Some((s, tool_id, dir))
+    })
 }
-pub(crate) fn versioned(id: &str) -> Option<(&'static BuiltinAgent, &str)> {
+pub(crate) fn versioned(
+    id: &str,
+) -> Option<(&'static BuiltinAgent, &'static str, &'static str, &str)> {
     if managed(id).is_some() {
         return None;
     }
     let (tool, version) = id.rsplit_once('@')?;
-    Some((managed(tool)?, version))
+    let (spec, tool_id, dir) = managed(tool)?;
+    Some((spec, tool_id, dir, version))
 }
 pub(crate) fn hit_builtin(s: &BuiltinAgent, t: &str) -> bool {
-    s.id == t || s.executable.eq_ignore_ascii_case(t) || s.name.eq_ignore_ascii_case(t)
+    s.id == t
+        || s.executable.eq_ignore_ascii_case(t)
+        || s.name.eq_ignore_ascii_case(t)
+        || s.mise_alternates.iter().any(|a| a.id == t)
+}
+pub(crate) fn installed_source(
+    spec: &BuiltinAgent,
+    tool_id: &str,
+    dir: &str,
+) -> Res<Vec<Installed>> {
+    scan_source(&super::data_dir()?, tool_id, dir, &spec.executable)
 }
 pub(crate) fn installed(spec: &BuiltinAgent) -> Res<Vec<Installed>> {
-    if spec.mise_directory.is_none() {
+    if !spec.has_mise() {
         return Ok(Vec::new());
     }
-    scan_agent(&super::data_dir()?, spec)
+    let data = super::data_dir()?;
+    let mut all = Vec::new();
+    for (tool_id, dir) in spec.mise_sources() {
+        all.extend(scan_source(&data, tool_id, dir, &spec.executable)?);
+    }
+    Ok(all)
 }
 
 pub(crate) fn builtins(
@@ -101,19 +127,29 @@ pub(crate) fn builtins(
     mut visit: impl FnMut(&'static BuiltinAgent, Vec<Installed>),
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    if specs.iter().all(|sp| sp.mise_directory.is_none()) {
+    if specs.iter().all(|sp| !sp.has_mise()) {
         return errors;
     }
     let data = session.map_or_else(super::data_dir, |s| Ok(s.data_dir.clone()));
     match data {
         Ok(data) => {
             for sp in specs {
-                if sp.mise_directory.is_none() {
+                if !sp.has_mise() {
                     continue;
                 }
-                match scan_agent(&data, sp) {
-                    Ok(vs) => visit(sp, vs),
-                    Err(e) => errors.push(format!("{} · {}", sp.id, reason(&e))),
+                let mut rows = Vec::new();
+                let mut had_ok = false;
+                for (tool_id, dir) in sp.mise_sources() {
+                    match scan_source(&data, tool_id, dir, &sp.executable) {
+                        Ok(vs) => {
+                            had_ok = true;
+                            rows.extend(vs);
+                        }
+                        Err(e) => errors.push(format!("{tool_id} · {}", reason(&e))),
+                    }
+                }
+                if had_ok || !rows.is_empty() {
+                    visit(sp, rows);
                 }
             }
         }
@@ -139,7 +175,7 @@ pub(crate) fn launcher_in(raw: &OsStr, exe: &str) -> Option<PathBuf> {
 pub(crate) fn launcher(exe: &str) -> Option<PathBuf> {
     launcher_in(&env::var_os("PATH")?, exe)
 }
-fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
+fn scan_one(p: &Path, tool_id: &str, version: String, exe: &str) -> Res<Option<Installed>> {
     if !valid_version(&version) {
         return Ok(None);
     }
@@ -179,6 +215,7 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
         };
         if c.starts_with(p) {
             return Ok(Some(Installed {
+                tool_id: tool_id.to_owned(),
                 version,
                 program: Program::at(&c)?,
             }));
@@ -188,10 +225,7 @@ fn scan_one(p: &Path, version: String, exe: &str) -> Res<Option<Installed>> {
     verified(!linked, t("mise_agents.err.target_unverified"))?;
     Ok(None)
 }
-fn scan_agent(data: &Path, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
-    let Some(dir) = spec.mise_directory.as_deref() else {
-        return Ok(Vec::new());
-    };
+fn scan_source(data: &Path, tool_id: &str, dir: &str, exe: &str) -> Res<Vec<Installed>> {
     let root = data.join("installs").join(dir);
     let rerr = |p: &Path, e: &io::Error| err(super::read_file_msg(p, e));
     let Some(entries) = crate::util::read_dir_checked(&root).map_err(|e| rerr(&root, &e))? else {
@@ -201,7 +235,7 @@ fn scan_agent(data: &Path, spec: &BuiltinAgent) -> Res<Vec<Installed>> {
     for e in entries {
         let p = e.path();
         if let Ok(v) = e.file_name().into_string()
-            && let Some(r) = scan_one(&p, v, &spec.executable)?
+            && let Some(r) = scan_one(&p, tool_id, v, exe)?
         {
             rows.push(r);
         }
@@ -262,7 +296,7 @@ pub(crate) fn agent_inventory(
                 continue;
             }
             let normalized = installs_canon.join(tool_dir).join(ver);
-            match scan_one(&normalized, ver.into(), exe) {
+            match scan_one(&normalized, id, ver.into(), exe) {
                 Ok(Some(item)) => rows.push(item),
                 Ok(None) => {}
                 Err(e) => errs.push(format!("{id} · {}", reason(&e))),
@@ -279,18 +313,18 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
     if sel.manager.as_deref() != Some("mise") || sel.scope.as_deref() != Some("global") {
         return stop(t("mise_agents.err.need_manager_scope"));
     }
-    let (spec, ver) = match action {
-        Action::Upgrade => {
-            let Some(spec) = managed(id) else {
+    let (spec, tool_id, dir, ver) = match action {
+        Action::Upgrade { .. } => {
+            let Some((spec, tool_id, dir)) = managed(id) else {
                 return stop(t("mise_agents.err.not_managed"));
             };
-            (spec, None)
+            (spec, tool_id, dir, None)
         }
         Action::Uninstall => {
-            let Some((spec, version)) = versioned(id) else {
+            let Some((spec, tool_id, dir, version)) = versioned(id) else {
                 return stop(t("mise_agents.err.uninstall_need_ver"));
             };
-            (spec, Some(version))
+            (spec, tool_id, dir, Some(version))
         }
     };
     let vers = |rs: &[Installed]| {
@@ -302,7 +336,7 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
     let prep = || -> Res<_> {
         let s = super::open(None)?;
         let bin = Program::at(&s.mise)?;
-        let before = scan_agent(&s.data_dir, spec)?;
+        let before = scan_source(&s.data_dir, tool_id, dir, &spec.executable)?;
         let ok = !before.is_empty()
             && ver.is_none_or(|v| before.iter().filter(|r| r.version == v).count() == 1);
         verified(ok, t("mise_agents.err.target_unverified"))?;
@@ -321,9 +355,13 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
             "mise_agents.action.uninstall",
             t("mise_agents.impact.uninstall"),
         ),
-        Action::Upgrade => (
+        Action::Upgrade { bump: false } => (
             "mise_agents.action.upgrade",
             t("mise_agents.impact.upgrade"),
+        ),
+        Action::Upgrade { bump: true } => (
+            "mise_agents.action.upgrade_bump",
+            t("mise_agents.impact.upgrade_bump"),
         ),
     };
     let title = t(action_key);
@@ -337,16 +375,17 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
     )
     .with_action_id(i18n::t_en(action_key));
     let check = || {
-        let ok = bin.still_mise() && scan_agent(&s.data_dir, spec).is_ok_and(|a| a == before);
+        let ok = bin.still_mise()
+            && scan_source(&s.data_dir, tool_id, dir, &spec.executable).is_ok_and(|a| a == before);
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let after = match scan_agent(&s.data_dir, spec) {
+        let after = match scan_source(&s.data_dir, tool_id, dir, &spec.executable) {
             Ok(v) => v,
             Err(e) => return ReadbackOutcome::Unverified(reason(&e)),
         };
         let gone = ver.is_some_and(|v| !after.iter().any(|r| r.version == v));
-        if gone && let Some((v, dir)) = ver.zip(spec.mise_directory.as_deref()) {
+        if gone && let Some(v) = ver {
             match crate::util::present(&s.data_dir.join("installs").join(dir).join(v)) {
                 Ok(true) => {
                     return ReadbackOutcome::Unverified(

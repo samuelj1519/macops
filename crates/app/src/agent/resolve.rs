@@ -209,40 +209,62 @@ fn app_choice(
         .iter()
         .map(|(s, i)| Candidate::Native(s.records[*i].key.clone()))
         .collect();
-    let incomplete = matches!(intent, Intent::Write(_)) && inventory.notices.iter().any(|n| n.2);
+    let incomplete = matches!(intent, Intent::Write(_))
+        && (inventory.incomplete_for(None, Some(token))
+            || builtin.is_some_and(|s| inventory.incomplete_for(None, Some(&s.executable))));
     let only_builtin = candidates.is_empty() && users.is_empty();
     let choose_version = intent == Intent::Write(Action::Uninstall) && suffix.is_empty();
-    if precise
-        || !candidates
-            .iter()
-            .any(|c| matches!(c, Candidate::Native(k) if k.id == token))
-    {
+    let exact_native = candidates
+        .iter()
+        .any(|c| matches!(c, Candidate::Native(k) if k.id == token));
+    if precise || !exact_native {
         candidates.extend(
             users
                 .into_iter()
                 .map(|user| Candidate::registered(user, suffix)),
         );
-        if let Some(spec) = builtin.filter(|_| !only_builtin || choose_version) {
+        if let Some(spec) = builtin {
             let rows = agents::installed(spec).map_err(|e| (4, mise::reason(&e)))?;
+            let matching: Vec<_> = rows
+                .iter()
+                .filter(|row| suffix.is_empty() || suffix.strip_prefix('@') == Some(&row.version))
+                .collect();
             let mut add =
                 |id: &str| candidates.push(Candidate::Native(ObjectKey::new("mise", id, "global")));
-            let mut matching = rows
-                .iter()
-                .filter(|row| suffix.is_empty() || suffix.strip_prefix('@') == Some(&row.version));
-            if intent == Intent::Write(Action::Uninstall) {
-                for row in matching {
-                    add(&format!("{}@{}", spec.id, row.version));
+            match intent {
+                Intent::Write(Action::Uninstall) => {
+                    for row in &matching {
+                        add(&format!("{}@{}", row.tool_id, row.version));
+                    }
                 }
-            } else if matching.next().is_some() {
-                add(&format!("{}{suffix}", spec.id));
-            } else if intent == Intent::Show
-                && suffix.is_empty()
-                && let Some(launcher) = agents::launcher(&spec.executable)
-                && !native_rows
-                    .iter()
-                    .any(|(snap, idx)| snap.owns_launcher(*idx, &launcher))
-            {
-                candidates.push(Candidate::Launcher(spec));
+                Intent::Write(Action::Upgrade { .. }) => {
+                    let tids = distinct_tool_ids(&matching);
+                    if !only_builtin || tids.len() > 1 {
+                        for tid in tids {
+                            add(tid);
+                        }
+                    }
+                }
+                Intent::Show => {
+                    if !suffix.is_empty() {
+                        for row in &matching {
+                            add(&format!("{}@{}", row.tool_id, row.version));
+                        }
+                    } else if !only_builtin {
+                        let tids = distinct_tool_ids(&matching);
+                        if !tids.is_empty() {
+                            for tid in tids {
+                                add(tid);
+                            }
+                        } else if let Some(launcher) = agents::launcher(&spec.executable)
+                            && !native_rows
+                                .iter()
+                                .any(|(snap, idx)| snap.owns_launcher(*idx, &launcher))
+                        {
+                            candidates.push(Candidate::Launcher(spec));
+                        }
+                    }
+                }
             }
         }
     }
@@ -253,7 +275,7 @@ fn app_choice(
         candidates.swap_remove(index)
     } else if incomplete {
         return Err((4, t("app.err.query_incomplete").into()));
-    } else if only_builtin {
+    } else if only_builtin && (choose_version || candidates.is_empty()) {
         // Even a single version requires an explicit uninstall target.
         return Ok(None);
     } else if let Some(candidate) = candidates.pop() {
@@ -278,26 +300,28 @@ fn app_choice(
     Ok(Some(if key.manager == "mise" {
         Choice::Target(args)
     } else {
-        inventory.notices.retain(|n| n.0.name() == key.manager);
+        inventory
+            .notices
+            .retain(|n| n.manager.name() == key.manager);
         Choice::Native(args, inventory)
     }))
 }
 
-fn choose_uninstall_version(managed: &'static BuiltinAgent) -> Result<Option<Choice>, Failure> {
-    let rows = agents::installed(managed).map_err(|e| (4, mise::reason(&e)))?;
-    if rows.len() <= 1 {
-        return Ok(None);
+fn distinct_tool_ids<'a>(rows: &[&'a agents::Installed]) -> Vec<&'a str> {
+    let mut ids = Vec::new();
+    for row in rows {
+        if !ids.contains(&row.tool_id.as_str()) {
+            ids.push(row.tool_id.as_str());
+        }
     }
-    let mut cands: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            Candidate::Native(ObjectKey::new(
-                "mise",
-                &format!("{}@{}", managed.id, r.version),
-                "global",
-            ))
-        })
-        .collect();
+    ids
+}
+
+fn is_exact_non_alias(b: &BuiltinAgent, k: &str) -> bool {
+    b.find_mise_source(k).is_some() && !b.executable.eq_ignore_ascii_case(k)
+}
+
+fn choose_key_candidate(mut cands: Vec<Candidate>) -> Result<Option<Choice>, Failure> {
     let Some(idx) = choose(&cands)? else {
         return Ok(Some(Choice::Cancel));
     };
@@ -311,8 +335,143 @@ fn choose_uninstall_version(managed: &'static BuiltinAgent) -> Result<Option<Cho
     Ok(None)
 }
 
-pub(crate) fn recognize(
+fn choose_uninstall_version(
+    managed: &'static BuiltinAgent,
+    source: Option<(&'static str, &'static str)>,
+) -> Result<Option<Choice>, Failure> {
+    let rows = match source {
+        Some((tid, dir)) => agents::installed_source(managed, tid, dir),
+        None => agents::installed(managed),
+    }
+    .map_err(|e| (4, mise::reason(&e)))?;
+    if rows.len() <= 1 {
+        return Ok(None);
+    }
+    let cands: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            Candidate::Native(ObjectKey::new(
+                "mise",
+                &format!("{}@{}", r.tool_id, r.version),
+                "global",
+            ))
+        })
+        .collect();
+    choose_key_candidate(cands)
+}
+
+fn resolve_pinned_source(
+    raw: &ObjectArgs,
+    spec: &'static BuiltinAgent,
+    base: &str,
+    suffix: &str,
+) -> Option<(&'static str, &'static str)> {
+    let (tid, dir) = spec.find_mise_source(base)?;
+    if !spec.executable.eq_ignore_ascii_case(base) {
+        return Some((tid, dir));
+    }
+    if raw.manager.as_deref() == Some("mise") && raw.scope.as_deref() == Some("global") {
+        let ver = suffix.strip_prefix('@');
+        let present = agents::installed_source(spec, tid, dir)
+            .ok()?
+            .into_iter()
+            .any(|r| ver.is_none_or(|v| r.version == v));
+        if present {
+            return Some((tid, dir));
+        }
+    }
+    None
+}
+
+fn recognize_builtin(
     mut raw: ObjectArgs,
+    sp: &'static BuiltinAgent,
+    pinned_source: Option<(&'static str, &'static str)>,
+    suffix: &str,
+    intent: Intent,
+) -> Result<Choice, Failure> {
+    if intent == Intent::Show && suffix.is_empty() {
+        if raw.manager.is_some() && !sp.has_mise() {
+            return Err((1, t("app.err.no_match").into()));
+        }
+        return Ok(Choice::Builtin(sp));
+    }
+    if let Some((tid, dir)) = pinned_source {
+        if intent == Intent::Write(Action::Uninstall)
+            && suffix.is_empty()
+            && let Some(choice) = choose_uninstall_version(sp, Some((tid, dir)))?
+        {
+            return Ok(choice);
+        }
+        raw.id = Some(format!("{tid}{suffix}"));
+        raw.manager = Some("mise".into());
+        raw.scope.get_or_insert_with(|| "global".into());
+        return Ok(Choice::Target(raw));
+    }
+    if !sp.has_mise() {
+        raw.id = Some(format!("{}{suffix}", sp.id));
+        return Ok(Choice::Target(raw));
+    }
+    let rows = agents::installed(sp).map_err(|e| (4, mise::reason(&e)))?;
+    let refs: Vec<_> = rows.iter().collect();
+    let resolved_id = match intent {
+        Intent::Write(Action::Upgrade { .. }) => {
+            let tids = distinct_tool_ids(&refs);
+            if tids.len() > 1 {
+                let cands = tids
+                    .iter()
+                    .copied()
+                    .map(|tid| Candidate::Native(ObjectKey::new("mise", tid, "global")))
+                    .collect();
+                if let Some(choice) = choose_key_candidate(cands)? {
+                    return Ok(choice);
+                }
+            }
+            tids.first().copied().unwrap_or(&sp.id).to_owned()
+        }
+        Intent::Write(Action::Uninstall) if suffix.is_empty() => {
+            if let Some(choice) = choose_uninstall_version(sp, None)? {
+                return Ok(choice);
+            }
+            rows.first()
+                .map_or(sp.id.as_str(), |r| r.tool_id.as_str())
+                .to_owned()
+        }
+        Intent::Write(Action::Uninstall) | Intent::Show => {
+            if let Some(ver) = suffix.strip_prefix('@') {
+                let matching: Vec<_> = rows.iter().filter(|r| r.version == ver).collect();
+                if matching.len() > 1 {
+                    let cands = matching
+                        .iter()
+                        .map(|r| {
+                            Candidate::Native(ObjectKey::new(
+                                "mise",
+                                &format!("{}@{ver}", r.tool_id),
+                                "global",
+                            ))
+                        })
+                        .collect();
+                    if let Some(choice) = choose_key_candidate(cands)? {
+                        return Ok(choice);
+                    }
+                }
+                matching.first().map_or_else(
+                    || format!("{}{suffix}", sp.id),
+                    |r| format!("{}@{ver}", r.tool_id),
+                )
+            } else {
+                format!("{}{suffix}", sp.id)
+            }
+        }
+    };
+    raw.id = Some(resolved_id);
+    raw.manager = Some("mise".into());
+    raw.scope.get_or_insert_with(|| "global".into());
+    Ok(Choice::Target(raw))
+}
+
+pub(crate) fn recognize(
+    raw: ObjectArgs,
     domain: Domain,
     intent: Intent,
 ) -> Result<Choice, Failure> {
@@ -327,15 +486,19 @@ pub(crate) fn recognize(
     let builtin = catalog::builtin().map_err(|e| (4, e.to_owned()))?;
     let users = catalog::user(builtin).0;
     // A full native ID may itself contain '@'. Never split a known ID.
-    let exact = |k: &str| {
-        builtin.agents.iter().any(|b| b.id == k)
+    let exact_id = |k: &str| {
+        builtin
+            .agents
+            .iter()
+            .any(|b| b.id == k || b.find_mise_source(k).is_some())
             || users.iter().any(|u| u.mise_id.as_deref() == Some(k))
     };
     let (base, suffix) = tok
         .rsplit_once('@')
-        .filter(|(_, v)| intent.accepts_version(domain) && !v.is_empty() && !exact(tok))
+        .filter(|(_, v)| intent.accepts_version(domain) && !v.is_empty() && !exact_id(tok))
         .map_or((tok, ""), |(b, _)| (b, &tok[b.len()..]));
-    let precise = exact(base);
+    let precise = builtin.agents.iter().any(|b| is_exact_non_alias(b, base))
+        || users.iter().any(|u| u.mise_id.as_deref() == Some(base));
     let matches = |u: &UserAgent| {
         let needs_mise = raw.manager.is_some() || (intent == Intent::Show && !suffix.is_empty());
         matches_user(u, base, precise) && (!needs_mise || u.mise_id.is_some())
@@ -353,12 +516,17 @@ pub(crate) fn recognize(
     let spec = builtin
         .agents
         .iter()
-        .find(|b| b.id == base || !precise && agents::hit_builtin(b, base));
+        .find(|b| is_exact_non_alias(b, base))
+        .or_else(|| {
+            (!precise)
+                .then(|| builtin.agents.iter().find(|b| agents::hit_builtin(b, base)))
+                .flatten()
+        });
     if spec.is_none() && hits.is_empty() {
         return Ok(Choice::Target(raw));
     }
-    let managed_id = spec.filter(|s| s.mise_directory.is_some());
-    if domain == Domain::App && raw.manager.is_none() && managed_id.is_none_or(|s| s.id != base) {
+    let pinned_source = spec.and_then(|s| resolve_pinned_source(&raw, s, base, suffix));
+    if domain == Domain::App && raw.manager.is_none() && pinned_source.is_none() {
         if let Some(choice) = app_choice(
             tok,
             raw.scope.as_deref(),
@@ -383,25 +551,11 @@ pub(crate) fn recognize(
             return registered(hits.swap_remove(index), domain, intent, suffix);
         }
     }
-    if let Some(sp) = spec {
-        if intent == Intent::Show && suffix.is_empty() {
-            if raw.manager.is_some() && managed_id.is_none() {
-                return Err((1, t("app.err.no_match").into()));
-            }
-            return Ok(Choice::Builtin(sp));
+    match spec {
+        Some(sp) => {
+            let suf = suffix.to_owned();
+            recognize_builtin(raw, sp, pinned_source, &suf, intent)
         }
-        if intent == Intent::Write(Action::Uninstall)
-            && suffix.is_empty()
-            && let Some(managed) = managed_id
-            && let Some(choice) = choose_uninstall_version(managed)?
-        {
-            return Ok(choice);
-        }
-        raw.id = Some(format!("{}{suffix}", sp.id));
-        if managed_id.is_some() {
-            raw.manager = Some("mise".into());
-            raw.scope.get_or_insert_with(|| "global".into());
-        }
+        None => Ok(Choice::Target(raw)),
     }
-    Ok(Choice::Target(raw))
 }

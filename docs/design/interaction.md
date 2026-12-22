@@ -71,7 +71,7 @@ Full paths match exact raw names, preserving trailing spaces and shell metachara
 
 mise example: `mo app unuse --manager mise --id node@22 --scope project --project-dir ./service`. Here `node@22` is the configured request. Preview shows the selected config file, mise's `--cd` directory, and the full command, executing only when the request is unique. When the same request appears in multiple project TOML files, interactive mode lists every source and marks the active one; non-interactive mode lists candidates and fails so scripts can pass the candidate's absolute config file path as `--scope`. When multiple install paths share the exact same version and cannot be distinguished by a single native command, `mo` reports that individual uninstall is not possible.
 
-`mo app show --id <ID@VERSION> --manager mise --json` filters terminal agents by exact installed version. For managed built-in agents, `action_targets` gives the global ID for upgrade and the exact installed version for uninstall. [User registrations](terminal-agent-discovery.md#adding-local-tools) are read-only.
+`mo app show --id <ID@VERSION> --manager mise --json` filters terminal agents by exact installed version. For managed built-in agents, `action_targets` gives the global ID for upgrade and the exact installed version for uninstall. Pass `--bump` to `mo app upgrade` or `mo agent upgrade` to upgrade a mise agent past a pinned version or range and update the global mise config (`--bump` conflicts with pnpm's `--latest` and is rejected for non-mise managers). [User registrations](terminal-agent-discovery.md#adding-local-tools) are read-only.
 
 ## Lists, Filtering, and Entry Ownership
 

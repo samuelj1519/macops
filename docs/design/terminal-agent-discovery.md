@@ -20,15 +20,17 @@ Read the mise install directory even when the CLI is unavailable. Count a verifi
 | Name | Install ID | Entrypoint |
 | --- | --- | --- |
 | Codex | `aqua:openai/codex` | `codex`, with local plugins and marketplaces in detail |
-| Grok | `http:grok` | `grok` (install directory `http-grok`) |
-| agy (Antigravity CLI) | `github:google-antigravity/antigravity-cli` | `agy` |
-| Kimi, MiMo, dsh | `http:kimi`, `http:mimo`, `npm:@deepseek-ai/dsh` | `kimi`, `mimo`, `dsh` |
+| Grok | `http:grok` (also `grok`, `aqua:x.ai/cli/grok`) | `grok` |
+| agy (Antigravity CLI) | `github:google-antigravity/antigravity-cli` (also `aqua:google-antigravity/antigravity-cli`) | `agy` |
+| Kimi | `http:kimi` (also `npm:@moonshot-ai/kimi-code`) | `kimi` |
+| MiMo | `http:mimo` (also `github:XiaomiMiMo/MiMo-Code`) | `mimo` |
+| dsh | `npm:@deepseek-ai/dsh` | `dsh` |
 | omp (Oh My Pi) | `github:can1357/oh-my-pi` | `omp` |
 | ZCode | `zcode` | `zcode` on `PATH` |
 
-Names, entrypoints, native IDs, and skill-host declarations live in the [built-in agent catalog](../../crates/app/catalog/agents.json) shipped with `mo`.
+Names, entrypoints, native IDs, alternate mise backends (`mise_alternates`), and skill-host declarations live in the [built-in agent catalog](../../crates/app/catalog/agents.json) shipped with `mo`.
 
-For a verified built-in mise installation, upgrade runs `mise upgrade --global <id>`. Uninstall runs `mise --no-config uninstall <id>@<exact-version>` and keeps the configured request. Launchers found only on `PATH` have no upgrade or uninstall action. See [Plugins](skills-and-plugins.md#plugins) for Codex plugins and marketplaces. `mo` maintains terminal agents only and never reads Cursor desktop directories.
+For a verified built-in mise installation, upgrade runs `mise upgrade --global <id>`. Pass `--bump` (or press `b` in the detail dock) to run `mise upgrade --global --bump <id>`, which upgrades past pinned versions or ranges and updates the version in global mise config. When multiple mise backends are installed for the same agent, interactive mode prompts you to choose and non-interactive mode exits `3` with replayable `--manager mise --id <id> --scope global` selectors. Uninstall runs `mise --no-config uninstall <id>@<exact-version>` and keeps the configured request. Launchers found only on `PATH` have no upgrade or uninstall action. See [Plugins](skills-and-plugins.md#plugins) for Codex plugins and marketplaces. `mo` maintains terminal agents only and never reads Cursor desktop directories.
 
 ## Adding Local Tools
 

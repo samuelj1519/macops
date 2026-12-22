@@ -5,11 +5,37 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::HashSet, io, sync::OnceLock};
 #[derive(Debug, Deserialize)]
+pub(crate) struct MiseSource {
+    pub(crate) id: String,
+    pub(crate) mise_directory: String,
+}
+#[derive(Debug, Deserialize)]
 pub(crate) struct BuiltinAgent {
     pub(crate) name: String,
     pub(crate) id: String,
     pub(crate) executable: String,
     pub(crate) mise_directory: Option<String>,
+    #[serde(default)]
+    pub(crate) mise_alternates: Vec<MiseSource>,
+}
+impl BuiltinAgent {
+    pub(crate) fn has_mise(&self) -> bool {
+        self.mise_directory.is_some()
+    }
+    pub(crate) fn mise_sources(&self) -> impl Iterator<Item = (&str, &str)> {
+        let primary = self
+            .mise_directory
+            .as_deref()
+            .map(|dir| (self.id.as_str(), dir));
+        let alts = self
+            .mise_alternates
+            .iter()
+            .map(|s| (s.id.as_str(), s.mise_directory.as_str()));
+        primary.into_iter().chain(alts)
+    }
+    pub(crate) fn find_mise_source(&self, id: &str) -> Option<(&str, &str)> {
+        self.mise_sources().find(|(tid, _)| *tid == id)
+    }
 }
 #[derive(Debug)]
 pub(crate) struct BuiltinCatalog {
@@ -44,6 +70,8 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
     let doc = util::parse_json_depth(text, 32).ok()?;
     (doc.get("schema_version")?.as_u64()? == 1).then_some(())?;
     let mut agents: Vec<BuiltinAgent> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_dirs = HashSet::new();
     for a in Vec::<BuiltinAgent>::deserialize(doc.get("agents")?).ok()? {
         let dup = agents
             .iter()
@@ -52,9 +80,23 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
             || !valid_name(&a.name)
             || !mise_id(&a.id)
             || !dispatch::scalar(&a.executable)
-            || !a.mise_directory.as_deref().is_none_or(dispatch::scalar);
+            || !a.mise_directory.as_deref().is_none_or(dispatch::scalar)
+            || (!a.mise_alternates.is_empty() && a.mise_directory.is_none())
+            || !seen_ids.insert(a.id.to_ascii_lowercase())
+            || a.mise_directory
+                .as_deref()
+                .is_some_and(|dir| !seen_dirs.insert(dir.to_owned()));
         if bad {
             return None;
+        }
+        for alt in &a.mise_alternates {
+            if !mise_id(&alt.id)
+                || !dispatch::scalar(&alt.mise_directory)
+                || !seen_ids.insert(alt.id.to_ascii_lowercase())
+                || !seen_dirs.insert(alt.mise_directory.clone())
+            {
+                return None;
+            }
         }
         agents.push(a);
     }
@@ -107,6 +149,9 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
     for b in &builtin.agents {
         executables.insert(b.executable.to_ascii_lowercase());
         ids.insert(b.id.to_ascii_lowercase());
+        for alt in &b.mise_alternates {
+            ids.insert(alt.id.to_ascii_lowercase());
+        }
     }
     for (i, row) in rows.drain(..).enumerate() {
         let notice = |k| (key.clone(), tf1(k, "index", &(i + 1).to_string()));
