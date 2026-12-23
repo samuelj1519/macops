@@ -13,7 +13,7 @@ When granularity or scope cannot be verified, detail views show only verifiable 
 
 ## Skills
 
-Skill installation uses `npx skills` or `gh skill`. Hosts that scan `~/.agents/skills` are Codex, Grok, agy, ZCode, and terminal tools dsh, Kimi, and MiMo — they all read that single copy. `mo` does not maintain Cursor desktop and never reads `~/.cursor`.
+Skill installation uses `npx skills` or `gh skill`. Hosts that scan `~/.agents/skills` are Codex, Grok, agy, and terminal tools dsh, Kimi, and MiMo — they all read that single copy. `mo` does not maintain Cursor desktop or ZCode and never reads `~/.cursor` or `~/.zcode`.
 
 `mo skill doctor` checks the user and project `.agents/skills` roots for dangling symlinks. Preview cleanup with `--fix --preview`. Cleanup skips links managed by chezmoi.
 
@@ -45,7 +45,6 @@ Scripted runs must pass `--yes` explicitly. Install and remove require specifyin
 | --- | --- |
 | Codex | `[[skills.config]]` in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) |
 | Grok | `[skills].disabled` in `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) and skill frontmatter |
-| ZCode | Skill settings in `~/.zcode/cli/config.json` |
 | agy, Kimi, MiMo | Invocation fields in `SKILL.md` frontmatter only |
 
 For a separate config file managed by chezmoi, run `mo config edit <path>` and review `mo config apply <path> --preview` before applying that file. For an unmanaged file, use the host's settings. `mo` never writes these settings directly.

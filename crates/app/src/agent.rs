@@ -476,7 +476,7 @@ fn application_detail(tool: &Tool<'_>, banner: Option<&str>) -> io::Result<Optio
     if tool
         .entry
         .builtin
-        .is_some_and(|s| s.id == "aqua:openai/codex")
+        .is_some_and(|s| s.executable.eq_ignore_ascii_case("codex"))
     {
         actions.push((DetailAction::Plugins, act("agent.action.view_plugins", 'l')));
         actions.push((DetailAction::Markets, act("agent.action.view_markets", 'm')));

@@ -59,7 +59,7 @@ pub(crate) fn builtin() -> Result<&'static BuiltinCatalog, &'static str> {
         .as_ref()
         .ok_or_else(|| t("catalog.invalid_builtin"))
 }
-fn mise_id(v: &str) -> bool {
+pub(crate) fn is_mise_id(v: &str) -> bool {
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"-_.:/@+".contains(&b);
     v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && v.bytes().all(ok)
 }
@@ -78,7 +78,7 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
             .any(|x| x.id == a.id || x.executable.eq_ignore_ascii_case(&a.executable));
         let bad = dup
             || !valid_name(&a.name)
-            || !mise_id(&a.id)
+            || !is_mise_id(&a.id)
             || !dispatch::scalar(&a.executable)
             || !a.mise_directory.as_deref().is_none_or(dispatch::scalar)
             || (!a.mise_alternates.is_empty() && a.mise_directory.is_none())
@@ -90,7 +90,7 @@ pub(crate) fn parse_builtin(text: &str) -> Option<BuiltinCatalog> {
             return None;
         }
         for alt in &a.mise_alternates {
-            if !mise_id(&alt.id)
+            if !is_mise_id(&alt.id)
                 || !dispatch::scalar(&alt.mise_directory)
                 || !seen_ids.insert(alt.id.to_ascii_lowercase())
                 || !seen_dirs.insert(alt.mise_directory.clone())
@@ -164,7 +164,7 @@ pub(crate) fn user(builtin: &BuiltinCatalog) -> UserCatalog {
         let clash = executables.contains(&exe) || id.as_ref().is_some_and(|i| ids.contains(i));
         let bad = !valid_name(&a.name)
             || !dispatch::scalar(&a.executable)
-            || a.mise_id.as_deref().is_some_and(|m| !mise_id(m));
+            || a.mise_id.as_deref().is_some_and(|m| !is_mise_id(m));
         if bad || clash {
             let k = ["catalog.entry_duplicate", "catalog.entry_invalid_value"][usize::from(bad)];
             notices.push(notice(k));

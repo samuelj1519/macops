@@ -26,9 +26,8 @@ Read the mise install directory even when the CLI is unavailable. Count a verifi
 | MiMo | `http:mimo` (also `github:XiaomiMiMo/MiMo-Code`) | `mimo` |
 | dsh | `npm:@deepseek-ai/dsh` | `dsh` |
 | omp (Oh My Pi) | `github:can1357/oh-my-pi` | `omp` |
-| ZCode | `zcode` | `zcode` on `PATH` |
 
-Names, entrypoints, native IDs, alternate mise backends (`mise_alternates`), and skill-host declarations live in the [built-in agent catalog](../../crates/app/catalog/agents.json) shipped with `mo`.
+Names, entrypoints, native IDs, alternate mise backends (`mise_alternates`), and skill-host declarations live in the [built-in agent catalog](../../crates/app/catalog/agents.json) shipped with `mo`. `mo` also discovers registry short names and alternate backends directly from each install directory's `.mise.backend.toml` (`short` / `full`) without running `mise`.
 
 For a verified built-in mise installation, upgrade runs `mise upgrade --global <id>`. Pass `--bump` (or press `b` in the detail dock) to run `mise upgrade --global --bump <id>`, which upgrades past pinned versions or ranges and updates the version in global mise config. When multiple mise backends are installed for the same agent, interactive mode prompts you to choose and non-interactive mode exits `3` with replayable `--manager mise --id <id> --scope global` selectors. Uninstall runs `mise --no-config uninstall <id>@<exact-version>` and keeps the configured request. Launchers found only on `PATH` have no upgrade or uninstall action. See [Plugins](skills-and-plugins.md#plugins) for Codex plugins and marketplaces. `mo` maintains terminal agents only and never reads Cursor desktop directories.
 
@@ -57,7 +56,7 @@ To check an installed version of a registered mise tool, run `mo app show --id h
 ## Acceptance Scenarios
 
 - Kimi and MiMo with real installs, multiple versions, and mise shims: show actual versions without guessing that the shim points to latest.
-- ZCode with only a launcher script: show entry path with unknown version, never executing the script.
+- A PATH-only user-registered agent with only a launcher script: show entry path with unknown version, never executing the script.
 - A missing name on `mo agent show` is a usage error. An unknown name cannot select another application.
 - Adding, editing, or removing user entries before listing: malformed configs, collisions, out-of-bounds links, and unsupported actions trigger no launches or writes, while built-in entries remain queryable.
 
@@ -80,7 +79,7 @@ Apply the entrypoint, action and explicit filters first. Resolve identity before
 | Exact native ID | Match the whole ID before parsing a supported version suffix. Preserve `npm:@deepseek-ai/dsh`. An exact npm package wins over a built-in alias. An exact registered `mise_id` reserves its read-only meaning even when absent. Retain competing native packages in `app` for explicit selection. |
 | Ordinary registration name or executable | A registration competes only with evidence of an installation or visible launcher. A known absent alias adds no candidate. For a visible registration without a mise ID, `agent show --id <executable>` disambiguates it from another display name. |
 | Launcher and package | Attach the launcher only with evidence of ownership, such as a target in the verified Homebrew keg's `bin` or the npm package's declared `bin` target. Preserve distinct installs and independent launchers. Names alone prove no relationship. A launcher grants neither a version nor a write action. |
-| Incomplete discovery | Show verified facts with the relevant diagnostic. If missing evidence can change uniqueness, refuse the write and suggest a narrower selector or a fresh query. Do not infer absence. Unrelated failures cannot block the action. ZCode alone needs no mise query. |
+| Incomplete discovery | Show verified facts with the relevant diagnostic. If missing evidence can change uniqueness, refuse the write and suggest a narrower selector or a fresh query. Do not infer absence. Unrelated failures cannot block the action. A PATH-only user-registered agent alone needs no mise query. |
 | Requested version | Filter by exact version before counting matches. A different version or launcher alone cannot satisfy the query. Never widen a version-specific upgrade request to a global upgrade. |
 | Multiple equal candidates | Offer a terminal choice. Cancellation makes no write. Without a terminal, return 3 and print replayable selectors with manager, ID and scope or a read-only `agent show` command. Never drop a read-only match to obtain a writable one. |
 
@@ -90,6 +89,6 @@ Both entrypoints hand the selected mise key to one adapter. Recheck uniqueness, 
 
 ### Acceptance contrasts
 
-- Add a launcher for the same Homebrew Codex or npm ZCode installation. `app show` must still find one package. Add a separate mise Codex alongside Homebrew and the short name must require selection.
+- Add a launcher for the same Homebrew Codex or npm Kimi installation. `app show` must still find one package. Add a separate mise Codex alongside Homebrew and the short name must require selection.
 - Register a missing executable under the display name Codex beside one installed mise Codex. The short-name upgrade preview must stay the same. Make the alias independently visible and require disambiguation. Set its registered `mise_id` to `codex` and verify that no write falls through to the built-in alias.
 - Keep two versions, select one for removal and check that the other and the configured request survive. An invalid or unverifiable requested version must never select its neighbor.

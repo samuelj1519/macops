@@ -1202,11 +1202,11 @@ fn skill_git_worktree_bare_repo_spoofing_and_symlink_escape_boundaries() -> io::
 }
 
 #[test]
-fn skill_show_displays_readonly_six_agent_guidance_and_retired_configure_exits_2() -> io::Result<()>
+fn skill_show_displays_readonly_five_agent_guidance_and_retired_configure_exits_2() -> io::Result<()>
 {
-    // Spec migration (clean-break 7-domain CLI): `mo skill configure` / `mo pack configure` /
-    // `mo pack doctor` were retired; read-only 6-Agent status + `mo config edit` / `mo config apply`
-    // guidance now live directly inside `mo skill show`.
+    // Spec migration (clean-break 7-domain CLI, ignore ZCode): `mo skill configure` /
+    // `mo pack configure` / `mo pack doctor` were retired; read-only 5-Agent status +
+    // `mo config edit` / `mo config apply` guidance now live directly inside `mo skill show`.
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     fixture.skill("other")?;
@@ -1216,7 +1216,7 @@ fn skill_show_displays_readonly_six_agent_guidance_and_retired_configure_exits_2
     let before_demo = fs::read(fixture.home().join(".agents/skills/demo/SKILL.md"))?;
     let before_other = fs::read(fixture.home().join(".agents/skills/other/SKILL.md"))?;
 
-    // 1. Single-skill show displays all 6 agents + native config edit/apply guidance
+    // 1. Single-skill show displays all 5 agents + native config edit/apply guidance
     let single = fixture.mo(&[
         "skill",
         "show",
@@ -1234,16 +1234,18 @@ fn skill_show_displays_readonly_six_agent_guidance_and_retired_configure_exits_2
         "agy",
         "Kimi",
         "MiMo",
-        "ZCode",
         "demo",
         ".codex/config.toml",
         ".grok/config.toml",
-        ".zcode/cli/config.json",
         "mo config edit",
         "mo config apply",
     ] {
         assert!(out.contains(expected), "missing `{expected}`:\n{out}");
     }
+    assert!(
+        !out.contains("ZCode") && !out.contains(".zcode/cli/config.json"),
+        "ZCode must be ignored:\n{out}"
+    );
     assert!(!out.contains("other"), "{out}");
 
     // 2. Retired `skill configure`, `pack configure`, and `pack doctor` fail cleanly at CLI parsing (exit 2)
@@ -1404,7 +1406,9 @@ fn malformed_configs_and_frontmatter_stay_unverified_without_crashing() -> io::R
 }
 
 #[test]
-fn zcode_global_switch_and_path_override_are_distinct() -> io::Result<()> {
+fn zcode_config_is_ignored_and_codex_path_rule_overrides_name() -> io::Result<()> {
+    // Spec migration (ignore ZCode): `~/.zcode/cli/config.json` is never surfaced;
+    // Codex last-rule-wins path override remains verified.
     let fixture = Fixture::new()?;
     fixture.skill("demo")?;
     fixture.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
@@ -1420,6 +1424,14 @@ fn zcode_global_switch_and_path_override_are_distinct() -> io::Result<()> {
             manifest.display()
         ),
     )?;
+    fs::create_dir_all(fixture.home().join(".codex"))?;
+    fs::write(
+        fixture.home().join(".codex/config.toml"),
+        format!(
+            "[[skills.config]]\nname = \"demo\"\nenabled = false\n\n[[skills.config]]\npath = \"{}\"\nenabled = true\n",
+            manifest.display()
+        ),
+    )?;
     let show = fixture.mo(&[
         "skill",
         "show",
@@ -1432,18 +1444,22 @@ fn zcode_global_switch_and_path_override_are_distinct() -> io::Result<()> {
     assert!(show.status.success(), "{}", text(&show));
     let out = text(&show);
     assert!(
-        out.contains("ZCode · globally disabled")
-            && out.contains(".zcode/cli/config.json")
+        out.contains("Codex · enabled in config")
+            && out.contains(".codex/config.toml")
             && out.contains("mo config edit"),
         "{out}"
+    );
+    assert!(
+        !out.contains("ZCode") && !out.contains(".zcode/cli/config.json"),
+        "ZCode must be ignored:\n{out}"
     );
     Ok(())
 }
 
 #[test]
-fn skill_show_reports_six_agent_config_states_and_paths() -> io::Result<()> {
-    // Spec migration (Phase 0 decision #4): verifies read-only 6-Agent config/frontmatter
-    // observation lines in `mo skill show`.
+fn skill_show_reports_five_agent_config_states_and_paths() -> io::Result<()> {
+    // Spec migration (Phase 0 decision #4, ignore ZCode): verifies read-only 5-Agent
+    // config/frontmatter observation lines in `mo skill show` and that ZCode is ignored.
     let fixture = Fixture::new()?;
     let skill = fixture.home().join(".agents/skills/demo");
     fs::create_dir_all(&skill)?;
@@ -1491,10 +1507,13 @@ fn skill_show_reports_six_agent_config_states_and_paths() -> io::Result<()> {
         "agy · restricted invocation",
         "Kimi · restricted invocation",
         "MiMo · restricted invocation",
-        "ZCode · disabled in config · config",
     ] {
         assert!(out.contains(expected), "missing {expected}:\n{out}");
     }
+    assert!(
+        !out.contains("ZCode") && !out.contains(".zcode/cli/config.json"),
+        "ZCode must be ignored:\n{out}"
+    );
     Ok(())
 }
 
@@ -1890,8 +1909,9 @@ fn review_regressions_corrupt_lock_gh_unchanged_and_ssh() -> io::Result<()> {
     assert!(sshow.status.success(), "{}", text(&sshow));
     assert!(
         text(&sshow).contains("Codex · not configured")
-            && text(&sshow).contains("ZCode · not configured"),
-        "unconfigured hosts must be identified:\n{}",
+            && text(&sshow).contains("Grok · auto + manual")
+            && !text(&sshow).contains("ZCode"),
+        "unconfigured hosts must be identified and ZCode ignored:\n{}",
         text(&sshow)
     );
     assert!(
@@ -2804,11 +2824,15 @@ fn wrong_host_field_types_are_not_default_values() -> io::Result<()> {
         for state in [
             "Codex · TOML unverified",
             "Grok · TOML unverified",
-            "ZCode · JSON unverified",
             "Kimi · auto + manual",
+            "agy · auto + manual",
         ] {
             assert!(doc.to_string().contains(state), "{state}: {doc}");
         }
+        assert!(
+            !doc.to_string().contains("ZCode"),
+            "ZCode must be ignored: {doc}"
+        );
     }
     Ok(())
 }
@@ -3778,14 +3802,12 @@ fn prop_host_fields_and_absence_remain_distinct_from_enabled() {
         ])?;
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout)?;
         let states = doc["hosts"].to_string();
-        let ok = [
-            "Codex · TOML unverified",
-            "Grok · TOML unverified",
-            "ZCode · JSON unverified",
-        ]
-        .iter()
-        .enumerate()
-        .all(|(i, msg)| states.contains(msg) == (bad == i));
+        let ok = ["Codex · TOML unverified", "Grok · TOML unverified"]
+            .iter()
+            .enumerate()
+            .all(|(i, msg)| states.contains(msg) == (bad == i))
+            && !states.contains("ZCode")
+            && !states.contains(".zcode");
         fs::remove_file(home.join(".codex/config.toml"))?;
         let absent = f.mo(&["skill", "show", &name, "--json"])?;
         let plain: serde_json::Value = serde_json::from_slice(&absent.stdout)?;
@@ -3801,7 +3823,7 @@ fn prop_host_fields_and_absence_remain_distinct_from_enabled() {
             0,
             ok && states.contains("Kimi · auto + manual")
                 && doc.get("claude").is_none()
-                && doc["hosts"].as_array().is_some_and(|h| h.len() == 6)
+                && doc["hosts"].as_array().is_some_and(|h| h.len() == 5)
                 && !states.contains("enabled in config"),
         )
     });

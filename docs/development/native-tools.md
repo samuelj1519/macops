@@ -38,9 +38,8 @@ Read `ROOT/*/SKILL.md` frontmatter; `gh` writes source metadata into skill files
 | agy 1.5.26 | frontmatter `disable-slash-command` |
 | Kimi 2.9.0 | frontmatter `disableModelInvocation` and its two aliases, `type: flow` |
 | MiMo 0.1.18 | frontmatter `disable-model-invocation`, `hidden`; never run `mimo debug skill` (migrates database) |
-| ZCode 0.17.3 | `skills` path mapping and `enable` in `~/.zcode/cli/config.json`; never run `zcode skills list` |
 
-Hosts that scan `~/.agents/skills`: Codex, Grok, agy, ZCode, dsh, Kimi, and MiMo. `mo` never reads `~/.cursor`.
+Hosts that scan `~/.agents/skills`: Codex, Grok, agy, dsh, Kimi, and MiMo. `mo` never reads `~/.cursor` or `~/.zcode`.
 
 ### Codex Plugins
 

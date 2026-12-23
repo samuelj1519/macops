@@ -256,36 +256,46 @@ fn uninstalled_codex_with_shims_and_config_dir_is_omitted_from_agent_list() {
         "plain text agent list must match --json and omit uninstalled Codex:\n{}",
         text(&text_uninstalled)
     );
+}
 
-    // #15a: PATH-only non-mise builtin agent (ZCode) is viewable via `mo agent show zcode` (text & JSON).
-    let zcode_bin = env.write_exec("zcode-bin/zcode", "#!/bin/sh\nexit 0\n");
-    let zpath = format!("{}:/usr/bin:/bin", zcode_bin.parent().unwrap().display());
-    let zshow = env
+#[test]
+fn path_only_user_agent_is_viewable_and_zcode_is_ignored() {
+    let env = TestEnv::new("agent-path-only-user");
+    // #15a (ignore ZCode): PATH-only user-registered agent is viewable via `mo agent show customcli`
+    // (text & JSON), while a stray `zcode` binary on PATH is NOT discovered as a built-in agent.
+    env.write(
+        "xdg/config/mo/agents.json",
+        r#"{"schema_version":1,"agents":[{"name":"CustomCli","executable":"customcli"}]}"#,
+    );
+    let custom_bin = env.write_exec("custom-bin/customcli", "#!/bin/sh\nexit 0\n");
+    env.write_exec("custom-bin/zcode", "#!/bin/sh\nexit 0\n");
+    let cpath = format!("{}:/usr/bin:/bin", custom_bin.parent().unwrap().display());
+    let cshow = env
         .mo()
-        .env("PATH", &zpath)
-        .args(["agent", "show", "zcode"])
+        .env("PATH", &cpath)
+        .args(["agent", "show", "customcli"])
         .output()
         .unwrap();
-    assert!(zshow.status.success(), "{}", text(&zshow));
-    assert!(stdout(&zshow).contains("ZCode"), "{}", text(&zshow));
-    let zjson = env
+    assert!(cshow.status.success(), "{}", text(&cshow));
+    assert!(stdout(&cshow).contains("CustomCli"), "{}", text(&cshow));
+    let cjson = env
         .mo()
-        .env("PATH", &zpath)
-        .args(["agent", "show", "zcode", "--json"])
+        .env("PATH", &cpath)
+        .args(["agent", "show", "customcli", "--json"])
         .output()
         .unwrap();
-    assert!(zjson.status.success(), "{}", text(&zjson));
-    let zv: serde_json::Value = serde_json::from_str(&stdout(&zjson)).unwrap();
-    assert_eq!(zv["executable"], "zcode");
+    assert!(cjson.status.success(), "{}", text(&cjson));
+    let cv: serde_json::Value = serde_json::from_str(&stdout(&cjson)).unwrap();
+    assert_eq!(cv["executable"], "customcli");
     for domain in ["agent", "app"] {
         let scoped = env
             .mo()
-            .env("PATH", &zpath)
+            .env("PATH", &cpath)
             .args([
                 domain,
                 "show",
                 "--id",
-                "zcode",
+                "customcli",
                 "--manager",
                 "mise",
                 "--json",
@@ -298,6 +308,29 @@ fn uninstalled_codex_with_shims_and_config_dir_is_omitted_from_agent_list() {
             text(&scoped)
         );
     }
+    let zshow = env
+        .mo()
+        .env("PATH", &cpath)
+        .env("MISE_DATA_DIR", "relative/bad")
+        .args(["agent", "show", "zcode", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !zshow.status.success(),
+        "zcode must not be discovered as a built-in agent:\n{}",
+        text(&zshow)
+    );
+    let ztext = env
+        .mo()
+        .env("PATH", &cpath)
+        .args(["agent", "show", "zcode"])
+        .output()
+        .unwrap();
+    assert!(
+        !ztext.status.success(),
+        "zcode must not be discovered in text mode:\n{}",
+        text(&ztext)
+    );
 }
 
 #[test]
@@ -622,8 +655,13 @@ fn prop_path_only_agent_and_json_queries_need_no_global_declaration() {
                 "#!/bin/sh\nexit 88\n",
             );
             env.write_exec("bin/mise", "#!/bin/sh\necho '[]'\n");
+            env.write(
+                "xdg/config/mo/agents.json",
+                r#"{"schema_version":1,"agents":[{"name":"CustomCli","executable":"customcli"}]}"#,
+            );
             let dir = format!("custom {n}");
-            let launch = env.write_exec(&format!("{dir}/zcode"), "#!/bin/sh\nexit 88\n");
+            let launch = env.write_exec(&format!("{dir}/customcli"), "#!/bin/sh\nexit 88\n");
+            env.write_exec(&format!("{dir}/zcode"), "#!/bin/sh\nexit 88\n");
             let member = format!("demo{n}");
             env.write_exec(
                 "bin/skills",
@@ -644,19 +682,20 @@ fn prop_path_only_agent_and_json_queries_need_no_global_declaration() {
                     .output()
                     .unwrap()
             };
-            for args in [vec!["agent", "list"], vec!["agent", "show", "zcode"]] {
+            for args in [vec!["agent", "list"], vec!["agent", "show", "customcli"]] {
                 let out = run(&args);
                 if !out.status.success()
-                    || !stdout(&out).contains("ZCode")
+                    || !stdout(&out).contains("CustomCli")
                     || stdout(&out).contains("Codex")
+                    || stdout(&out).contains("ZCode")
                 {
                     return Err(text(&out));
                 }
             }
             for (args, expected) in [
-                (vec!["agent", "list", "--json"], "ZCode"),
+                (vec!["agent", "list", "--json"], "CustomCli"),
                 (
-                    vec!["agent", "show", "zcode", "--json"],
+                    vec!["agent", "show", "customcli", "--json"],
                     launch.to_str().unwrap(),
                 ),
                 (vec!["app", "show", "kimi", "--json"], "http:kimi"),
@@ -833,7 +872,7 @@ fn prop_app_candidates_round_trip_without_inventing_mise_ownership_or_versions()
 }
 
 #[test]
-fn s3_brew_codex_and_npm_zcode_own_launcher_unique_and_independent_entries_ambiguous() {
+fn s3_brew_codex_and_npm_kimi_own_launcher_unique_and_independent_entries_ambiguous() {
     let env = TestEnv::new("s3-launcher-own");
     // 1. Homebrew codex + symlinked launcher pointing into its Cellar version bin -> unique!
     let prefix = env.root.join("brew");
@@ -878,8 +917,9 @@ fn s3_brew_codex_and_npm_zcode_own_launcher_unique_and_independent_entries_ambig
         .unwrap();
     assert_eq!(with_mise.status.code(), Some(3), "{}", text(&with_mise));
 
-    // 2. npm zcode + its own bin symlink pointing to package.json bin target -> unique!
-    let env2 = TestEnv::new("s3-npm-zcode");
+    // 2. npm kimi + its own bin symlink pointing to package.json bin target -> unique!
+    // Spec migration (ignore ZCode): uses built-in Kimi instead of removed ZCode.
+    let env2 = TestEnv::new("s3-npm-kimi");
     let nprefix = env2.root.join("npmprefix");
     env2.write_exec("npmprefix/bin/node", "#!/bin/sh\nexit 0\n");
     env2.write(
@@ -896,19 +936,19 @@ fn s3_brew_codex_and_npm_zcode_own_launcher_unique_and_independent_entries_ambig
     )
     .unwrap();
     env2.write(
-        "npmprefix/lib/node_modules/zcode/package.json",
-        r#"{"name":"zcode","version":"1.2.3","bin":{"zcode":"bin/zcode.js"}}"#,
+        "npmprefix/lib/node_modules/kimi/package.json",
+        r#"{"name":"kimi","version":"1.2.3","bin":{"kimi":"bin/kimi.js"}}"#,
     );
-    let zscript = env2.write_exec(
-        "npmprefix/lib/node_modules/zcode/bin/zcode.js",
+    let kscript = env2.write_exec(
+        "npmprefix/lib/node_modules/kimi/bin/kimi.js",
         "#!/bin/sh\nexit 0\n",
     );
-    symlink(&zscript, nprefix.join("bin/zcode")).unwrap();
+    symlink(&kscript, nprefix.join("bin/kimi")).unwrap();
     let path_npm = format!("{}:/usr/bin:/bin", nprefix.join("bin").display());
     let npm_show = env2
         .mo()
         .env("PATH", &path_npm)
-        .args(["app", "show", "zcode", "--json"])
+        .args(["app", "show", "kimi", "--json"])
         .output()
         .unwrap();
     assert!(npm_show.status.success(), "{}", text(&npm_show));
@@ -917,7 +957,7 @@ fn s3_brew_codex_and_npm_zcode_own_launcher_unique_and_independent_entries_ambig
 }
 
 #[test]
-fn s3_absent_alias_exact_id_multi_version_uninstall_and_zcode_without_mise() {
+fn s3_absent_alias_exact_id_multi_version_uninstall_and_path_only_user_agent_without_mise() {
     let env = TestEnv::new("s3-absent-and-versions");
     env.write_exec(
         "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
@@ -944,9 +984,10 @@ esac
 "#,
     );
     // Absent user registration named "Codex" must NOT cause ambiguity on upgrade preview.
+    // Spec migration (ignore ZCode): include a PATH-only user registration `SoloCli`.
     env.write(
         "xdg/config/mo/agents.json",
-        r#"{"schema_version":1,"agents":[{"name":"Codex","executable":"missing-codex"}]}"#,
+        r#"{"schema_version":1,"agents":[{"name":"Codex","executable":"missing-codex"},{"name":"SoloCli","executable":"solocli"}]}"#,
     );
     let up_agent = env.run(&["agent", "upgrade", "codex", "--preview"]);
     assert!(up_agent.status.success(), "{}", text(&up_agent));
@@ -996,24 +1037,25 @@ esac
         text(&un_run)
     );
 
-    // ZCode with only launcher on PATH and NO mise binary (plus invalid relative MISE_DATA_DIR) still works!
-    let zbin = env.write_exec("zonly/zcode", "#!/bin/sh\nexit 0\n");
-    let zpath = format!("{}:/usr/bin:/bin", zbin.parent().unwrap().display());
+    // PATH-only user-registered agent with only launcher on PATH and NO mise binary
+    // (plus invalid relative MISE_DATA_DIR) still works.
+    let sbin = env.write_exec("soloonly/solocli", "#!/bin/sh\nexit 0\n");
+    let spath = format!("{}:/usr/bin:/bin", sbin.parent().unwrap().display());
     for domain in ["agent", "app"] {
-        let zout = env
+        let sout = env
             .mo()
-            .env("PATH", &zpath)
+            .env("PATH", &spath)
             .env("MISE_DATA_DIR", "relative/bad")
-            .args([domain, "show", "zcode", "--json"])
+            .args([domain, "show", "solocli", "--json"])
             .output()
             .unwrap();
-        assert!(zout.status.success(), "{domain}: {}", text(&zout));
+        assert!(sout.status.success(), "{domain}: {}", text(&sout));
     }
 
     // Invalid MISE_DATA_DIR on `agent list` preserves diagnostic on stderr instead of swallowing it.
     let bad_ls = env
         .mo()
-        .env("PATH", &zpath)
+        .env("PATH", &spath)
         .env("MISE_DATA_DIR", "relative/bad")
         .args(["agent", "list", "--json"])
         .output()
@@ -1267,5 +1309,116 @@ sys.exit(rc)
             && body.contains("Upgrade (within config)")
             && body.contains("Upgrade to latest & edit config (--bump)"),
         "{body}"
+    );
+}
+
+#[test]
+fn dynamic_mise_backend_metadata_discovers_short_names_and_supports_write_preview() {
+    let env = TestEnv::new("mise-dynamic-backend-meta");
+    env.write_exec("bin/mise", "#!/bin/sh\necho '[]'\n");
+    for (dir, full, ver, exe) in [
+        (
+            "agy",
+            "aqua:google-antigravity/antigravity-cli",
+            "1.6.3",
+            "agy",
+        ),
+        ("codex", "aqua:openai/codex", "0.179.0", "codex"),
+        ("oh-my-pi", "github:can1357/oh-my-pi", "19.8.6", "omp"),
+    ] {
+        env.write(
+            &format!("xdg/data/mise/installs/{dir}/.mise.backend.toml"),
+            &format!("short = \"{dir}\"\nfull = \"{full}\"\nexplicit_backend = false\n"),
+        );
+        env.write_exec(
+            &format!("xdg/data/mise/installs/{dir}/{ver}/bin/{exe}"),
+            "#!/bin/sh\nexit 0\n",
+        );
+    }
+
+    // Unrelated tool directory must NOT be claimed as Codex.
+    env.write(
+        "xdg/data/mise/installs/codex-other/.mise.backend.toml",
+        "short = \"codex-other\"\nfull = \"aqua:other/tool\"\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/codex-other/1.0.0/bin/one",
+        "#!/bin/sh\nexit 0\n",
+    );
+
+    // Symlinked .mise.backend.toml must be ignored.
+    let target = env.write(
+        "outside.toml",
+        "short = \"grok\"\nfull = \"http:grok\"\nexplicit_backend = false\n",
+    );
+    env.write_exec(
+        "xdg/data/mise/installs/evil/9.9.9/bin/grok",
+        "#!/bin/sh\nexit 0\n",
+    );
+    symlink(
+        &target,
+        env.root
+            .join("xdg/data/mise/installs/evil/.mise.backend.toml"),
+    )
+    .unwrap();
+
+    env.write(
+        "xdg/config/mise/config.toml",
+        "[tools]\nagy = \"latest\"\ncodex = \"latest\"\noh-my-pi = \"latest\"\n",
+    );
+
+    let list = env.run(&["agent", "list", "--json"]);
+    assert!(list.status.success(), "{}", text(&list));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&list)).unwrap();
+    let list_text = rows.to_string();
+    for expected in [
+        "agy (Antigravity CLI)",
+        "1.6.3",
+        "Codex",
+        "0.179.0",
+        "omp (Oh My Pi)",
+        "19.8.6",
+    ] {
+        assert!(list_text.contains(expected), "missing {expected}: {rows}");
+    }
+    assert!(!list_text.contains("9.9.9"), "symlink dir leaked: {rows}");
+    assert!(
+        !list_text.contains("codex-other"),
+        "unrelated leaked: {rows}"
+    );
+
+    let show_omp = env.run(&["agent", "show", "oh-my-pi", "--json"]);
+    assert!(show_omp.status.success(), "{}", text(&show_omp));
+    let omp_doc: serde_json::Value = serde_json::from_str(&stdout(&show_omp)).unwrap();
+    assert_eq!(omp_doc["id"], "oh-my-pi", "{omp_doc}");
+    assert_eq!(omp_doc["version"], "19.8.6", "{omp_doc}");
+
+    for id in ["oh-my-pi", "agy", "codex"] {
+        let up = env.run(&["agent", "upgrade", "--id", id, "--preview"]);
+        assert!(
+            up.status.success() && stdout(&up).contains(&format!("upgrade --global {id}")),
+            "{id}: {}",
+            text(&up)
+        );
+    }
+    let rm_agent = env.run(&["agent", "uninstall", "--id", "oh-my-pi@19.8.6", "--preview"]);
+    assert!(
+        rm_agent.status.success() && stdout(&rm_agent).contains("uninstall oh-my-pi@19.8.6"),
+        "{}",
+        text(&rm_agent)
+    );
+    let rm_app = env.run(&[
+        "app",
+        "uninstall",
+        "--manager",
+        "mise",
+        "--id",
+        "agy@1.6.3",
+        "--preview",
+    ]);
+    assert!(
+        rm_app.status.success() && stdout(&rm_app).contains("uninstall agy@1.6.3"),
+        "{}",
+        text(&rm_app)
     );
 }

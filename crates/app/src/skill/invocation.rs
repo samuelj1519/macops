@@ -4,7 +4,6 @@ use super::vercel::read_frontmatter;
 use crate::i18n::{t, tf1};
 use crate::terminal::presentation;
 use crate::util::{self, disp, shell_arg};
-use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, env};
 use toml::Value as Toml;
@@ -16,13 +15,12 @@ pub(crate) enum SkillAgent {
     Agy,
     Kimi,
     Mimo,
-    Zcode,
 }
 use SkillAgent as A;
 impl SkillAgent {
-    pub(crate) const ALL: [Self; 6] = [A::Codex, A::Grok, A::Agy, A::Kimi, A::Mimo, A::Zcode];
+    pub(crate) const ALL: [Self; 5] = [A::Codex, A::Grok, A::Agy, A::Kimi, A::Mimo];
     pub(crate) fn label(self) -> &'static str {
-        ["Codex", "Grok", "agy", "Kimi", "MiMo", "ZCode"][self as usize]
+        ["Codex", "Grok", "agy", "Kimi", "MiMo"][self as usize]
     }
     fn roots(self, home: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
         let env_dir = |var, fb| match env::var_os(var) {
@@ -33,7 +31,6 @@ impl SkillAgent {
         let (r, cfg) = match self {
             A::Codex => (env_dir("CODEX_HOME", ".codex")?, Some("config.toml")),
             A::Grok => (env_dir("GROK_HOME", ".grok")?, Some("config.toml")),
-            A::Zcode => (home.join(".zcode"), Some("cli/config.json")),
             A::Agy => (home.join(".gemini/config"), None),
             A::Kimi => (home.join(".kimi-code"), None),
             A::Mimo => (home.join(".config/mimocode"), None),
@@ -176,42 +173,7 @@ fn observe(
                 }
             }
         }
-        (A::Zcode, Some(raw)) => {
-            let invalid = ("?", t("skill_inv.state_json_unverified"), cfg.clone());
-            let Ok(Json::Object(doc)) = raw.and_then(|t| util::parse_json_strict(&t)) else {
-                return invalid;
-            };
-            let Some(v) = doc.get("skills") else {
-                return (uncfg.0, uncfg.1, cfg);
-            };
-            let Some(sk) = v.as_object() else {
-                return invalid;
-            };
-            if sk.get("enabled").is_some_and(|v| !v.is_boolean()) {
-                return invalid;
-            }
-            if sk.get("enabled") == Some(&Json::Bool(false)) {
-                (
-                    t("skill_inv.glyph_global_off"),
-                    t("skill_inv.state_global_off"),
-                )
-            } else {
-                let mut cur = uncfg;
-                for (_, v) in sk
-                    .iter()
-                    .filter(|(k, _)| *k != "enabled" && same(k, &mf, &canon))
-                {
-                    match v.get("enable").and_then(Json::as_bool) {
-                        Some(false) => return (disabled.0, disabled.1, cfg),
-                        Some(true) => cur = enabled,
-                        None if !v.is_object() || v.get("enable").is_some() => return invalid,
-                        None => {}
-                    }
-                }
-                cur
-            }
-        }
-        (A::Codex | A::Zcode, None) => uncfg,
+        (A::Codex, None) => uncfg,
         _ => fm_state(ag, fm),
     };
     (c, s, cfg)

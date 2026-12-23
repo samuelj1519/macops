@@ -318,7 +318,8 @@ fn distinct_tool_ids<'a>(rows: &[&'a agents::Installed]) -> Vec<&'a str> {
 }
 
 fn is_exact_non_alias(b: &BuiltinAgent, k: &str) -> bool {
-    b.find_mise_source(k).is_some() && !b.executable.eq_ignore_ascii_case(k)
+    (b.find_mise_source(k).is_some() || agents::find_source(b, k).is_some())
+        && !b.executable.eq_ignore_ascii_case(k)
 }
 
 fn choose_key_candidate(mut cands: Vec<Candidate>) -> Result<Option<Choice>, Failure> {
@@ -337,7 +338,7 @@ fn choose_key_candidate(mut cands: Vec<Candidate>) -> Result<Option<Choice>, Fai
 
 fn choose_uninstall_version(
     managed: &'static BuiltinAgent,
-    source: Option<(&'static str, &'static str)>,
+    source: Option<(&str, &str)>,
 ) -> Result<Option<Choice>, Failure> {
     let rows = match source {
         Some((tid, dir)) => agents::installed_source(managed, tid, dir),
@@ -365,14 +366,14 @@ fn resolve_pinned_source(
     spec: &'static BuiltinAgent,
     base: &str,
     suffix: &str,
-) -> Option<(&'static str, &'static str)> {
-    let (tid, dir) = spec.find_mise_source(base)?;
+) -> Option<(String, String)> {
+    let (tid, dir) = agents::find_source(spec, base)?;
     if !spec.executable.eq_ignore_ascii_case(base) {
         return Some((tid, dir));
     }
     if raw.manager.as_deref() == Some("mise") && raw.scope.as_deref() == Some("global") {
         let ver = suffix.strip_prefix('@');
-        let present = agents::installed_source(spec, tid, dir)
+        let present = agents::installed_source(spec, &tid, &dir)
             .ok()?
             .into_iter()
             .any(|r| ver.is_none_or(|v| r.version == v));
@@ -386,7 +387,7 @@ fn resolve_pinned_source(
 fn recognize_builtin(
     mut raw: ObjectArgs,
     sp: &'static BuiltinAgent,
-    pinned_source: Option<(&'static str, &'static str)>,
+    pinned_source: Option<(String, String)>,
     suffix: &str,
     intent: Intent,
 ) -> Result<Choice, Failure> {
@@ -399,7 +400,7 @@ fn recognize_builtin(
     if let Some((tid, dir)) = pinned_source {
         if intent == Intent::Write(Action::Uninstall)
             && suffix.is_empty()
-            && let Some(choice) = choose_uninstall_version(sp, Some((tid, dir)))?
+            && let Some(choice) = choose_uninstall_version(sp, Some((&tid, &dir)))?
         {
             return Ok(choice);
         }
@@ -487,11 +488,9 @@ pub(crate) fn recognize(
     let users = catalog::user(builtin).0;
     // A full native ID may itself contain '@'. Never split a known ID.
     let exact_id = |k: &str| {
-        builtin
-            .agents
-            .iter()
-            .any(|b| b.id == k || b.find_mise_source(k).is_some())
-            || users.iter().any(|u| u.mise_id.as_deref() == Some(k))
+        builtin.agents.iter().any(|b| {
+            b.id == k || b.find_mise_source(k).is_some() || agents::find_source(b, k).is_some()
+        }) || users.iter().any(|u| u.mise_id.as_deref() == Some(k))
     };
     let (base, suffix) = tok
         .rsplit_once('@')

@@ -5,7 +5,10 @@
       "name": "Codex",
       "id": "aqua:openai/codex",
       "executable": "codex",
-      "mise_directory": "aqua-openai-codex"
+      "mise_directory": "aqua-openai-codex",
+      "mise_alternates": [
+        { "id": "npm:@openai/codex", "mise_directory": "npm-openai-codex" }
+      ]
     },
     {
       "name": "Grok",
@@ -55,11 +58,6 @@
       "id": "github:can1357/oh-my-pi",
       "executable": "omp",
       "mise_directory": "github-can1357-oh-my-pi"
-    },
-    {
-      "name": "ZCode",
-      "id": "zcode",
-      "executable": "zcode"
     }
   ],
   "skill_hosts": {
@@ -69,8 +67,7 @@
       { "agent": "npm:@deepseek-ai/dsh" },
       { "agent": "http:kimi" },
       { "agent": "http:mimo" },
-      { "agent": "github:google-antigravity/antigravity-cli" },
-      { "agent": "zcode" }
+      { "agent": "github:google-antigravity/antigravity-cli" }
     ]
   }
 }

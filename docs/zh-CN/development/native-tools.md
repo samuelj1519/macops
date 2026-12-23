@@ -38,9 +38,8 @@ mo 只发现并显示各宿主的调用配置，不生成启停计划，不改 `
 | agy 1.5.26 | frontmatter `disable-slash-command` |
 | Kimi 2.9.0 | frontmatter `disableModelInvocation` 及两个别名、`type: flow` |
 | MiMo 0.1.18 | frontmatter `disable-model-invocation`、`hidden`；不跑会迁移数据库的 `mimo debug skill` |
-| ZCode 0.17.3 | `~/.zcode/cli/config.json` 的 `skills` 路径映射与 `enable`；不跑 `zcode skills list` |
 
-扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode、dsh、Kimi、MiMo。mo 不读 `~/.cursor`。
+扫描 `~/.agents/skills` 的是 Codex、Grok、agy、dsh、Kimi、MiMo。mo 不读 `~/.cursor` 或 `~/.zcode`。
 
 ### Codex 插件
 

@@ -202,23 +202,23 @@ fn soft_wrap_prefers_path_separators_and_never_drops_text() {
 }
 
 #[test]
-fn six_agent_matrix_stays_a_grid_at_80_columns_and_becomes_cards_when_narrow() {
-    let agents = ["Codex", "Grok", "agy", "Kimi", "MiMo", "ZCode"];
+fn five_agent_matrix_stays_a_grid_at_80_columns_and_becomes_cards_when_narrow() {
+    let agents = ["Codex", "Grok", "agy", "Kimi", "MiMo"];
     let rows = vec![
-        ("code-review".to_owned(), vec!["✓".into(); 6]),
+        ("code-review".to_owned(), vec!["✓".into(); 5]),
         (
             "tdd".to_owned(),
-            ["·", "✓", "✓", "⌀", "?", "≠"].map(String::from).to_vec(),
+            ["·", "✓", "✓", "⌀", "?"].map(String::from).to_vec(),
         ),
         (
             "a-very-long-skill-name-that-would-not-fit".to_owned(),
-            vec!["✓".into(); 6],
+            vec!["✓".into(); 5],
         ),
     ];
     let grid = matrix_lines("技能", &agents, &rows, 77);
     assert_eq!(grid.len(), 4, "{grid:#?}");
     assert!(grid.iter().all(|line| width(line) <= 77), "{grid:#?}");
-    assert!(grid[0].starts_with("技能") && grid[0].contains("ZCode"));
+    assert!(grid[0].starts_with("技能") && grid[0].contains("MiMo"));
     let header_at = grid[0].find("Grok").unwrap_or_default();
     let cell_at = grid[2].find('✓').unwrap_or_default();
     assert_eq!(width(&grid[0][..header_at]) + 1, width(&grid[2][..cell_at]));
@@ -226,7 +226,7 @@ fn six_agent_matrix_stays_a_grid_at_80_columns_and_becomes_cards_when_narrow() {
     assert!(cards.iter().all(|line| width(line) <= 30), "{cards:#?}");
     assert!(cards.iter().any(|line| line.contains("Codex ✓ ·")));
     assert!(
-        cards.len() < 6 * rows.len(),
+        cards.len() < 5 * rows.len(),
         "not a vertical wall: {cards:#?}"
     );
 }

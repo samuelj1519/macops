@@ -13,7 +13,7 @@
 - CLI 不含 `recommend`，推荐由 [mo 专用 Skill](skills/mo/SKILL.md) 承担。宿主技能调用配置只读展示路径，编辑走 `mo config edit` 和单文件 `apply`。
 - 界面文案全部通过 `crates/app/src/i18n.rs` 与 `crates/app/locales/{en,zh-CN}.toml` 管理，默认英文（`en`），支持 `--lang` > `MO_LANG` > `~/.config/macops/config.toml`（仅存 UI 语言偏好，只读运行绝不自动创建；可用 `mo lang <en|zh>` 持久化）切换中文；生产 Rust 源码不得残留硬编码中文文案。文档保持英文主版与 `docs/zh-CN/`、`README.zh-CN.md` 同步镜像。
 - TLA+ 模型冻结，缺陷和红线由属性测试与契约测试保护。
-- 会扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode，以及终端工具 dsh、Kimi、MiMo。宿主能力包支持 agy、Continue 和 Windsurf。插件与市场由 Codex 管理，直达写操作必须显式传 `--host codex`。不维护 Cursor 桌面，也不读取 `~/.cursor`。
+- 会扫描 `~/.agents/skills` 的是 Codex、Grok、agy，以及终端工具 dsh、Kimi、MiMo。宿主能力包支持 agy、Continue 和 Windsurf。插件与市场由 Codex 管理，直达写操作必须显式传 `--host codex`。不维护 Cursor 桌面和 ZCode，也不读取 `~/.cursor` 或 `~/.zcode`。
 - 本轮处理本机和显式来源。原生查询的访问范围、技能动作的粒度和模型入口按目标版本核对。远程来源搜索留待后续。
 
 开始一项设计或实现前，先核对该动作对应的原生命令或 API、作用范围，以及如何验证结果。由原生工具保管自己的记录，用 `mo` 把流程做一致。选择实现或审查改动时，遵循 [原生工具优先](docs/zh-CN/design/architecture.md#原生工具优先)。

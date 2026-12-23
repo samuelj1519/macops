@@ -1336,7 +1336,7 @@ fn prop_native_app_specs_settings_safe_key_npm_names_pnpm_shim_and_brew_env() {
     clippy::too_many_lines,
     reason = "self-contained property generator and shrinking suite"
 )]
-fn prop_skill_invocation_frontmatter_and_six_agent_configs() {
+fn prop_skill_invocation_frontmatter_and_five_agent_configs() {
     let mut rng = Rng::from_salt(1301);
     let fillers = ["", "   ", "# top comment", "- item1", "- item2"];
 
@@ -1368,8 +1368,8 @@ fn prop_skill_invocation_frontmatter_and_six_agent_configs() {
         assert!(cap::read_frontmatter(&p).is_err());
     }
 
-    // C6/C7/C8: Codex last-rule-wins, Grok multiline TOML with `#` comments, ZCode global/per-path,
-    // and read-only guidance for all 6 agents.
+    // C6/C7/C8 (ignore ZCode): Codex last-rule-wins, Grok multiline TOML with `#` comments,
+    // ZCode config.json ignored even when populated, and read-only guidance for all 5 agents.
     let comments = ["", " # note", " # [bracket]", " # \"quoted\""];
     for case in 0..60 {
         let tmp = TempDir::new(&format!("inv-{case}"));
@@ -1417,7 +1417,7 @@ fn prop_skill_invocation_frontmatter_and_six_agent_configs() {
         let grok_cfg = format!("[skills]\ndisabled = [\n  \"{grok_item}\",{c}\n]\n");
         fs::write(home.join(".grok/config.toml"), &grok_cfg).unwrap();
 
-        // 3. ZCode config.json: global `enabled: false` vs per-path `enable: true|false`.
+        // 3. ZCode config.json is written but must be ignored completely.
         fs::create_dir_all(home.join(".zcode/cli")).unwrap();
         let zcode_global_off = rng.bool();
         let zcode_path_en = rng.bool();
@@ -1435,7 +1435,7 @@ fn prop_skill_invocation_frontmatter_and_six_agent_configs() {
 
         let row = skill::Skill::new("demo".into(), "disk", "—".into(), (skill_dir, shared));
         let lines = skill::invocation::lines(&row, home);
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 5);
 
         // Verify Codex line
         match last_codex {
@@ -1449,14 +1449,18 @@ fn prop_skill_invocation_frontmatter_and_six_agent_configs() {
         } else {
             assert!(lines[1].contains("auto + manual"), "{}", lines[1]);
         }
-        // Verify ZCode line
-        if zcode_global_off {
-            assert!(lines[5].contains("globally disabled"), "{}", lines[5]);
-        } else if zcode_path_en {
-            assert!(lines[5].contains("enabled in config"), "{}", lines[5]);
-        } else {
-            assert!(lines[5].contains("disabled in config"), "{}", lines[5]);
+        // Verify frontmatter-only agents and ZCode exclusion
+        for line in &lines[2..5] {
+            assert!(line.contains("auto + manual"), "{line}");
         }
+        assert!(
+            !lines.iter().any(|l| l.contains("ZCode")),
+            "ZCode must be ignored: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains(".zcode")),
+            ".zcode path must be ignored: {lines:?}"
+        );
 
         // Matrix & read-only guidance include `mo config edit` hints for configurable agents.
         let guide = skill::invocation::guidance(&[&row], home).unwrap();
@@ -1717,14 +1721,11 @@ fn prop_builtin_agent_catalog_rejects_traversal_and_collisions() {
                 ]);
             }
             8 => {
-                // Attach mise_alternates to non-mise agent (ZCode)
-                if let Some(z) = arr.iter_mut().find(|a| a["mise_directory"].is_null()) {
-                    z["mise_alternates"] = serde_json::json!([
-                        { "id": "npm:@example/z", "mise_directory": "npm-example-z" }
-                    ]);
-                } else {
-                    doc["schema_version"] = serde_json::json!(99 + case);
-                }
+                // Attach mise_alternates to a non-mise agent (explicitly clear mise_directory).
+                arr[0]["mise_directory"] = serde_json::Value::Null;
+                arr[0]["mise_alternates"] = serde_json::json!([
+                    { "id": "npm:@example/z", "mise_directory": "npm-example-z" }
+                ]);
             }
             _ => {
                 // Corrupt schema version
@@ -1844,4 +1845,55 @@ fn prop_printable_shell_args_restore_original_utf8_bytes() {
             Ok(())
         },
     );
+}
+
+#[test]
+fn prop_mise_backend_metadata_rejects_unsafe_ids_and_symlinks() {
+    let mut rng = Rng::from_salt(907);
+    let bad_prefixes = ["-", ".", "/", " ", "\n", "\t"];
+    let valid_shorts = ["agy", "codex", "grok", "oh-my-pi", "kimi", "mimo"];
+    for case in 0..48 {
+        let valid_short = *rng.pick(&valid_shorts);
+        let valid_full = format!("aqua:owner/tool-{case}");
+        let ok_raw = format!(
+            "short = \"{valid_short}\"\nfull = \"{valid_full}\"\nexplicit_backend = false\n"
+        );
+        assert_eq!(
+            mise::agents::parse_backend_meta(&ok_raw),
+            Some((valid_short.to_owned(), valid_full.clone())),
+            "case {case}: valid backend meta rejected"
+        );
+
+        let prefix = *rng.pick(&bad_prefixes);
+        let bad_val = format!("{prefix}tool{case}");
+        let bad_raw = if rng.bool() {
+            format!("short = {bad_val:?}\nfull = {valid_full:?}\n")
+        } else {
+            format!("short = {valid_short:?}\nfull = {bad_val:?}\n")
+        };
+        assert_eq!(
+            mise::agents::parse_backend_meta(&bad_raw),
+            None,
+            "case {case}: unsafe backend meta accepted: {bad_raw}"
+        );
+
+        let tmp = TempDir::new(&format!("backend-meta-{case}"));
+        let installs = tmp.path().join("installs");
+        let good_dir = installs.join(valid_short);
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(good_dir.join(".mise.backend.toml"), &ok_raw).unwrap();
+
+        let sym_dir = installs.join("sym-dir");
+        fs::create_dir_all(&sym_dir).unwrap();
+        let outside = tmp.path().join("outside.toml");
+        fs::write(&outside, &ok_raw).unwrap();
+        symlink(&outside, sym_dir.join(".mise.backend.toml")).unwrap();
+
+        let scanned = mise::agents::scan_install_backends(tmp.path());
+        assert_eq!(
+            scanned,
+            vec![(valid_short.to_owned(), valid_short.to_owned(), valid_full)],
+            "case {case}: symlinked backend meta leaked or valid entry missing"
+        );
+    }
 }

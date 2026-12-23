@@ -13,7 +13,7 @@
 
 ## 技能
 
-技能安装走 `npx skills` 或 `gh skill`。会扫描 `~/.agents/skills` 的是 Codex、Grok、agy、ZCode，以及终端工具 dsh、Kimi、MiMo，它们都读这一份。mo 不维护 Cursor 桌面，不读取 `~/.cursor`。
+技能安装走 `npx skills` 或 `gh skill`。会扫描 `~/.agents/skills` 的是 Codex、Grok、agy，以及终端工具 dsh、Kimi、MiMo，它们都读这一份。mo 不维护 Cursor 桌面和 ZCode，不读取 `~/.cursor` 或 `~/.zcode`。
 
 `mo skill doctor` 检查用户与项目 `.agents/skills` 下的悬空软链。用 `--fix --preview` 预览清理范围，清理会跳过 chezmoi 托管的链接。
 
@@ -45,7 +45,6 @@
 | --- | --- |
 | Codex | `$CODEX_HOME/config.toml` 中的 `[[skills.config]]`，默认路径为 `~/.codex/config.toml` |
 | Grok | `$GROK_HOME/config.toml` 中的 `[skills].disabled` 和技能 frontmatter，默认配置路径为 `~/.grok/config.toml` |
-| ZCode | `~/.zcode/cli/config.json` 中的技能设置 |
 | agy、Kimi、MiMo | 只读 `SKILL.md` 的 frontmatter 调用字段 |
 
 独立配置文件已由 chezmoi 管理时，用 `mo config edit <路径>` 编辑，再用 `mo config apply <路径> --preview` 预览，确认后单独应用该文件。未受管的文件用宿主自己的设置入口。mo 不直接写这些配置。

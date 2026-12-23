@@ -77,17 +77,120 @@ impl Action {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct BackendMeta {
+    short: String,
+    full: String,
+}
+
+pub(crate) fn parse_backend_meta(raw: &str) -> Option<(String, String)> {
+    let meta: BackendMeta = toml::from_str(raw).ok()?;
+    (catalog::is_mise_id(&meta.short) && catalog::is_mise_id(&meta.full))
+        .then_some((meta.short, meta.full))
+}
+
+pub(crate) fn scan_install_backends(data: &Path) -> Vec<(String, String, String)> {
+    let installs = data.join("installs");
+    let Ok(Some(entries)) = crate::util::read_dir_checked(&installs) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Ok(dir) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !crate::dispatch::scalar(&dir) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let meta_path = path.join(".mise.backend.toml");
+        let Ok(raw) = crate::util::read_regular_limited(&meta_path, 64 * 1024) else {
+            continue;
+        };
+        if let Some((short, full)) = parse_backend_meta(&raw) {
+            out.push((dir, short, full));
+        }
+    }
+    out.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+    out
+}
+
+fn dynamic_sources_from(
+    backends: &[(String, String, String)],
+    spec: &BuiltinAgent,
+) -> Vec<(String, String)> {
+    if !spec.has_mise() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (dir, short, full) in backends {
+        if spec.mise_sources().any(|(_, d)| d == dir) {
+            continue;
+        }
+        if spec.find_mise_source(full).is_some() || short.eq_ignore_ascii_case(&spec.executable) {
+            out.push((short.clone(), dir.clone()));
+        }
+    }
+    out
+}
+
+fn sources_for(
+    spec: &BuiltinAgent,
+    backends: &[(String, String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = spec
+        .mise_sources()
+        .map(|(id, dir)| (id.to_owned(), dir.to_owned()))
+        .collect();
+    out.extend(dynamic_sources_from(backends, spec));
+    out
+}
+
+fn find_dynamic_source(
+    data: &Path,
+    backends: &[(String, String, String)],
+    spec: &BuiltinAgent,
+    id: &str,
+) -> Option<(String, String)> {
+    for (tid, dir) in dynamic_sources_from(backends, spec) {
+        if tid == id
+            && scan_source(data, &tid, &dir, &spec.executable).is_ok_and(|rows| !rows.is_empty())
+        {
+            return Some((tid, dir));
+        }
+    }
+    None
+}
+
+pub(crate) fn find_source(spec: &BuiltinAgent, id: &str) -> Option<(String, String)> {
+    if let Some((tid, dir)) = spec.find_mise_source(id) {
+        return Some((tid.to_owned(), dir.to_owned()));
+    }
+    let data = super::data_dir().ok()?;
+    let backends = scan_install_backends(&data);
+    find_dynamic_source(&data, &backends, spec, id)
+}
+
 pub(crate) type Inventory = BTreeMap<String, Vec<Installed>>;
-pub(crate) fn managed(id: &str) -> Option<(&'static BuiltinAgent, &'static str, &'static str)> {
+pub(crate) fn managed(id: &str) -> Option<(&'static BuiltinAgent, String, String)> {
     let agents = &catalog::builtin().ok()?.agents;
-    agents.iter().find_map(|s| {
+    if let Some(hit) = agents.iter().find_map(|s| {
         let (tool_id, dir) = s.find_mise_source(id)?;
+        Some((s, tool_id.to_owned(), dir.to_owned()))
+    }) {
+        return Some(hit);
+    }
+    let data = super::data_dir().ok()?;
+    let backends = scan_install_backends(&data);
+    agents.iter().find_map(|s| {
+        let (tool_id, dir) = find_dynamic_source(&data, &backends, s, id)?;
         Some((s, tool_id, dir))
     })
 }
-pub(crate) fn versioned(
-    id: &str,
-) -> Option<(&'static BuiltinAgent, &'static str, &'static str, &str)> {
+pub(crate) fn versioned(id: &str) -> Option<(&'static BuiltinAgent, String, String, &str)> {
     if managed(id).is_some() {
         return None;
     }
@@ -100,6 +203,7 @@ pub(crate) fn hit_builtin(s: &BuiltinAgent, t: &str) -> bool {
         || s.executable.eq_ignore_ascii_case(t)
         || s.name.eq_ignore_ascii_case(t)
         || s.mise_alternates.iter().any(|a| a.id == t)
+        || find_source(s, t).is_some()
 }
 pub(crate) fn installed_source(
     spec: &BuiltinAgent,
@@ -113,9 +217,10 @@ pub(crate) fn installed(spec: &BuiltinAgent) -> Res<Vec<Installed>> {
         return Ok(Vec::new());
     }
     let data = super::data_dir()?;
+    let backends = scan_install_backends(&data);
     let mut all = Vec::new();
-    for (tool_id, dir) in spec.mise_sources() {
-        all.extend(scan_source(&data, tool_id, dir, &spec.executable)?);
+    for (tool_id, dir) in sources_for(spec, &backends) {
+        all.extend(scan_source(&data, &tool_id, &dir, &spec.executable)?);
     }
     Ok(all)
 }
@@ -132,14 +237,15 @@ pub(crate) fn builtins(
     let data = session.map_or_else(super::data_dir, |s| Ok(s.data_dir.clone()));
     match data {
         Ok(data) => {
+            let backends = scan_install_backends(&data);
             for sp in specs {
                 if !sp.has_mise() {
                     continue;
                 }
                 let mut rows = Vec::new();
                 let mut had_ok = false;
-                for (tool_id, dir) in sp.mise_sources() {
-                    match scan_source(&data, tool_id, dir, &sp.executable) {
+                for (tool_id, dir) in sources_for(sp, &backends) {
+                    match scan_source(&data, &tool_id, &dir, &sp.executable) {
                         Ok(vs) => {
                             had_ok = true;
                             rows.extend(vs);
@@ -507,7 +613,7 @@ pub(crate) fn deliver_report(
     let prep = || -> Res<_> {
         let s = super::open(None)?;
         let bin = Program::at(&s.mise)?;
-        let before = scan_source(&s.data_dir, tool_id, dir, &spec.executable)?;
+        let before = scan_source(&s.data_dir, &tool_id, &dir, &spec.executable)?;
         let ok = !before.is_empty()
             && ver.is_none_or(|v| before.iter().filter(|r| r.version == v).count() == 1);
         verified(ok, t("mise_agents.err.target_unverified"))?;
@@ -561,18 +667,19 @@ pub(crate) fn deliver_report(
     }
     let check = || {
         let ok = bin.still_mise()
-            && scan_source(&s.data_dir, tool_id, dir, &spec.executable).is_ok_and(|a| a == before);
+            && scan_source(&s.data_dir, &tool_id, &dir, &spec.executable)
+                .is_ok_and(|a| a == before);
         crate::util::ok_or(ok, t("mise_agents.err.changed_after_preview"))
     };
     let read = || {
-        let after = match scan_source(&s.data_dir, tool_id, dir, &spec.executable) {
+        let after = match scan_source(&s.data_dir, &tool_id, &dir, &spec.executable) {
             Ok(v) => v,
             Err(e) => return ReadbackOutcome::Unverified(reason(&e)),
         };
         if matches!(action, Action::Upgrade { .. }) {
             return observe_agent_upgrade(&before, &after);
         }
-        observe_agent_uninstall(&s.data_dir, dir, ver, &vstr, &after)
+        observe_agent_uninstall(&s.data_dir, &dir, ver, &vstr, &after)
     };
     op.exec_report(preview, check, read)
 }
@@ -740,5 +847,34 @@ python = { version = 3 }
             parse_global_tool_requests(rich, &["http:other"]),
             GlobalConfigState::Unverified
         );
+    }
+
+    #[test]
+    fn parse_backend_meta_accepts_mise_format_and_rejects_unsafe_ids() {
+        let real = r#"
+short = "agy"
+full = "aqua:google-antigravity/antigravity-cli"
+explicit_backend = false
+
+[opts]
+rename_exe = "agy"
+"#;
+        assert_eq!(
+            parse_backend_meta(real),
+            Some((
+                "agy".to_owned(),
+                "aqua:google-antigravity/antigravity-cli".to_owned()
+            ))
+        );
+        for bad in [
+            "short = \"-flag\"\nfull = \"aqua:o/r\"\n",
+            "short = \"../escape\"\nfull = \"aqua:o/r\"\n",
+            "short = \"agy\"\nfull = \" bad\"\n",
+            "short = \"\"\nfull = \"aqua:o/r\"\n",
+            "not = [valid toml",
+            "short = \"agy\"\n",
+        ] {
+            assert_eq!(parse_backend_meta(bad), None, "{bad:?}");
+        }
     }
 }
