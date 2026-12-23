@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "file": "crates/app/tests/agents.rs",
+      "rule": "source-and-assertion",
+      "status": "approved",
+      "approver": "user (owner)",
+      "approvedAt": "2026-12-23T21:46:49+08:00",
+      "reason": "Spec change: ignore built-in ZCode terminal agent; migrated PATH-only and npm launcher assertions to user-registered agents and Kimi, added negative assertions confirming zcode is never discovered as built-in, and added dynamic .mise.backend.toml discovery tests.",
+      "diffSha256": "0c65fd06ce00d2c985ba9a89494db81870dea5a2d811942e582b8e9ff6acedc7",
+      "reviewRef": {
+        "path": ".devnorm/reviews/2026-12-23-zcode-and-mise-discovery.md",
+        "sha256": "47a51092f80166cf36fea36817fe82074895fffeccfb8fd48e6da315ffa7ab1e"
+      }
+    },
+    {
+      "file": "crates/app/tests/cap_skills.rs",
+      "rule": "source-and-assertion",
+      "status": "approved",
+      "approver": "user (owner)",
+      "approvedAt": "2026-12-23T21:46:49+08:00",
+      "reason": "Spec change: ignore built-in ZCode and ~/.zcode/cli/config.json; updated 6-agent assertions to 5 agents and kept ZCode config fixtures as negative controls proving ZCode is ignored.",
+      "diffSha256": "3cbab00dcf576d63aa85a00978294b9277d2444697d89a65cd07299f680229b2",
+      "reviewRef": {
+        "path": ".devnorm/reviews/2026-12-23-zcode-and-mise-discovery.md",
+        "sha256": "47a51092f80166cf36fea36817fe82074895fffeccfb8fd48e6da315ffa7ab1e"
+      }
+    },
+    {
+      "file": "crates/app/tests/unit/presentation.rs",
+      "rule": "source-and-assertion",
+      "status": "approved",
+      "approver": "user (owner)",
+      "approvedAt": "2026-12-23T21:46:49+08:00",
+      "reason": "Spec change: updated invocation matrix layout test from 6 columns (with ZCode) to 5 columns (Codex, Grok, agy, Kimi, MiMo) with tighter card-height bound.",
+      "diffSha256": "771cdc04a8fc47d8f9a2314a93dbbe614e5a8997dccf61ca56f311bd1d21375f",
+      "reviewRef": {
+        "path": ".devnorm/reviews/2026-12-23-zcode-and-mise-discovery.md",
+        "sha256": "47a51092f80166cf36fea36817fe82074895fffeccfb8fd48e6da315ffa7ab1e"
+      }
+    },
+    {
+      "file": "crates/app/tests/unit/prop.rs",
+      "rule": "source-and-assertion",
+      "status": "approved",
+      "approver": "user (owner)",
+      "approvedAt": "2026-12-23T21:46:49+08:00",
+      "reason": "Spec change: updated skill-invocation property test to 5 agents with ZCode exclusion controls, strengthened catalog mutation case 8 to clear mise_directory explicitly, and added property coverage for .mise.backend.toml safety.",
+      "diffSha256": "4f74c7100a161c7b5cb1bc1fccfaf0d9704946ac71119c046eec6edee0d39bc4",
+      "reviewRef": {
+        "path": ".devnorm/reviews/2026-12-23-zcode-and-mise-discovery.md",
+        "sha256": "47a51092f80166cf36fea36817fe82074895fffeccfb8fd48e6da315ffa7ab1e"
+      }
+    }
+  ]
+}

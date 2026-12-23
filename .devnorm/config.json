@@ -1,4 +1,5 @@
 {
+  "allowFile": ".devnorm/test-guard-exceptions.json",
   "commitCmd": ["cargo", "fmt", "--all", "--check"],
   "fixCmd": ["cargo", "fmt", "--all"],
   "quickCmd": [
