@@ -2,7 +2,7 @@ English | [简体中文](zh-CN/README.md)
 
 # mo Project Documentation
 
-This directory maintains the current product specification, architecture boundaries, native tool references, and development verification standards for `macops` (`mo` v0.2.0).
+This directory maintains the current product specification, architecture boundaries, native tool references, and development verification standards for `macops` (`mo` v0.2.1).
 
 ## Quick Entry
 

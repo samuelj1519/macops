@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Added
+
+- **`mise --bump` upgrades & alternate agent backends**: Added `--bump` support to `mo agent upgrade` and `mo app upgrade` for mise-managed terminal agents to upgrade past configured version ranges and update global mise config, along with alternate mise agent backend discovery and target-scoped native scan notices.
+- **Five-state upgrade verdict block**: Upgrade operations now open with a clear verdict line (`✓ Upgraded`, `= Not upgraded (unchanged)`, `✗ Upgrade failed`, `✗ Upgrade verification failed`, or `? Upgrade result unverified`), with unchanged reason notes and applicable `--bump` (mise) / `--latest` (pnpm) hints while preserving existing exit status and readback contract lines.
+- **Richer upgrade readback diffs**: Added before/after version diffs for mise agents (single replacement, additive install, unchanged), per-member update summaries for `gh-skill` and hosted pack refreshes, and shared-root readback for targeted Vercel `skill` / `pack` upgrades.
+- **Consistent detail version & config fields**: Added read-only `Global config` inspection for mise agents (supporting `config.toml`, `conf.d/*.toml`, `config.local.toml`, strings, integers, inline tables, and arrays), promoted `Version` (plus pnpm `Requested` range) in `app` detail views, and added `Version` in `skill` detail views.
+
+### Changed
+
+- **Option A interactive reload & banner**: In browse mode, verified changes automatically return to the refreshed detail view with a `Last action` banner at the top; unchanged, failed, anomalous, unverified, or readback-less results pause on `↵ Back` before refreshing.
+- **Clearer mise upgrade action labels**: Renamed display labels to `Upgrade (within config)` / `Upgrade to latest & edit config (--bump)` (`按配置升级` / `升至最新并改配置（--bump）`) while keeping stable JSON preview `action` IDs (`Upgrade` / `Upgrade (--bump)`).
+
+### Fixed
+
+- Fixed `native_app` upgrade readback when the previous installation vanishes on exit `0` to return `ConfirmedFailure` (`exit 5`) instead of `exit 0`.
+- Fixed mise global config inspection falsely returning `unverified` for static `[tools]` entries when unrelated sections (`[hooks]`, `[env]`, `[tasks]`) contain templates or includes; template checks now apply only to the matched tool's version value.
+
 ## [0.2.0] - 2026-12-13
 
 ### Changed
