@@ -4,7 +4,7 @@ use super::vercel::{Npx, ask_source, display_source, exact_pack_source, source_i
 use super::{Io, Res, Skill, VERCEL, invocation};
 use super::{change::Change, pack::Request};
 use crate::cli::{self, ObjectArgs, PackHost};
-use crate::dispatch::{self, Identity, Operation, ReadbackOutcome};
+use crate::dispatch::{self, ExecutionReport, Identity, Operation, ReadbackOutcome, stop_report};
 use crate::i18n::{self, t, tf, tf1};
 use crate::object::ObjectKey;
 use crate::terminal::operation::stop;
@@ -153,11 +153,11 @@ impl Host {
         }
         Ok(())
     }
-    fn manifests(&self, s: &Snapshot) -> Res<Vec<Vec<u8>>> {
+    fn manifests(&self, s: &Snapshot) -> Res<BTreeMap<String, Vec<u8>>> {
         let root = self.skills();
         s.installed
             .keys()
-            .map(|name| super::manifest(&root.join(name)))
+            .map(|name| super::manifest(&root.join(name)).map(|bytes| (name.clone(), bytes)))
             .collect()
     }
     fn read_removed(&self, ms: &[String]) -> Res<(bool, bool, String)> {
@@ -187,6 +187,99 @@ impl Host {
         Ok(())
     }
     fn prepare(&self, act: Act, src: &str, pv: bool) -> Res<Io> {
+        self.prepare_report(act, src, pv)
+            .map(|r| r.map(|rep| rep.exit_code))
+    }
+    fn read_after(
+        &self,
+        act: Act,
+        src: &str,
+        ms: &[String],
+        before: &Snapshot,
+        before_md: &BTreeMap<String, Vec<u8>>,
+    ) -> ReadbackOutcome {
+        let after = match self.snap(Some(src)) {
+            Ok(v) => v,
+            Err(e) => return ReadbackOutcome::Unverified(e),
+        };
+        if act == Act::Remove {
+            return match self.read_removed(ms) {
+                Ok((chg, true, msg)) => ReadbackOutcome::ConfirmedFailure {
+                    exit_code: 1,
+                    changed: chg,
+                    facts: msg,
+                },
+                Ok((chg, false, msg)) => ReadbackOutcome::Verified {
+                    changed: chg,
+                    facts: msg,
+                },
+                Err(e) => ReadbackOutcome::Unverified(e),
+            };
+        }
+        if !after.unverified.is_empty() {
+            return ReadbackOutcome::Unverified(t("hosted_pack.err_unverified_members").into());
+        }
+        if let Err(e) = Self::check_unique(&after) {
+            return ReadbackOutcome::Unverified(e);
+        }
+        let lost = before
+            .installed
+            .keys()
+            .any(|n| !after.installed.contains_key(n));
+        if act == Act::Refresh && lost {
+            return ReadbackOutcome::ConfirmedFailure {
+                exit_code: 5,
+                changed: true,
+                facts: t("hosted_pack.err_unverified_members").into(),
+            };
+        }
+        let after_md = match self.manifests(&after) {
+            Ok(v) => v,
+            Err(e) => return ReadbackOutcome::Unverified(e),
+        };
+        if act == Act::Refresh {
+            let changed_names: Vec<&str> = after
+                .installed
+                .keys()
+                .filter(|n| {
+                    before.installed.get(*n) != after.installed.get(*n)
+                        || before_md.get(*n) != after_md.get(*n)
+                })
+                .map(String::as_str)
+                .collect();
+            let changed = !changed_names.is_empty();
+            let facts = if changed {
+                let names = changed_names.join(t("hosted_pack.list_sep"));
+                let upd_s = changed_names.len().to_string();
+                let tot_s = after.installed.len().to_string();
+                tf(
+                    "hosted_pack.refresh_updated",
+                    &[("updated", &upd_s), ("total", &tot_s), ("names", &names)],
+                )
+            } else {
+                let cnt = after.installed.len().to_string();
+                tf1("hosted_pack.refresh_unchanged", "count", &cnt)
+            };
+            return ReadbackOutcome::Verified { changed, facts };
+        }
+        let ks: Vec<_> = after.installed.keys().cloned().collect();
+        let msg = if ks.is_empty() {
+            t("hosted_pack.no_host_skills_read").into()
+        } else {
+            let ns = ks.join(t("hosted_pack.list_sep"));
+            tf1("hosted_pack.current_skills", "names", &ns)
+        };
+        ReadbackOutcome::Verified {
+            changed: after.installed != before.installed || after_md != *before_md,
+            facts: msg,
+        }
+    }
+    fn prepare_report(
+        &self,
+        act: Act,
+        src: &str,
+        pv: bool,
+    ) -> Res<std::io::Result<ExecutionReport>> {
         let pv = cli::preview_only(pv);
         ok_or(source_id(src), t("hosted_pack.err_pack_source_format"))?;
         let before = self.snap(Some(src))?;
@@ -208,69 +301,21 @@ impl Host {
         let action = act.label();
         let imp = format!("{} · {action}", spec.label);
         let env: &[&str] = &["PATH", "XDG_STATE_HOME"];
-        let op = Operation::new(
+        let mut op = Operation::new(
             (action, &key, &imp),
             (&npx.launch, &npx.workspace.cwd, &args),
             (false, env),
         )
         .with_action_id(act.canonical_id());
+        if act == Act::Refresh {
+            op = op.with_upgrade(None);
+        }
         let before_md = if pv || act == Act::Remove {
-            Vec::new()
+            BTreeMap::new()
         } else {
             self.manifests(&before)?
         };
-        let read = || {
-            let after = match self.snap(Some(src)) {
-                Ok(v) => v,
-                Err(e) => return ReadbackOutcome::Unverified(e),
-            };
-            if act == Act::Remove {
-                return match self.read_removed(&ms) {
-                    Ok((chg, true, msg)) => ReadbackOutcome::ConfirmedFailure {
-                        exit_code: 1,
-                        changed: chg,
-                        facts: msg,
-                    },
-                    Ok((chg, false, msg)) => ReadbackOutcome::Verified {
-                        changed: chg,
-                        facts: msg,
-                    },
-                    Err(e) => ReadbackOutcome::Unverified(e),
-                };
-            }
-            if !after.unverified.is_empty() {
-                return ReadbackOutcome::Unverified(t("hosted_pack.err_unverified_members").into());
-            }
-            if let Err(e) = Self::check_unique(&after) {
-                return ReadbackOutcome::Unverified(e);
-            }
-            let lost = before
-                .installed
-                .keys()
-                .any(|n| !after.installed.contains_key(n));
-            if act == Act::Refresh && lost {
-                return ReadbackOutcome::ConfirmedFailure {
-                    exit_code: 5,
-                    changed: true,
-                    facts: t("hosted_pack.err_unverified_members").into(),
-                };
-            }
-            let after_md = match self.manifests(&after) {
-                Ok(v) => v,
-                Err(e) => return ReadbackOutcome::Unverified(e),
-            };
-            let ks: Vec<_> = after.installed.keys().cloned().collect();
-            let msg = if ks.is_empty() {
-                t("hosted_pack.no_host_skills_read").into()
-            } else {
-                let ns = ks.join(t("hosted_pack.list_sep"));
-                tf1("hosted_pack.current_skills", "names", &ns)
-            };
-            ReadbackOutcome::Verified {
-                changed: after.installed != before.installed || after_md != before_md,
-                facts: msg,
-            }
-        };
+        let read = || self.read_after(act, src, &ms, &before, &before_md);
         let check = || {
             npx.check()?;
             ok_or(
@@ -279,7 +324,7 @@ impl Host {
             )?;
             self.check_remove(&ms)
         };
-        Ok(op.exec_outcome(pv, check, read))
+        Ok(op.exec_report(pv, check, read))
     }
     fn groups(&self, src: Option<&str>) -> Res<BTreeMap<String, Vec<String>>> {
         let snap = self.snap(src)?;
@@ -415,9 +460,12 @@ pub(super) fn browse() -> Io {
         Ok(h) => h,
         Err(r) => return stop(&r),
     };
-    let go = |act, src: &str| {
-        let code = host.prepare(act, src, false).unwrap_or_else(|r| stop(&r))?;
-        operation::return_if_needed(code == ExitCode::SUCCESS)
+    let go = |act, src: &str| -> std::io::Result<Option<String>> {
+        let report = host
+            .prepare_report(act, src, false)
+            .unwrap_or_else(|r| stop_report(&r))?;
+        operation::return_if_needed(report.verified_changed.unwrap_or(false))?;
+        Ok(report.banner)
     };
     loop {
         let gs: Vec<_> = match host.groups(None) {
@@ -441,17 +489,26 @@ pub(super) fn browse() -> Io {
         };
         if pick == gs.len() {
             if let Some(src) = ask_source(true)? {
-                go(Act::Install, &src)?;
+                let _ = go(Act::Install, &src)?;
             }
             continue;
         }
-        let ((src, ms), sd) = (&gs[pick], host.skills());
+        let (src, ms) = gs[pick].clone();
+        browse_pack(&host, &src, ms)?;
+    }
+}
+fn browse_pack(host: &Host, src: &str, mut ms: Vec<String>) -> std::io::Result<()> {
+    let sd = host.skills();
+    let mut banner = None::<String>;
+    loop {
         let pairs: Vec<_> = ms.iter().map(|m| (m.clone(), String::new())).collect();
         let ml = tf1("hosted_pack.pack_meta", "count", &ms.len().to_string());
         let w = presentation::table_width();
-        let notes = presentation::aligned_members(&disp(&sd), &ml, &pairs, w);
+        let mut notes = Vec::new();
+        notes.extend(banner.as_deref().map(dispatch::banner_line));
+        notes.extend(presentation::aligned_members(&disp(&sd), &ml, &pairs, w));
         let pack_action = |act: Act, key| {
-            let args = act.args(src, host.kind.spec().agent, ms);
+            let args = act.args(src, host.kind.spec().agent, &ms);
             ActionItem::new(act.label())
                 .key(key)
                 .preview(super::command("npx skills", &args))
@@ -465,9 +522,9 @@ pub(super) fn browse() -> Io {
             acts.len() - 1
         });
         acts.push(ActionItem::new(t("hosted_pack.act_back")));
-        match picker::dock(&notes, &acts, src)? {
-            Some(0) => go(Act::Refresh, src)?,
-            Some(1) => go(Act::Remove, src)?,
+        let act = match picker::dock(&notes, &acts, src)? {
+            Some(0) => Act::Refresh,
+            Some(1) => Act::Remove,
             Some(j) if Some(j) == agy => {
                 let s = display_source(src);
                 let sk: Vec<_> = ms
@@ -479,8 +536,19 @@ pub(super) fn browse() -> Io {
                     t("hosted_pack.title_agy_status"),
                     &invocation::matrix(&refs, &host.home.path, w),
                 )?;
+                continue;
             }
-            _ => {}
-        }
+            _ => return Ok(()),
+        };
+        let report = host
+            .prepare_report(act, src, false)
+            .unwrap_or_else(|r| stop_report(&r))?;
+        operation::return_if_needed(report.verified_changed.unwrap_or(false))?;
+        banner = report.banner;
+        let updated = host.groups(None).map_err(std::io::Error::other)?;
+        let Some(fresh_ms) = updated.get(src) else {
+            return Ok(());
+        };
+        ms.clone_from(fresh_ms);
     }
 }

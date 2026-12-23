@@ -144,7 +144,7 @@ An invalidated plan exits 4. Incomplete skill business input remains 1. A failed
 
 ## Results and Failures
 
-Results present the native exit status and same-key readback separately: changed, unchanged, failed, or unverified. Failures preserve full native output and exit status; `mo`-side refusals use `mo`'s explanation so they remain distinct from native failures. Read-only query failures do not append "write command was not started".
+Results present the native exit status and same-key readback separately: changed, unchanged, failed, or unverified. Upgrade actions open with a five-state verdict line (`✓ Upgraded`, `= Not upgraded (unchanged)`, `✗ Upgrade failed`, `✗ Upgrade verification failed`, or `? Upgrade result unverified`). When no version change is observed, exit status `0` is not styled as an upgrade; instead `mo` notes that the target may already be up to date or constrained, and hints at `--bump` for `mise` agents or `--latest` for `pnpm`. Targeted Vercel `skill` / `pack` upgrades perform a read-only check on the selected shared root while noting that other host directories are managed natively by Vercel. If an upgrade removes the previous installation with no replacement, readback reports a verification failure (exit code `5`). Failures preserve full native output, exit status, and any observed local state change; `mo`-side refusals use `mo`'s explanation so they remain distinct from native failures. Read-only query failures do not append "write command was not started".
 
 Next-step hints appear only when applicable. For example, after editing a managed source, suggest single-file `apply` when readback shows a pending change.
 

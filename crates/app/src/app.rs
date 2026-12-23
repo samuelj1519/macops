@@ -168,13 +168,19 @@ impl<'a> Item<'a> {
         if !ok {
             st = format!("{st} · {}", t("app.status.view_only"));
         }
-        let fs = [
+        let mut fs = vec![(t("app.field.version"), v)];
+        if let Self::Native(s, idx) = self
+            && let Some(req) = &s.records[*idx].request
+        {
+            fs.push((t("app.field.request"), req.clone()));
+        }
+        fs.extend([
             (t("app.field.status"), st),
             (t("app.field.source"), m),
             (t("app.field.id"), id),
             (t("app.field.scope"), sc),
-        ];
-        let mut out = vec![format!("{n} {v}")];
+        ]);
+        let mut out = vec![n];
         out.extend(picker::field_notes(&fs));
         out.extend(ex);
         if let Self::Agent(agent) = self {
@@ -429,27 +435,49 @@ fn query_notices(v: &View) -> Vec<(String, String)> {
         .collect()
 }
 fn exec_item(v: &View, verb: Verb, item: &Item<'_>, prev: bool, pause: bool) -> IoCode {
+    exec_item_report(v, verb, item, prev, pause).map(|r| r.exit_code)
+}
+fn exec_item_report(
+    v: &View,
+    verb: Verb,
+    item: &Item<'_>,
+    prev: bool,
+    pause: bool,
+) -> io::Result<dispatch::ExecutionReport> {
     if let Item::Native(snap, idx) = item {
         let act = match verb {
             Verb::Upgrade { bump: true, .. } => {
-                return stop_code(4, t("app.err.bump_mise_only"));
+                return stop_code(4, t("app.err.bump_mise_only")).map(|exit_code| {
+                    dispatch::ExecutionReport {
+                        exit_code,
+                        verified_changed: None,
+                        banner: None,
+                    }
+                });
             }
             Verb::Upgrade { latest, .. } => Action::Upgrade { latest },
             Verb::Uninstall => Action::Uninstall,
-            _ => return stop(t("app.err.no_native_write")),
+            _ => return dispatch::stop_report(t("app.err.no_native_write")),
         };
         return match native_app::Plan::for_record(snap, *idx, act) {
-            Ok(p) => v.native.deliver(verb.title(), &p, prev, pause),
-            Err(m) => stop(&m),
+            Ok(p) => v.native.deliver_report(verb.title(), &p, prev, pause),
+            Err(m) => dispatch::stop_report(&m),
         };
     }
     let Some(ses) = &v.session else {
-        return stop(t("app.err.mise_source_unverified"));
+        return dispatch::stop_report(t("app.err.mise_source_unverified"));
     };
     let world = &v.world;
     let plan = match item.node_plan(world, verb) {
         Ok(p) => p,
-        Err(e) => return mise::report_error(e),
+        Err(e) => {
+            let exit_code = mise::report_error(e)?;
+            return Ok(dispatch::ExecutionReport {
+                exit_code,
+                verified_changed: None,
+                banner: None,
+            });
+        }
     };
     let mut launch = Launch::direct("mise");
     let ek: &[&str] = if plan.directory == world.neutral {
@@ -465,11 +493,11 @@ fn exec_item(v: &View, verb: Verb, item: &Item<'_>, prev: bool, pause: bool) -> 
         .with_action_id(verb.title());
     let chk = || ses.recheck(&plan).map_err(|e| mise::reason(&e));
     let rd = || ses.read_outcome(&plan);
-    let (code, ver) = oper.run_plan_outcome(prev, chk, Some(&rd))?;
+    let report = oper.run_plan_report(prev, chk, Some(&rd))?;
     if pause {
-        op::return_if_needed(ver.unwrap_or(prev))?;
+        op::return_if_needed(report.verified_changed.unwrap_or(prev))?;
     }
-    Ok(code)
+    Ok(report)
 }
 fn dispatch(v: &View, verb: Verb, sel: Selector<'_>, prev: bool, tty: bool) -> IoCode {
     let mut items = view_items(v, sel);
@@ -577,18 +605,34 @@ fn browse(ctx: Context<'_>) -> IoCode {
             let ok = v.session.is_some() || v.native.available() || !items.is_empty();
             return Ok([ExitCode::FAILURE, ExitCode::SUCCESS][usize::from(ok)]);
         };
-        sel = Some(items[idx].key().clone());
-        let reload = match &items[idx] {
-            Item::Agent(row) => agent::show_application(row.spec, true).map(|_| true)?,
-            other => {
+        let target_key = items[idx].key().clone();
+        sel = Some(target_key.clone());
+        let reload = if let Item::Agent(row) = &items[idx] {
+            agent::show_application(row.spec, true).map(|_| true)?
+        } else {
+            let mut banner = None::<String>;
+            let mut changed = false;
+            loop {
+                let cur_items = view_items(&v, Selector::default());
+                let Some(other) = cur_items.iter().find(|it| it.key() == &target_key) else {
+                    break;
+                };
                 let acts = actions_for(&v.world, other);
                 let dock: Vec<_> = acts.iter().map(|(_, a)| a.clone()).collect();
-                let notes = other.notes(!acts.is_empty());
+                let mut notes = Vec::new();
+                notes.extend(banner.as_deref().map(dispatch::banner_line));
+                notes.extend(other.notes(!acts.is_empty()));
                 match picker::dock(&notes, &dock, t("app.title.detail"))? {
-                    Some(ai) => exec_item(&v, acts[ai].0, other, false, true).map(|_| true)?,
-                    None => false,
+                    Some(ai) => {
+                        let report = exec_item_report(&v, acts[ai].0, other, false, true)?;
+                        v = View::load(ctx, None, None, Verb::List);
+                        banner = report.banner;
+                        changed = true;
+                    }
+                    None => break,
                 }
             }
+            changed
         };
         if reload {
             v = View::load(ctx, None, None, Verb::List);

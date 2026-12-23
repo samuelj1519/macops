@@ -1066,3 +1066,206 @@ fn s3_brew_cask_codex_owns_its_caskroom_payload_launcher() {
     assert_eq!(doc["manager"], "homebrew", "{doc}");
     assert_eq!(doc["id"], "homebrew/cask/codex", "{doc}");
 }
+
+#[test]
+fn s5_agent_upgrade_verdicts_hints_and_missing_target() {
+    let env = TestEnv::new("s5-agent-verdicts");
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    env.write_exec(
+        "bin/mise",
+        r#"#!/bin/sh
+case "$*" in
+  *"--no-config ls --installed --json") echo '{}';;
+  *"upgrade"*)
+    case "${FAKE_MODE:-same}" in
+      same) exit 0;;
+      add)
+        mkdir -p "$XDG_DATA_HOME/mise/installs/aqua-openai-codex/0.21.0/bin"
+        printf '#!/bin/sh\nexit 0\n' > "$XDG_DATA_HOME/mise/installs/aqua-openai-codex/0.21.0/bin/codex"
+        chmod +x "$XDG_DATA_HOME/mise/installs/aqua-openai-codex/0.21.0/bin/codex"
+        exit 0;;
+      fail) echo "network error" >&2; exit 1;;
+      vanish) rm -rf "$XDG_DATA_HOME/mise/installs/aqua-openai-codex/0.20.0"; exit 0;;
+    esac
+    ;;
+esac
+"#,
+    );
+
+    // 1. Unchanged without --bump shows `= Not upgraded`, Still at, and --bump hint.
+    let same = env
+        .mo()
+        .env("FAKE_MODE", "same")
+        .args(["agent", "upgrade", "codex"])
+        .output()
+        .unwrap();
+    assert_eq!(same.status.code(), Some(0), "{}", text(&same));
+    let s_out = stdout(&same);
+    assert!(
+        s_out.contains("= Not upgraded (unchanged)")
+            && s_out.contains("Still at 0.20.0")
+            && s_out.contains("--bump"),
+        "{s_out}"
+    );
+
+    // 2. Unchanged with --bump omits the --bump hint.
+    let same_bump = env
+        .mo()
+        .env("FAKE_MODE", "same")
+        .args(["agent", "upgrade", "codex", "--bump"])
+        .output()
+        .unwrap();
+    assert_eq!(same_bump.status.code(), Some(0), "{}", text(&same_bump));
+    let bump_out = stdout(&same_bump);
+    assert!(
+        bump_out.contains("= Not upgraded (unchanged)") && !bump_out.contains("rerun with --bump"),
+        "{bump_out}"
+    );
+
+    // 3. Failure preserves native exit 1 and reports No local change.
+    let fail = env
+        .mo()
+        .env("FAKE_MODE", "fail")
+        .args(["agent", "upgrade", "codex"])
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1), "{}", text(&fail));
+    assert!(
+        stdout(&fail).contains("✗ Upgrade failed (exit status 1)")
+            && stdout(&fail).contains("No local change"),
+        "{}",
+        text(&fail)
+    );
+
+    // 4. Additive upgrade shows `✓ Upgraded` and `Added 0.21.0`.
+    let add = env
+        .mo()
+        .env("FAKE_MODE", "add")
+        .args(["agent", "upgrade", "codex"])
+        .output()
+        .unwrap();
+    assert_eq!(add.status.code(), Some(0), "{}", text(&add));
+    assert!(
+        stdout(&add).contains("✓ Upgraded")
+            && stdout(&add).contains("Added 0.21.0 (installed: 0.20.0, 0.21.0)"),
+        "{}",
+        text(&add)
+    );
+
+    // 5. Target vanishing on exit 0 returns exit 5 with anomaly verdict.
+    let _ = fs::remove_dir_all(
+        env.root
+            .join("xdg/data/mise/installs/aqua-openai-codex/0.21.0"),
+    );
+    let gone = env
+        .mo()
+        .env("FAKE_MODE", "vanish")
+        .args(["agent", "upgrade", "codex"])
+        .output()
+        .unwrap();
+    assert_eq!(gone.status.code(), Some(5), "{}", text(&gone));
+    assert!(
+        stdout(&gone).contains("✗ Upgrade verification failed (exit status 5)")
+            && stderr(&gone).contains("readback unverified"),
+        "{}",
+        text(&gone)
+    );
+}
+
+#[test]
+fn s6_agent_upgrade_labels_keep_stable_action_ids_and_detail_shows_global_config() {
+    let env = TestEnv::new("s6-agent-labels-config");
+    env.write_exec(
+        "xdg/data/mise/installs/aqua-openai-codex/0.20.0/bin/codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let cfg = env.write(
+        "xdg/config/mise/config.toml",
+        "[tools]\n\"aqua:openai/codex\" = \"0.20.0\"\n",
+    );
+    env.write_exec(
+        "bin/mise",
+        "#!/bin/sh\ncase \"$*\" in *\"ls --installed --json\") echo '{}';; esac\n",
+    );
+
+    let pv_std = env
+        .mo()
+        .env("MISE_GLOBAL_CONFIG_FILE", &cfg)
+        .args(["agent", "upgrade", "codex", "--preview", "--json"])
+        .output()
+        .unwrap();
+    assert!(pv_std.status.success(), "{}", text(&pv_std));
+    let doc_std: serde_json::Value = serde_json::from_str(&stdout(&pv_std)).unwrap();
+    assert_eq!(doc_std["action"], "Upgrade");
+    assert_eq!(doc_std["action_label"], "Upgrade (within config)");
+
+    let pv_bump = env
+        .mo()
+        .env("MISE_GLOBAL_CONFIG_FILE", &cfg)
+        .args(["agent", "upgrade", "codex", "--bump", "--preview", "--json"])
+        .output()
+        .unwrap();
+    assert!(pv_bump.status.success(), "{}", text(&pv_bump));
+    let doc_bump: serde_json::Value = serde_json::from_str(&stdout(&pv_bump)).unwrap();
+    assert_eq!(doc_bump["action"], "Upgrade (--bump)");
+    assert_eq!(
+        doc_bump["action_label"],
+        "Upgrade to latest & edit config (--bump)"
+    );
+
+    let py = r#"
+import fcntl, os, pty, select, subprocess, sys, termios, time
+mo, home, path, cfg, xdg_data = sys.argv[1:]
+m, s = pty.openpty()
+env = {"HOME": home, "PATH": path, "XDG_DATA_HOME": xdg_data, "MISE_GLOBAL_CONFIG_FILE": cfg, "TERM": "xterm-256color", "NO_COLOR": "1"}
+p = subprocess.Popen([mo, "agent", "show", "codex"], cwd=home, stdin=s, stdout=s, stderr=s, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0), env=env)
+os.close(s)
+buf, quit_sent = bytearray(), False
+end = time.monotonic() + 8
+while time.monotonic() < end and p.poll() is None:
+    if select.select([m], [], [], 0.1)[0]:
+        try:
+            c = os.read(m, 4096)
+            if not c: break
+            buf.extend(c)
+        except OSError: break
+    if not quit_sent and b"Global config" in buf and b"Upgrade (within config)" in buf:
+        quit_sent = True
+        os.write(m, b"q")
+try:
+    rc = p.wait(timeout=3)
+finally:
+    if p.poll() is None: p.kill(); p.wait()
+    os.close(m)
+    sys.stdout.buffer.write(buf)
+assert quit_sent, buf.decode("utf-8", "replace")
+sys.exit(rc)
+"#;
+    let path = format!("{}:/usr/bin:/bin", env.root.join("bin").display());
+    let xdg_data = env.root.join("xdg/data");
+    let pty_out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            py,
+            env!("CARGO_BIN_EXE_macops"),
+            env.home.to_str().unwrap(),
+            &path,
+            cfg.to_str().unwrap(),
+            xdg_data.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let body = String::from_utf8_lossy(&pty_out.stdout);
+    assert_eq!(pty_out.status.code(), Some(0), "{body}");
+    assert!(
+        body.contains("Version")
+            && body.contains("Global config")
+            && body.contains("0.20.0")
+            && body.contains("Upgrade (within config)")
+            && body.contains("Upgrade to latest & edit config (--bump)"),
+        "{body}"
+    );
+}

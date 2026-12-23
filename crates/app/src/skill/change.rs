@@ -8,7 +8,7 @@ use super::{
     Context, GH, Io, Res, Scope, Skill, VERCEL, disk, gh_rows, launch, mutation_skill_paths,
 };
 use crate::cli::ObjectArgs;
-use crate::dispatch::{self, Operation, ReadbackOutcome};
+use crate::dispatch::{self, ExecutionReport, Operation, ReadbackOutcome};
 use crate::i18n::{self, t, tf, tf1};
 use crate::native_app::execution::Launch;
 use crate::terminal::operation::stop_code;
@@ -18,6 +18,7 @@ use crate::util::{self, disp, need, ok_or, ok_t};
 use crate::{help, object::ObjectKey};
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -56,6 +57,13 @@ fn filter_rows<'a>(rows: &'a [Skill], target: Target, id: &str) -> Vec<&'a Skill
     sel.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
     sel
 }
+fn stop_report_code(code: u8, reason: &str) -> io::Result<ExecutionReport> {
+    stop_code(code, reason).map(|exit_code| ExecutionReport {
+        exit_code,
+        verified_changed: None,
+        banner: None,
+    })
+}
 pub(super) fn change(
     selector: &ObjectArgs,
     target: Target,
@@ -63,6 +71,15 @@ pub(super) fn change(
     pv: bool,
     ctx: Context<'_>,
 ) -> Res<Io> {
+    change_report(selector, target, action, pv, ctx).map(|r| r.map(|rep| rep.exit_code))
+}
+pub(super) fn change_report(
+    selector: &ObjectArgs,
+    target: Target,
+    action: Change,
+    pv: bool,
+    ctx: Context<'_>,
+) -> Res<io::Result<ExecutionReport>> {
     let id = need(selector.id.as_deref(), "cap_skills.err_need_target")?;
     let valid = match target {
         Target::Skill => dispatch::scalar(id),
@@ -113,7 +130,7 @@ pub(super) fn change(
     if !blocking.is_empty() {
         let notices = blocking.join(" / ");
         let msg = tf1("cap_skills.err_unverified_scopes", "notices", &notices);
-        return Ok(stop_code(4, &msg));
+        return Ok(stop_report_code(4, &msg));
     }
     let fmt = |g: &Group<'_>| {
         let (d, c) = (disp(&g.scope.skills), g.members.len().to_string());
@@ -127,13 +144,17 @@ pub(super) fn change(
         let hdr = [t("cap_skills.col_install_scope")];
         let res = picker::choose_one(&hdr, &tbl, t("cap_skills.title_pick_scope"), 0);
         let Some(i) = res.map_err(|e| e.to_string())? else {
-            return Ok(Ok(ExitCode::SUCCESS));
+            return Ok(Ok(ExecutionReport {
+                exit_code: ExitCode::SUCCESS,
+                verified_changed: None,
+                banner: None,
+            }));
         };
         &groups[i]
     } else {
         let choices = groups.iter().map(fmt).collect::<Vec<_>>().join(" / ");
         let msg = tf1("cap_skills.err_multiple_scopes", "choices", &choices);
-        return Ok(stop_code(3, &msg));
+        return Ok(stop_report_code(3, &msg));
     };
     match (group.manager, action) {
         (VERCEL, Change::Upgrade) => vercel_update(group, id, target, pv),
@@ -196,12 +217,12 @@ fn edit_group(
     target: Target,
     pv: bool,
     editor: Editor<'_>,
-) -> Res<Io> {
+) -> Res<io::Result<ExecutionReport>> {
     let (sc, mgr, exp) = (group.scope, group.manager, &group.members);
     let names: Vec<_> = exp.iter().map(|r| r.name.clone()).collect();
     let exp_paths: Vec<&Path> = exp.iter().map(|r| r.path.as_path()).collect();
     if let Err(e) = mutation_skill_paths(sc, exp_paths.iter().copied(), mgr) {
-        return Ok(stop_code(4, &e));
+        return Ok(stop_report_code(4, &e));
     }
     let cur_sel = || {
         let rows = match editor {
@@ -215,7 +236,7 @@ fn edit_group(
     };
     let first = cur_sel()?;
     if first != *exp {
-        return Ok(stop_code(4, t("cap_skills.err_selection_changed")));
+        return Ok(stop_report_code(4, t("cap_skills.err_selection_changed")));
     }
     let rm = matches!(editor, Editor::Remove { .. });
     let all_ag = matches!(
@@ -248,6 +269,7 @@ fn edit_group(
             let hd = (t("cap_skills.op_upgrade_skill"), &key, imp.as_str());
             Operation::new(hd, (ln, &sc.cwd.path, &args), (proj, &[]))
                 .with_action_id(i18n::t_en("cap_skills.op_upgrade_skill"))
+                .with_upgrade(None)
         }
     };
     let before_md = if rm || pv {
@@ -277,7 +299,7 @@ fn edit_group(
         ok_t(cur == first, "cap_skills.err_changed_after_preview")?;
         mutation_skill_paths(sc, cur.iter().map(|r| r.path.as_path()), mgr)
     };
-    let res = op.exec_outcome(pv, check, read);
+    let res = op.exec_report(pv, check, read);
     Ok(res.inspect(|_| {
         if !pv && rm && still.get() && !all_ag {
             let _ = operation::warning(t("cap_skills.hint_still_present_all_agents"));
@@ -287,6 +309,54 @@ fn edit_group(
 
 fn read_manifests(rs: &[Skill]) -> Res<Vec<Vec<u8>>> {
     rs.iter().map(|r| super::manifest(&r.path)).collect()
+}
+
+fn format_upgrade_members_diff(
+    before: &[Skill],
+    before_md: &[Vec<u8>],
+    after: &[Skill],
+    after_md: &[Vec<u8>],
+) -> (bool, String) {
+    let mut updated = Vec::new();
+    let total = after.len();
+    for (new_r, new_md) in after.iter().zip(after_md) {
+        let prev = before
+            .iter()
+            .zip(before_md)
+            .find(|(old_r, _)| old_r.name == new_r.name && old_r.path == new_r.path);
+        match prev {
+            Some((old_r, old_md)) => {
+                if old_r.version != new_r.version
+                    && !old_r.version.is_empty()
+                    && !new_r.version.is_empty()
+                {
+                    updated.push(format!(
+                        "{}: {} → {}",
+                        new_r.name, old_r.version, new_r.version
+                    ));
+                } else if old_r != new_r || old_md != new_md {
+                    updated.push(new_r.name.clone());
+                }
+            }
+            None => updated.push(new_r.name.clone()),
+        }
+    }
+    if updated.is_empty() {
+        let cnt = total.to_string();
+        (
+            false,
+            tf1("cap_skills.upgrade_unchanged_count", "count", &cnt),
+        )
+    } else {
+        let members = updated.join(t("cap_skills.list_sep"));
+        let vs = [
+            ("updated", updated.len().to_string()),
+            ("total", total.to_string()),
+            ("members", members),
+        ];
+        let refs: Vec<(&str, &str)> = vs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        (true, tf("cap_skills.upgrade_updated_members", &refs))
+    }
 }
 
 fn read_upgraded_group(
@@ -316,12 +386,8 @@ fn read_upgraded_group(
         Ok(v) => v,
         Err(e) => return ReadbackOutcome::Unverified(e),
     };
-    let cnt = after.len().to_string();
-    let msg = tf1("cap_skills.verified_count", "count", &cnt);
-    ReadbackOutcome::Verified {
-        changed: after != first || after_md != before_md,
-        facts: msg,
-    }
+    let (changed, facts) = format_upgrade_members_diff(first, before_md, &after, &after_md);
+    ReadbackOutcome::Verified { changed, facts }
 }
 
 pub(super) fn remove_args(names: &[String], all_agents: bool, global: bool) -> Vec<String> {
@@ -358,7 +424,49 @@ pub(super) fn update_source<'a>(id: &'a str, rows: &'a [Skill]) -> &'a str {
     id
 }
 
-fn vercel_update(group: &Group<'_>, id: &str, target: Target, pv: bool) -> Res<Io> {
+fn read_vercel_updated(
+    sc: &Scope,
+    id: &str,
+    target: Target,
+    names: &[String],
+    rows: &[Skill],
+    before_md: &[Vec<u8>],
+) -> ReadbackOutcome {
+    let pack = target == Target::Pack;
+    let cur = match vercel_rows(sc, Selection::Write(names, pack.then_some(id))) {
+        Ok(v) => v,
+        Err(e) => return ReadbackOutcome::Unverified(e),
+    };
+    let after: Vec<Skill> = filter_rows(&cur, target, id).into_iter().cloned().collect();
+    let all_kept = rows.iter().all(|orig| {
+        after
+            .iter()
+            .any(|r| r.name == orig.name && r.path == orig.path)
+    });
+    if !all_kept {
+        return ReadbackOutcome::ConfirmedFailure {
+            exit_code: 5,
+            changed: true,
+            facts: t("cap_skills.err_readback_incomplete").into(),
+        };
+    }
+    let after_md = match read_manifests(&after) {
+        Ok(v) => v,
+        Err(e) => return ReadbackOutcome::Unverified(e),
+    };
+    let (changed, base) = format_upgrade_members_diff(rows, before_md, &after, &after_md);
+    ReadbackOutcome::Verified {
+        changed,
+        facts: tf1("cap_skills.upgrade_shared_root_note", "facts", &base),
+    }
+}
+
+fn vercel_update(
+    group: &Group<'_>,
+    id: &str,
+    target: Target,
+    pv: bool,
+) -> Res<io::Result<ExecutionReport>> {
     let (sc, rows, pack) = (group.scope, &group.members, target == Target::Pack);
     ok_or(
         pack || rows.len() == 1,
@@ -378,10 +486,10 @@ fn vercel_update(group: &Group<'_>, id: &str, target: Target, pv: bool) -> Res<I
         ok_t(ok, "cap_skills.err_install_record_changed")
     };
     if let Err(e) = check() {
-        return Ok(stop_code(4, &e));
+        return Ok(stop_report_code(4, &e));
     }
     let sl = crate::i18n::pick(proj, "cap_skills.scope_user", "cap_skills.scope_project");
-    let target = if pack { src } else { row.name.as_str() };
+    let target_label = if pack { src } else { row.name.as_str() };
     if !pack {
         ok_t(native_value(&row.name), "cap_skills.err_invalid_skill_name")?;
     }
@@ -398,33 +506,58 @@ fn vercel_update(group: &Group<'_>, id: &str, target: Target, pv: bool) -> Res<I
         let note = help::vercel_update_scope();
         let msg = tf1("cap_skills.vercel_update_not_started", "note", note);
         let cmd = super::command(&format!("{cwd}npx {VERCEL_PACKAGE}"), &args);
-        return Ok(operation::native_required(&msg, &cmd).map(|()| ExitCode::FAILURE));
+        return Ok(
+            operation::native_required(&msg, &cmd).map(|()| ExecutionReport {
+                exit_code: ExitCode::FAILURE,
+                verified_changed: None,
+                banner: None,
+            }),
+        );
     }
+    let before_md = if pv {
+        Vec::new()
+    } else {
+        read_manifests(rows)?
+    };
     if !pv {
         let pg = [
-            format!("{target} · {sl} · {}", sc.skills.display()),
+            format!("{target_label} · {sl} · {}", sc.skills.display()),
             help::vercel_update_scope().into(),
         ];
         let act = [ActionItem::new(t("cap_skills.act_vercel_native_upgrade"))];
         let picked = picker::dock(&pg, &act, t("cap_skills.title_upgrade_mode"));
         if picked.map_err(|e| e.to_string())?.is_none() {
-            return Ok(Ok(ExitCode::SUCCESS));
+            return Ok(Ok(ExecutionReport {
+                exit_code: ExitCode::SUCCESS,
+                verified_changed: None,
+                banner: None,
+            }));
         }
     }
     let npx = Npx::open(&sc.cwd.path)?;
-    let key = ObjectKey::new(VERCEL, target, &format!("{sl} · {}", sc.cwd.path.display()));
+    let key = ObjectKey::new(
+        VERCEL,
+        target_label,
+        &format!("{sl} · {}", sc.cwd.path.display()),
+    );
     let hd = (
         t("cap_skills.native_op_title"),
         &key,
         t("cap_skills.native_op_impact"),
     );
+    let read = || read_vercel_updated(sc, id, target, &names, rows, &before_md);
     Ok(npx
         .op(hd, &args, true)
         .with_action_id(i18n::t_en("cap_skills.native_op_title"))
-        .run_native(pv, || {
-            npx.check()?;
-            check()
-        }))
+        .with_upgrade(None)
+        .exec_report(
+            pv,
+            || {
+                npx.check()?;
+                check()
+            },
+            read,
+        ))
 }
 fn scan_disk_blocking(sc: &Scope, wanted: &[String], rows: &[Skill], out: &mut Vec<String>) {
     let entries = match util::read_dir_checked(&sc.skills) {

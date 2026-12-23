@@ -100,3 +100,58 @@ fn prop_json_rows_keep_order_and_exact_cell_bytes() {
         },
     );
 }
+
+#[test]
+fn verdict_result_to_sanitizes_and_renders_plain_and_rich() -> io::Result<()> {
+    let ok = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .status()?;
+    let notes = [(Tone::Muted, format!("note {HOSTILE}"))];
+    let mut plain = Vec::new();
+    verdict_result_to(
+        &mut plain,
+        (false, false, 80),
+        Tone::Active,
+        &format!("= headline {HOSTILE}"),
+        ok,
+        &notes,
+        Some(&format!("Readback {HOSTILE}")),
+    )?;
+    let plain_text = String::from_utf8_lossy(&plain);
+    assert!(
+        !plain_text.contains('\u{1b}')
+            && !plain_text.contains('\u{7}')
+            && !plain_text.contains('\u{202e}'),
+        "{plain_text:?}"
+    );
+    let lines: Vec<_> = plain_text.lines().collect();
+    assert_eq!(lines.len(), 4, "{plain_text}");
+    assert!(lines[0].starts_with("= headline "), "{plain_text}");
+    assert!(lines[1].starts_with("note "), "{plain_text}");
+    assert!(lines[2].contains("Exited with status 0"), "{plain_text}");
+    assert!(lines[3].starts_with("Readback "), "{plain_text}");
+
+    let mut rich = Vec::new();
+    verdict_result_to(
+        &mut rich,
+        (true, true, 80),
+        Tone::Success,
+        "✓ Upgraded · demo · 1.0 → 2.0",
+        ok,
+        &notes,
+        Some("Readback · demo · /p · change observed · 1.0 → 2.0"),
+    )?;
+    let rich_text = String::from_utf8_lossy(&rich);
+    assert!(rich_text.contains("▍ "), "{rich_text}");
+    assert!(rich_text.contains("\x1b[32m"), "{rich_text}");
+    assert!(
+        rich_text.contains("✓ Upgraded · demo · 1.0 → 2.0"),
+        "{rich_text}"
+    );
+    assert!(rich_text.contains("Exited with status 0"), "{rich_text}");
+    assert!(
+        !rich_text.contains('\u{202e}') && !rich_text.contains('\u{7}'),
+        "{rich_text:?}"
+    );
+    Ok(())
+}

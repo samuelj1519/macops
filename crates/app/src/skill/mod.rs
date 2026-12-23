@@ -10,7 +10,7 @@ mod shared;
 pub(crate) mod vercel;
 use crate::cli::{self, Context, ObjectArgs, SkillCommand, SkillMode};
 use crate::dispatch::{self, Identity, Worktree};
-use crate::i18n::{t, tf, tf1, tf2};
+use crate::i18n::{t, tf, tf1};
 use crate::native_app::execution::{Launch, Workspace, environment};
 use crate::terminal::operation;
 use crate::terminal::operation::{stop, stop_code};
@@ -18,7 +18,7 @@ use crate::terminal::picker::{self, ActionItem};
 use crate::terminal::presentation::tty;
 use crate::util::{self, disp, jstr, need, ok_or};
 use crate::{catalog, output};
-use change::{Change, Target, change};
+use change::{Change, Target, change, change_report};
 use gh::install_gh;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
@@ -393,64 +393,102 @@ fn command(prefix: &str, args: &[String]) -> String {
     let quoted: Vec<_> = args.iter().map(|arg| util::shell_arg(arg)).collect();
     format!("{prefix} {}", quoted.join(" "))
 }
-fn open_skill(row: &Skill, home: &Path, ctx: Context<'_>) -> io::Result<picker::Flow> {
-    let notes = [
-        tf2(
-            "skill.note_channel_source",
-            "channel",
-            row.manager,
-            "source",
-            &row.source,
-        ),
-        tf1("skill.note_location", "path", &disp(&row.path)),
-    ];
-    let mut acts = Vec::new();
-    let names = std::slice::from_ref(&row.name);
-    let change_action = match row.manager {
-        _ if row.source == t("skill.unverified") => None,
-        GH => {
-            let args = change::upgrade_args(names, &row.root);
-            acts.push(
-                ActionItem::new(t("skill.act_update"))
-                    .key('u')
-                    .preview(command("gh", &args)),
-            );
-            Some(Change::Upgrade)
-        }
-        VERCEL => {
-            let args = change::remove_args(names, false, row.root == home.join(".agents/skills"));
-            acts.push(
-                ActionItem::new(t("skill.act_remove"))
-                    .key('d')
-                    .danger()
-                    .preview(command("npx skills", &args)),
-            );
-            Some(Change::Uninstall { all_agents: false })
-        }
-        _ => None,
-    };
-    let cmp = acts.len();
-    acts.extend([
-        ActionItem::new(t("skill.act_host_config")).key('c'),
-        ActionItem::new(t("skill.act_back")),
-    ]);
-    while let Some(i) = picker::dock(&notes, &acts, &row.name)? {
-        if i == cmp {
-            let ls = invocation::guidance(&[row], home).unwrap_or_else(|e| vec![e]);
-            picker::message(t("skill.title_source_host_config"), &ls)?;
-        } else if i == 0
-            && let Some(action) = change_action
-        {
-            let s = ObjectArgs::of(row.manager, &row.name, &disp(&row.root));
-            let r = change(&s, Target::Skill, action, false, ctx);
-            let code = r.unwrap_or_else(|e| stop(&e))?;
-            operation::return_if_needed(code == ExitCode::SUCCESS)?;
-            return Ok(picker::Flow::Reload);
+fn open_skill(
+    row: &Skill,
+    scs: &[Scope],
+    home: &Path,
+    ctx: Context<'_>,
+) -> io::Result<picker::Flow> {
+    let mut current = row.clone();
+    let mut banner = None::<String>;
+    let mut reloaded = false;
+    loop {
+        let mut notes = Vec::new();
+        notes.extend(banner.as_deref().map(dispatch::banner_line));
+        let ver = if current.version.is_empty() {
+            "—"
         } else {
-            break;
+            &current.version
+        };
+        let src = if current.source == t("skill.unverified") {
+            "—"
+        } else {
+            &current.source
+        };
+        let fs = [
+            (t("skill.col_version"), ver.to_owned()),
+            (t("skill.col_channel"), current.manager.to_owned()),
+            (t("skill.col_source"), src.to_owned()),
+            (t("skill.col_location"), disp(&current.path)),
+        ];
+        notes.extend(picker::field_notes(&fs));
+        let mut acts = Vec::new();
+        let names = std::slice::from_ref(&current.name);
+        let change_action = match current.manager {
+            _ if current.source == t("skill.unverified") => None,
+            GH => {
+                let args = change::upgrade_args(names, &current.root);
+                acts.push(
+                    ActionItem::new(t("skill.act_update"))
+                        .key('u')
+                        .preview(command("gh", &args)),
+                );
+                Some(Change::Upgrade)
+            }
+            VERCEL => {
+                let args =
+                    change::remove_args(names, false, current.root == home.join(".agents/skills"));
+                acts.push(
+                    ActionItem::new(t("skill.act_remove"))
+                        .key('d')
+                        .danger()
+                        .preview(command("npx skills", &args)),
+                );
+                Some(Change::Uninstall { all_agents: false })
+            }
+            _ => None,
+        };
+        let cmp = acts.len();
+        acts.extend([
+            ActionItem::new(t("skill.act_host_config")).key('c'),
+            ActionItem::new(t("skill.act_back")),
+        ]);
+        let mut did_write = false;
+        while let Some(i) = picker::dock(&notes, &acts, &current.name)? {
+            if i == cmp {
+                let ls = invocation::guidance(&[&current], home).unwrap_or_else(|e| vec![e]);
+                picker::message(t("skill.title_source_host_config"), &ls)?;
+            } else if i == 0
+                && let Some(action) = change_action
+            {
+                let s = ObjectArgs::of(current.manager, &current.name, &disp(&current.root));
+                let report = change_report(&s, Target::Skill, action, false, ctx)
+                    .unwrap_or_else(|e| dispatch::stop_report(&e))?;
+                operation::return_if_needed(report.verified_changed.unwrap_or(false))?;
+                banner = report.banner;
+                reloaded = true;
+                did_write = true;
+                break;
+            } else {
+                break;
+            }
         }
+        if !did_write {
+            return Ok(if reloaded {
+                picker::Flow::Reload
+            } else {
+                picker::Flow::Stay
+            });
+        }
+        let (rows, _) = inventory(scs, home, Some(current.manager));
+        let next = rows.into_iter().find(|r| {
+            r.manager == current.manager && r.name == current.name && r.root == current.root
+        });
+        let Some(fresh) = next else {
+            return Ok(picker::Flow::Reload);
+        };
+        current = fresh;
     }
-    Ok(picker::Flow::Stay)
 }
 fn view_inventory(
     (sel, scs, scope_notices): (&ObjectArgs, &[Scope], &[String]),
@@ -474,7 +512,7 @@ fn view_inventory(
             Ok(rows)
         };
         let cell = |r: &Skill| r.cells(home, false);
-        let open = |r: &Skill| open_skill(r, home, ctx);
+        let open = |r: &Skill| open_skill(r, scs, home, ctx);
         picker::browse_table(t("skill.title_inventory"), &cols, false, load, cell, open)?;
         return Ok(ExitCode::SUCCESS);
     }

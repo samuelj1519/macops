@@ -53,6 +53,7 @@ fn a_start_failure_never_calls_readback_and_preview_never_checks_or_launches()
     let operation = Operation {
         action: "安装",
         action_id: "Install",
+        kind: super::ActionKind::Other,
         key: &key,
         launch: &launch,
         cwd: &cwd,
@@ -495,4 +496,212 @@ fn prop_readback_preserves_native_failure_and_only_retries_unknowns() {
             assert_eq!(calls.get(), 1);
         }
     }
+}
+
+#[test]
+fn prop_upgrade_verdict_classification_invariants() {
+    use super::{ReadbackOutcome as Ro, classify_upgrade_outcome};
+    use crate::terminal::presentation::Tone;
+    let key = ObjectKey::new("mise", "aqua:openai/codex", "global");
+    crate::prop_tests::property::check_prop(
+        "upgrade verdict",
+        4201,
+        120,
+        |r| {
+            let code = match r.range(4) {
+                0 => 0u8,
+                1 => 130u8,
+                _ => 1 + u8::try_from(r.range(254)).unwrap(),
+            };
+            let hint_flag = r.bool();
+            let variant = u8::try_from(r.range(5)).unwrap();
+            ((usize::from(code), hint_flag), usize::from(variant))
+        },
+        |((code_u, hint_flag), variant)| {
+            let code = u8::try_from(*code_u).unwrap();
+            let interrupted = code == 130;
+            let hint = hint_flag.then_some("mise_agents.hint.bump");
+            let outcome = match variant {
+                0 => Ro::Verified {
+                    changed: true,
+                    facts: "1.0 → 2.0".into(),
+                },
+                1 => Ro::Verified {
+                    changed: false,
+                    facts: "Still at 1.0".into(),
+                },
+                2 => Ro::ConfirmedFailure {
+                    exit_code: 5,
+                    changed: true,
+                    facts: "missing".into(),
+                },
+                3 => Ro::ConfirmedFailure {
+                    exit_code: 1,
+                    changed: false,
+                    facts: "still present".into(),
+                },
+                _ => Ro::Unverified("io error".into()),
+            };
+            let v = classify_upgrade_outcome(&key, code, interrupted, hint, &outcome);
+            let is_upgraded = code == 0 && matches!(outcome, Ro::Verified { changed: true, .. });
+            let is_unchanged = code == 0 && matches!(outcome, Ro::Verified { changed: false, .. });
+            if v.verified_changed == Some(true) && !is_upgraded {
+                return Err(format!(
+                    "false positive upgrade: code={code} outcome={outcome:?}"
+                ));
+            }
+            if is_upgraded
+                && (v.tone != Tone::Success || !v.headline.starts_with('✓') || v.exit_code != 0)
+            {
+                return Err(format!(
+                    "upgraded verdict wrong: {} {:?}",
+                    v.headline, v.tone
+                ));
+            }
+            if is_unchanged && (v.tone == Tone::Success || !v.headline.starts_with('=')) {
+                return Err(format!(
+                    "unchanged styled as success: {} {:?}",
+                    v.headline, v.tone
+                ));
+            }
+            if is_unchanged && v.notes.len() != if hint.is_some() { 2 } else { 1 } {
+                return Err(format!("unchanged notes count mismatch: {:?}", v.notes));
+            }
+            if code == 0
+                && matches!(outcome, Ro::Unverified(_))
+                && (v.exit_code != 5 || !v.headline.starts_with('?'))
+            {
+                return Err(format!(
+                    "unverified verdict wrong: {} code={}",
+                    v.headline, v.exit_code
+                ));
+            }
+            if code == 0
+                && let Ro::ConfirmedFailure { exit_code, .. } = outcome
+                && (v.exit_code != exit_code
+                    || v.tone != Tone::Error
+                    || !v.headline.starts_with('✗'))
+            {
+                return Err(format!(
+                    "anomaly verdict wrong: {} code={}",
+                    v.headline, v.exit_code
+                ));
+            }
+            if code != 0 && v.exit_code != code {
+                return Err(format!(
+                    "native exit code not preserved: want={code} got={}",
+                    v.exit_code
+                ));
+            }
+            if code != 0 && v.tone == Tone::Success {
+                return Err(format!("failed upgrade styled as success: {}", v.headline));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn upgrade_exec_report_covers_all_five_outcomes() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Workspace::open()?;
+    let cwd = scratch.scratch_dir("upgrade-report")?;
+    let launch = Launch {
+        program: PathBuf::from("/bin/sh"),
+        leading: vec![],
+        env: BTreeMap::new(),
+    };
+    let key = ObjectKey::new("fixture", "demo", &cwd.display().to_string());
+    let ok_args = vec!["-c".to_owned(), "true".to_owned()];
+    let fail_args = vec!["-c".to_owned(), "exit 9".to_owned()];
+    let op_ok = Operation::new(
+        ("Upgrade", &key, "fixture"),
+        (&launch, &cwd, &ok_args),
+        (false, &[]),
+    )
+    .with_upgrade(Some("mise_agents.hint.bump"));
+
+    let rep_up = op_ok.exec_report(
+        false,
+        || Ok(()),
+        || super::ReadbackOutcome::Verified {
+            changed: true,
+            facts: "1.0 → 2.0".into(),
+        },
+    )?;
+    assert_eq!(rep_up.exit_code, ExitCode::SUCCESS);
+    assert_eq!(rep_up.verified_changed, Some(true));
+    assert!(rep_up.banner.as_deref().is_some_and(|b| b.starts_with('✓')));
+
+    let rep_same = op_ok.exec_report(
+        false,
+        || Ok(()),
+        || super::ReadbackOutcome::Verified {
+            changed: false,
+            facts: "Still at 1.0".into(),
+        },
+    )?;
+    assert_eq!(rep_same.exit_code, ExitCode::SUCCESS);
+    assert_eq!(rep_same.verified_changed, Some(false));
+    assert!(
+        rep_same
+            .banner
+            .as_deref()
+            .is_some_and(|b| b.starts_with('='))
+    );
+
+    let rep_anom = op_ok.exec_report(
+        false,
+        || Ok(()),
+        || super::ReadbackOutcome::ConfirmedFailure {
+            exit_code: 5,
+            changed: true,
+            facts: "gone".into(),
+        },
+    )?;
+    assert_eq!(rep_anom.exit_code, ExitCode::from(5));
+    assert_eq!(rep_anom.verified_changed, Some(false));
+    assert!(
+        rep_anom
+            .banner
+            .as_deref()
+            .is_some_and(|b| b.starts_with('✗'))
+    );
+
+    let rep_unv = op_ok.exec_report(
+        false,
+        || Ok(()),
+        || super::ReadbackOutcome::Unverified("boom".into()),
+    )?;
+    assert_eq!(rep_unv.exit_code, ExitCode::from(5));
+    assert_eq!(rep_unv.verified_changed, None);
+    assert!(
+        rep_unv
+            .banner
+            .as_deref()
+            .is_some_and(|b| b.starts_with('?'))
+    );
+
+    let op_fail = Operation::new(
+        ("Upgrade", &key, "fixture"),
+        (&launch, &cwd, &fail_args),
+        (false, &[]),
+    )
+    .with_upgrade(None);
+    let rep_fail = op_fail.exec_report(
+        false,
+        || Ok(()),
+        || super::ReadbackOutcome::Verified {
+            changed: false,
+            facts: "Still at 1.0".into(),
+        },
+    )?;
+    assert_eq!(rep_fail.exit_code, ExitCode::from(9));
+    assert_eq!(rep_fail.verified_changed, Some(false));
+    assert!(
+        rep_fail
+            .banner
+            .as_deref()
+            .is_some_and(|b| b.starts_with('✗'))
+    );
+    Ok(())
 }

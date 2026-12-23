@@ -2514,3 +2514,186 @@ fn prop_scoped_homebrew_notices_do_not_block_unrelated_app_upgrades() {
         text(&blocked)
     );
 }
+
+fn seed_s5_upgrade_env(
+    env: &TestEnv,
+) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf, String)> {
+    let npm_prefix = env.root.join("npm-prefix");
+    let pnpm_home = env.root.join("pnpm-home");
+    let brew_prefix = env.root.join("brew-prefix");
+    let _ = seed_s4a_share_stubs(env, &npm_prefix, &pnpm_home, &brew_prefix);
+
+    let npm_pkg = npm_prefix.join("lib/node_modules/demo/package.json");
+    env.write(
+        "npm-prefix/lib/node_modules/demo/package.json",
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    fs::create_dir_all(npm_prefix.join("bin"))?;
+    env.write_exec(
+        "bin/npm",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+  *"update"*)
+    case "${{FAKE_MODE:-same}}" in
+      same) exit 0;;
+      bump) printf '{{"name":"demo","version":"2.0.0"}}' > '{}'; exit 0;;
+      fail_dirty) printf '{{"name":"demo","version":"1.5.0"}}' > '{}'; exit 2;;
+      vanish) rm -rf '{}'; exit 0;;
+    esac
+    ;;
+esac
+"#,
+            npm_pkg.display(),
+            npm_pkg.display(),
+            npm_prefix.join("lib/node_modules/demo").display(),
+        ),
+    );
+    let pnpm_group = pnpm_home.join("global/v11/g1");
+    env.write(
+        "pnpm-home/global/v11/g1/package.json",
+        r#"{"dependencies":{"ptool":"^1.0.0"}}"#,
+    );
+    env.write(
+        "pnpm-home/global/v11/g1/node_modules/ptool/package.json",
+        r#"{"name":"ptool","version":"1.0.0"}"#,
+    );
+    fs::create_dir_all(pnpm_home.join("bin"))?;
+    symlink(&pnpm_group, pnpm_home.join("global/v11/link1"))?;
+    env.write_exec("bin/pnpm", "#!/bin/sh\nexit 0\n");
+    let path = format!("{}:/usr/bin:/bin", env.root.join("bin").display());
+    Ok((npm_prefix, pnpm_home, path))
+}
+
+#[test]
+fn s5_native_app_upgrade_verdicts_pnpm_hint_and_missing_target() {
+    let env = TestEnv::new("s5-native-verdicts");
+    let (npm_prefix, pnpm_home, path) = seed_s5_upgrade_env(&env).unwrap();
+    let run_mo = |mode: &str, args: &[&str]| {
+        env.mo()
+            .env("PATH", &path)
+            .env("NPM_CONFIG_PREFIX", &npm_prefix)
+            .env("PNPM_HOME", &pnpm_home)
+            .env("FAKE_MODE", mode)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // npm unchanged
+    let same = run_mo(
+        "same",
+        &["app", "upgrade", "--manager", "npm", "--id", "demo"],
+    );
+    assert_eq!(same.status.code(), Some(0), "{}", text(&same));
+    assert!(
+        stdout(&same).contains("= Not upgraded (unchanged)")
+            && stdout(&same).contains("Previous version still present"),
+        "{}",
+        text(&same)
+    );
+
+    // npm upgraded 1.0.0 -> 2.0.0
+    let bump = run_mo(
+        "bump",
+        &["app", "upgrade", "--manager", "npm", "--id", "demo"],
+    );
+    assert_eq!(bump.status.code(), Some(0), "{}", text(&bump));
+    assert!(
+        stdout(&bump).contains("✓ Upgraded") && stdout(&bump).contains("1.0.0 → 2.0.0"),
+        "{}",
+        text(&bump)
+    );
+
+    // npm failed after partial change
+    let dirty = run_mo(
+        "fail_dirty",
+        &["app", "upgrade", "--manager", "npm", "--id", "demo"],
+    );
+    assert_eq!(dirty.status.code(), Some(2), "{}", text(&dirty));
+    assert!(
+        stdout(&dirty).contains("✗ Upgrade failed (exit status 2)")
+            && stdout(&dirty).contains("Local state changed despite failure"),
+        "{}",
+        text(&dirty)
+    );
+
+    // npm vanished on exit 0 -> exit 5 verification failure
+    let gone = run_mo(
+        "vanish",
+        &["app", "upgrade", "--manager", "npm", "--id", "demo"],
+    );
+    assert_eq!(gone.status.code(), Some(5), "{}", text(&gone));
+    assert!(
+        stdout(&gone).contains("✗ Upgrade verification failed (exit status 5)")
+            && stderr(&gone).contains("readback unverified"),
+        "{}",
+        text(&gone)
+    );
+
+    // pnpm unchanged without --latest shows hint; with --latest omits hint
+    let p_same = run_mo(
+        "same",
+        &["app", "upgrade", "--manager", "pnpm", "--id", "ptool"],
+    );
+    assert_eq!(p_same.status.code(), Some(0), "{}", text(&p_same));
+    assert!(
+        stdout(&p_same).contains("= Not upgraded (unchanged)")
+            && stdout(&p_same).contains("--latest"),
+        "{}",
+        text(&p_same)
+    );
+    let p_latest = run_mo(
+        "same",
+        &[
+            "app",
+            "upgrade",
+            "--manager",
+            "pnpm",
+            "--id",
+            "ptool",
+            "--latest",
+        ],
+    );
+    assert_eq!(p_latest.status.code(), Some(0), "{}", text(&p_latest));
+    assert!(
+        stdout(&p_latest).contains("= Not upgraded (unchanged)")
+            && !stdout(&p_latest).contains("rerun with --latest"),
+        "{}",
+        text(&p_latest)
+    );
+}
+
+#[test]
+fn s6_app_show_displays_version_and_pnpm_requested_range() {
+    let env = TestEnv::new("s6-app-detail-fields");
+    let (npm_prefix, pnpm_home, path) = seed_s5_upgrade_env(&env).unwrap();
+    let run_mo = |args: &[&str]| {
+        env.mo()
+            .env("PATH", &path)
+            .env("NPM_CONFIG_PREFIX", &npm_prefix)
+            .env("PNPM_HOME", &pnpm_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let npm_show = run_mo(&["app", "show", "--manager", "npm", "--id", "demo"]);
+    assert!(npm_show.status.success(), "{}", text(&npm_show));
+    let npm_text = stdout(&npm_show);
+    assert!(
+        npm_text.contains("Version") && npm_text.contains("1.0.0"),
+        "{npm_text}"
+    );
+
+    let pnpm_show = run_mo(&["app", "show", "--manager", "pnpm", "--id", "ptool"]);
+    assert!(pnpm_show.status.success(), "{}", text(&pnpm_show));
+    let pnpm_text = stdout(&pnpm_show);
+    assert!(
+        pnpm_text.contains("Version")
+            && pnpm_text.contains("1.0.0")
+            && pnpm_text.contains("Requested")
+            && pnpm_text.contains("^1.0.0"),
+        "{pnpm_text}"
+    );
+}

@@ -46,9 +46,9 @@ The action dock at the bottom of a detail screen lists actions available for the
 | --- | --- |
 | Preview | Title naming action and object; headerless two-column table for scope, version, and path; full command on its own line left to soft-wrap by the terminal without inserting hard line breaks |
 | Native output | `── Native command` and `── Native output · <tool>` share the same divider style and magenta color; progress bars, prompts, and editors run directly on the native terminal |
-| Result | First line states the verdict (e.g., `✓ Uninstalled node 22.12.0`), followed by native exit status and same-key readback |
+| Result | First line states the five-state verdict (for upgrades: `✓ Upgraded`, `= Not upgraded (unchanged)`, `✗ Upgrade failed`, `✗ Upgrade verification failed`, or `? Upgrade result unverified`), with reason/flag hints when unchanged; native exit status and same-key readback follow |
 
-After verified completion of a menu action, the transcript stays in scrollback and `mo` automatically returns to the object's refreshed detail view. On failure, unmet intent, partial effects, unresolved evidence or interruption, `mo` shows `↵ Back` and waits for `Enter` or `Esc` before resuming browse mode. Uninstalled or forgotten objects return to the parent list. Direct CLI writes return to the shell after readback. `--preview` stops after the preview section.
+After a menu action completes with a verified change, the transcript stays in scrollback and `mo` automatically returns to the object's refreshed detail view with a `Last action · ...` banner at the top so the redraw never hides the outcome. On failure, unchanged result, unmet intent, partial effects, unresolved evidence, or interruption, `mo` shows `↵ Back` and waits for `Enter` or `Esc` before resuming browse mode (refreshing the detail view with the banner if the object still exists). Uninstalled or forgotten objects return to the parent list. Direct CLI writes return to the shell after readback. `--preview` stops after the preview section.
 
 ## Color and Symbols
 

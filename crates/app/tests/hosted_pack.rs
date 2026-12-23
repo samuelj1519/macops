@@ -937,3 +937,31 @@ fn prop_content_only_refresh_distinguishes_changes_from_unreadable_files() {
         },
     );
 }
+
+#[test]
+fn s5_hosted_refresh_reports_updated_and_unchanged_verdicts() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.tracked_continue()?;
+    fs::write(f.0.join("bin/npx"), "#!/bin/sh\nexit 0\n")?;
+    let same = f.run(&["upgrade", PACK, "--host", "continue"])?;
+    assert_eq!(same.status.code(), Some(0), "{}", outcome(&same));
+    assert!(
+        outcome(&same).contains("= Not upgraded (unchanged)")
+            && outcome(&same).contains("1 skill(s) unchanged"),
+        "{}",
+        outcome(&same)
+    );
+
+    fs::write(
+        f.0.join("bin/npx"),
+        "#!/bin/sh\necho updated-body > \"$HOME/.continue/skills/demo/SKILL.md\"\nexit 0\n",
+    )?;
+    let up = f.run(&["upgrade", PACK, "--host", "continue"])?;
+    assert_eq!(up.status.code(), Some(0), "{}", outcome(&up));
+    assert!(
+        outcome(&up).contains("✓ Upgraded") && outcome(&up).contains("Updated 1/1 skill(s): demo"),
+        "{}",
+        outcome(&up)
+    );
+    Ok(())
+}

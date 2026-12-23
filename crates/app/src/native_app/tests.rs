@@ -325,10 +325,16 @@ fn npm_global_lifecycle_preserves_scoped_identity_and_ignores_scoped_regular_fil
     fs::remove_dir_all(root.join("@scope/tool"))?;
     let after_rm = node::npm(&npm_entry, &fixture.0)?;
     assert!(observe_plan(&uninstall, &after_rm)?.0);
+    // Spec migration: an upgrade after which the target installation vanished now returns
+    // ConfirmedFailure { exit_code: 5, changed: true } per docs/design/architecture.md.
+    let gone = observe_plan_outcome(&upgrade, &after_rm);
     assert!(
-        observe_plan(&upgrade, &after_rm)?
-            .1
-            .contains("new installation pending verification")
+        matches!(
+            &gone,
+            ReadbackOutcome::ConfirmedFailure { exit_code: 5, changed: true, facts }
+                if facts.contains("new installation pending verification")
+        ),
+        "expected ConfirmedFailure(5) for vanished upgrade, got {gone:?}"
     );
     Ok(())
 }

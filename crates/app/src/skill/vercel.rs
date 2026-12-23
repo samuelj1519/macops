@@ -401,8 +401,11 @@ pub(crate) fn run_native(cmd: &NativePack, pv: bool, ctx: super::Context<'_>) ->
     let npx = Npx::open(&cwd.path)?;
     let key = ObjectKey::new("skills", &target, &util::disp(&cwd.path));
     let head = (t("cap.native_op_title"), &key, t("cap.native_op_impact"));
-    Ok(npx
+    let mut op = npx
         .op(head, &args, true)
-        .with_action_id(crate::i18n::t_en("cap.native_op_title"))
-        .run_native(pv, || npx.check()))
+        .with_action_id(crate::i18n::t_en("cap.native_op_title"));
+    if matches!(cmd, NativePack::Update { .. }) {
+        op = op.with_upgrade(None);
+    }
+    Ok(op.run_native(pv, || npx.check()))
 }

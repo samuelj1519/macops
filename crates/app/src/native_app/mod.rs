@@ -6,7 +6,7 @@ use crate::i18n::{t, tf, tf1};
 use crate::terminal::operation::{stop, stop_code};
 use crate::util::{self, ok_or as ensure};
 use crate::{
-    dispatch::{Operation, ReadbackOutcome},
+    dispatch::{ExecutionReport, Operation, ReadbackOutcome},
     object::ObjectKey,
     terminal::operation as op,
 };
@@ -59,12 +59,13 @@ pub(crate) struct Record {
     pub(crate) path: PathBuf,
     kind: Kind,
     pub(crate) group: Option<PathBuf>,
+    pub(crate) request: Option<String>,
     members: usize,
     blocked: Option<String>,
 }
 impl Record {
     fn new(kind: Kind, key: ObjectKey, name: &str, ver: &str, path: PathBuf) -> Self {
-        let (name, version, group, blocked) = (name.into(), ver.into(), None, None);
+        let (name, version, group, request, blocked) = (name.into(), ver.into(), None, None, None);
         Self {
             key,
             name,
@@ -72,6 +73,7 @@ impl Record {
             path,
             kind,
             group,
+            request,
             members: 1,
             blocked,
         }
@@ -335,11 +337,21 @@ impl Inventory {
         prev: bool,
         pause: bool,
     ) -> io::Result<ExitCode> {
+        self.deliver_report(act, pl, prev, pause)
+            .map(|r| r.exit_code)
+    }
+    pub(crate) fn deliver_report(
+        &self,
+        act: &str,
+        pl: &Plan,
+        prev: bool,
+        pause: bool,
+    ) -> io::Result<ExecutionReport> {
         const AMBIENT: &str = "HOME PWD PATH TERM USER LOGNAME LANG LC_ALL LC_CTYPE \
             XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME";
         let cwd = match self.cwd(pl) {
             Ok(c) => c,
-            Err(r) => return stop(&r),
+            Err(r) => return crate::dispatch::stop_report(&r),
         };
         let keys = pl.before.launch.env.keys();
         let mut env: Vec<_> = keys
@@ -350,8 +362,14 @@ impl Inventory {
             env.push("HOMEBREW_PREFIX");
         }
         let head = (act, &pl.key, pl.effects());
-        let oper = Operation::new(head, (&pl.before.launch, &cwd, &pl.args), (false, &env))
+        let mut oper = Operation::new(head, (&pl.before.launch, &cwd, &pl.args), (false, &env))
             .with_action_id(act);
+        if matches!(pl.action, Action::Upgrade { .. }) {
+            let hint = (pl.before.manager == Manager::Pnpm
+                && pl.action == Action::Upgrade { latest: false })
+            .then_some("native_app.hint.pnpm_latest");
+            oper = oper.with_upgrade(hint);
+        }
         let chk = || pl.warning.clone().map_or_else(|| self.recheck(pl), Err);
         let obs = || {
             let ws = match self.ws(pl.before.manager) {
@@ -364,11 +382,11 @@ impl Inventory {
             };
             observe_plan_outcome(pl, &snap)
         };
-        let (code, ver) = oper.run_plan_outcome(prev, chk, Some(&obs))?;
+        let report = oper.run_plan_report(prev, chk, Some(&obs))?;
         if pause {
-            op::return_if_needed(ver.unwrap_or(prev))?;
+            op::return_if_needed(report.verified_changed.unwrap_or(prev))?;
         }
-        Ok(code)
+        Ok(report)
     }
     pub(crate) fn install_direct(mgr: &str, id: &str, sc: &str, pv: bool) -> io::Result<ExitCode> {
         let (inv, nb) = (Self::scan(Some(mgr)), t("native_app.err.no_native_bin"));
@@ -663,8 +681,9 @@ fn observe_plan_outcome(plan: &Plan, after: &Snapshot) -> ReadbackOutcome {
                 facts: tf1("native_app.obs.unchanged", "details", &d),
             }
         }
-        (Action::Upgrade { .. }, _, None) => ReadbackOutcome::Verified {
-            changed: false,
+        (Action::Upgrade { .. }, _, None) => ReadbackOutcome::ConfirmedFailure {
+            exit_code: 5,
+            changed: true,
             facts: t("native_app.obs.upgrade_missing").into(),
         },
         (Action::Uninstall, _, _) => ReadbackOutcome::Verified {

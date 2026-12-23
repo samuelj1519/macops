@@ -171,6 +171,7 @@ fn pnpm_scan(root: &Path, bin: &Path, store: Option<&Path>) -> Result<Vec<Record
             let ok = store.is_none_or(|st| target.starts_with(&group) || target.starts_with(st));
             ensure(ok, t("node.err.pnpm_member_link"))?;
             let (mut row, _) = package((Kind::Pnpm, root, bin), alias, target, Some(&entry))?;
+            row.request = req.as_str().map(str::to_owned);
             (row.group, row.members) = (Some(group.clone()), ms.len());
             recs.push(row);
         }

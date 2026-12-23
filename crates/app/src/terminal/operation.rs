@@ -91,8 +91,14 @@ pub(crate) fn emit_structured(value: &serde_json::Value) -> Res {
     }
     emit_json(value)
 }
-fn emit(out: &mut dyn Write, val: &str, tone: Option<Tone>, rail_tone: Tone) -> Res {
-    let (color, lim) = (ui::color(), ui::columns().saturating_sub(3).max(1));
+fn emit_with(
+    out: &mut dyn Write,
+    val: &str,
+    tone: Option<Tone>,
+    rail_tone: Tone,
+    color: bool,
+    lim: usize,
+) -> Res {
     let rail = paint("▍ ", rail_tone, color);
     for line in sanitize(val, true).split('\n') {
         for part in ui::wrap_soft(line, lim) {
@@ -101,6 +107,16 @@ fn emit(out: &mut dyn Write, val: &str, tone: Option<Tone>, rail_tone: Tone) -> 
         }
     }
     Ok(())
+}
+fn emit(out: &mut dyn Write, val: &str, tone: Option<Tone>, rail_tone: Tone) -> Res {
+    emit_with(
+        out,
+        val,
+        tone,
+        rail_tone,
+        ui::color(),
+        ui::columns().saturating_sub(3).max(1),
+    )
 }
 fn cmd_line(out: &mut dyn Write, cmd: &str) -> Res {
     let s = paint(&sanitize(cmd, false), Tone::Native, ui::color());
@@ -236,15 +252,92 @@ fn headed(mut out: impl Write, title: &str, ht: Tone, line: &str, bt: Option<Ton
     }
     msg(out, line, bt)
 }
-pub(crate) fn status(st: ExitStatus) -> Res {
+fn status_line(st: ExitStatus) -> (Option<i32>, String) {
     let code = st.code().or_else(|| st.signal().map(|s| 128 + s));
+    let unk = || t("op.exit_status_unknown").to_owned();
+    let line = code.map_or_else(unk, |n| tf1("op.exit_status", "code", &n.to_string()));
+    (code, line)
+}
+pub(crate) fn status(st: ExitStatus) -> Res {
+    let (code, line) = status_line(st);
     let warn = crate::util::interrupted(st) || code.is_none();
     let fail = [Tone::Error, Tone::Warning][usize::from(warn)];
     let tone = [fail, Tone::Success][usize::from(st.success())];
-    let unk = || t("op.exit_status_unknown").to_owned();
-    let line = code.map_or_else(unk, |n| tf1("op.exit_status", "code", &n.to_string()));
     let h = t("op.result_heading");
     headed(io::stdout(), h, tone, &line, Some(tone))
+}
+fn verdict_result_to(
+    mut out: impl Write,
+    (rich, color, cols): (bool, bool, usize),
+    verdict_tone: Tone,
+    headline: &str,
+    st: ExitStatus,
+    notes: &[(Tone, String)],
+    readback: Option<&str>,
+) -> Res {
+    let (_, exit_line) = status_line(st);
+    if rich {
+        let lim = cols.saturating_sub(3).max(1);
+        writeln!(out)?;
+        emit_with(
+            &mut out,
+            t("op.result_heading"),
+            Some(Tone::Emphasis),
+            verdict_tone,
+            color,
+            lim,
+        )?;
+        emit_with(
+            &mut out,
+            headline,
+            Some(verdict_tone),
+            Tone::Muted,
+            color,
+            lim,
+        )?;
+        for (tone, line) in notes {
+            emit_with(&mut out, line, Some(*tone), Tone::Muted, color, lim)?;
+        }
+        emit_with(
+            &mut out,
+            &exit_line,
+            Some(Tone::Muted),
+            Tone::Muted,
+            color,
+            lim,
+        )?;
+        if let Some(rb) = readback {
+            let clean = sanitize(rb, false);
+            emit_with(&mut out, &clean, Some(Tone::Muted), Tone::Muted, color, lim)?;
+        }
+        return Ok(());
+    }
+    writeln!(out, "{}", sanitize(headline, true))?;
+    for (_, line) in notes {
+        writeln!(out, "{}", sanitize(line, true))?;
+    }
+    writeln!(out, "{}", sanitize(&exit_line, true))?;
+    if let Some(rb) = readback {
+        writeln!(out, "{}", sanitize(rb, false))?;
+    }
+    Ok(())
+}
+pub(crate) fn verdict_result(
+    verdict_tone: Tone,
+    headline: &str,
+    st: ExitStatus,
+    notes: &[(Tone, String)],
+    readback: Option<&str>,
+) -> Res {
+    verdict_result_to(
+        io::stdout(),
+        (interactive(), ui::color(), ui::columns()),
+        verdict_tone,
+        headline,
+        st,
+        notes,
+        readback,
+    )
 }
 pub(crate) fn unknown(out: impl Write, line: &str) -> Res {
     headed(

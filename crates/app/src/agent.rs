@@ -238,7 +238,10 @@ fn show_agents(interactive: bool) -> IoCode {
                 return Ok(ExitCode::SUCCESS);
             };
             focus = Some(tools[i].entry.executable.to_owned());
-            application_detail(&tools[i])?;
+            let entry = tools[i].entry;
+            if let Some(banner) = application_detail(&tools[i], None)? {
+                detail_loop(entry, &users, None, banner)?;
+            }
             continue;
         }
         for (src, reason) in &notices {
@@ -309,13 +312,69 @@ fn show_tool(
         return stop(&tf1("agent.err.not_found", "name", entry.name));
     };
     if interactive {
-        application_detail(&tool)?;
+        if let Some(banner) = application_detail(&tool, None)? {
+            detail_loop(entry, users, version, banner)?;
+        }
     } else {
         tool.print()?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
+fn format_global_config(state: &inst::GlobalConfigState, show_tid: bool) -> String {
+    match state {
+        inst::GlobalConfigState::Declared(entries) => {
+            let sep = t("agent.list_sep");
+            if entries.len() == 1 && !show_tid {
+                entries[0].1.join(sep)
+            } else {
+                entries
+                    .iter()
+                    .map(|(id, vs)| format!("{id}: {}", vs.join(sep)))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            }
+        }
+        inst::GlobalConfigState::Undeclared => t("agent.config.undeclared").to_owned(),
+        inst::GlobalConfigState::Unverified => t("agent.config.unverified").to_owned(),
+    }
+}
+fn agent_fields(tool: &Tool<'_>, tool_ids: &[&str]) -> Vec<(String, String)> {
+    let [_, ver, st, src] = tool.cells();
+    let show_tid = tool_ids.len() > 1
+        || tool
+            .installs
+            .iter()
+            .any(|i| i.tool_id != tool.entry.id.unwrap_or(""));
+    let mut fields = vec![(t("agent.col.version").to_owned(), ver)];
+    if tool.entry.builtin.is_some_and(BuiltinAgent::has_mise) || !tool_ids.is_empty() {
+        let query_ids: Vec<&str> = if !tool_ids.is_empty() {
+            tool_ids.to_vec()
+        } else if let Some(spec) = tool.entry.builtin {
+            spec.mise_sources().map(|(id, _)| id).collect()
+        } else {
+            Vec::new()
+        };
+        if !query_ids.is_empty() {
+            let cfg = format_global_config(&inst::global_config_requests(&query_ids), show_tid);
+            fields.push((t("agent.col.global_config").to_owned(), cfg));
+        }
+    }
+    fields.push((t("agent.col.status").to_owned(), st));
+    fields.push((t("agent.col.source").to_owned(), src));
+    if let Some(path) = tool.launcher.as_deref() {
+        fields.push((t("agent.col.launcher").to_owned(), util::disp(path)));
+    }
+    fields.extend(tool.installs.iter().map(|i| {
+        let lbl = if show_tid {
+            format!("{} · {}", i.tool_id, i.version)
+        } else {
+            i.version.clone()
+        };
+        (lbl, util::disp(&i.program.path))
+    }));
+    fields
+}
 fn distinct_tool_ids(installs: &[inst::Installed]) -> Vec<&str> {
     let mut ids = Vec::new();
     for item in installs {
@@ -383,7 +442,34 @@ fn choose_manage_id(
     };
     Ok(Some(tool_ids[ti].to_owned()))
 }
-fn application_detail(tool: &Tool<'_>) -> io::Result<()> {
+fn detail_loop(
+    entry: Entry<'_>,
+    users: &[UserAgent],
+    version: Option<&str>,
+    mut banner: String,
+) -> io::Result<()> {
+    loop {
+        let needs_mise = entry.builtin.is_some_and(BuiltinAgent::has_mise)
+            || users.iter().any(|u| u.mise_id.is_some());
+        let session = needs_mise.then(|| mise::open(None));
+        let specs = entry.builtin.map_or(&[][..], std::slice::from_ref);
+        let sess_ok = session.as_ref().and_then(|r| r.as_ref().ok());
+        let (mut inv, _) = inst::agent_inventory(sess_ok, specs, users);
+        if let Some(ver) = version
+            && let Some(installs) = entry.id.and_then(|id| inv.get_mut(id))
+        {
+            installs.retain(|i| i.version == ver);
+        }
+        let Some(tool) = entry.discover(&inv) else {
+            return Ok(());
+        };
+        let Some(next) = application_detail(&tool, Some(&banner))? else {
+            return Ok(());
+        };
+        banner = next;
+    }
+}
+fn application_detail(tool: &Tool<'_>, banner: Option<&str>) -> io::Result<Option<String>> {
     let mut actions = Vec::new();
     let act = |k, ch| ActionItem::new(t(k)).key(ch);
     let tool_ids = distinct_tool_ids(tool.installs);
@@ -434,35 +520,17 @@ fn application_detail(tool: &Tool<'_>) -> io::Result<()> {
         ));
     }
     let (keys, items): (Vec<_>, Vec<_>) = actions.into_iter().unzip();
-    let [_, ver, st, src] = tool.cells();
-    let mut fields = vec![
-        (t("agent.col.version").to_owned(), ver),
-        (t("agent.col.status").to_owned(), st),
-        (t("agent.col.source").to_owned(), src),
-    ];
-    if let Some(path) = tool.launcher.as_deref() {
-        fields.push((t("agent.col.launcher").to_owned(), util::disp(path)));
-    }
-    let show_tid = tool_ids.len() > 1
-        || tool
-            .installs
-            .iter()
-            .any(|i| i.tool_id != tool.entry.id.unwrap_or(""));
-    fields.extend(tool.installs.iter().map(|i| {
-        let lbl = if show_tid {
-            format!("{} · {}", i.tool_id, i.version)
-        } else {
-            i.version.clone()
-        };
-        (lbl, util::disp(&i.program.path))
-    }));
+    let fields = agent_fields(tool, &tool_ids);
     let field_refs: Vec<(&str, String)> = fields
         .iter()
         .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
-    let notes = picker::field_notes(&field_refs);
+    let mut notes = Vec::new();
+    notes.extend(banner.map(dispatch::banner_line));
+    notes.extend(picker::field_notes(&field_refs));
     if items.is_empty() {
-        return picker::message(tool.entry.name, &notes);
+        picker::message(tool.entry.name, &notes)?;
+        return Ok(None);
     }
     while let Some(i) = picker::dock(&notes, &items, tool.entry.name)? {
         match keys[i] {
@@ -473,11 +541,11 @@ fn application_detail(tool: &Tool<'_>) -> io::Result<()> {
                     continue;
                 };
                 let sel = ObjectArgs::of("mise", &id, "global");
-                let result = inst::deliver(&sel, action, false)?;
-                op::return_if_needed(result == ExitCode::SUCCESS)?;
-                return Ok(());
+                let report = inst::deliver_report(&sel, action, false)?;
+                op::return_if_needed(report.verified_changed.unwrap_or(false))?;
+                return Ok(report.banner);
             }
         }
     }
-    Ok(())
+    Ok(None)
 }

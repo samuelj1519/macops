@@ -4350,3 +4350,157 @@ fn s2_doctor_preserves_chezmoi_diagnostics_across_json_and_tsv() -> io::Result<(
     }
     Ok(())
 }
+
+fn run_s5_gh_skill_upgrade_case() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.skill("demo")?;
+    let p = f.home().join(".agents/skills/demo");
+    fs::write(
+        f.home().join("gh_v1.json"),
+        format!(
+            r#"[{{"skillName":"demo","sourceURL":"https://github.com/owner/pack","version":"v1","path":"{}"}}]"#,
+            p.display()
+        ),
+    )?;
+    fs::write(
+        f.home().join("gh_v2.json"),
+        format!(
+            r#"[{{"skillName":"demo","sourceURL":"https://github.com/owner/pack","version":"v2","path":"{}"}}]"#,
+            p.display()
+        ),
+    )?;
+    fs::write(
+        f.home().join("gh.json"),
+        fs::read(f.home().join("gh_v1.json"))?,
+    )?;
+    f.script(
+        "gh",
+        r#"#!/bin/sh
+case "$2" in
+  list) cat "$HOME/gh.json" ;;
+  update)
+    if [ "${GH_BUMP:-0}" = "1" ]; then
+      cp "$HOME/gh_v2.json" "$HOME/gh.json"
+    fi
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+    )?;
+    let same = f.mo(&[
+        "skill",
+        "upgrade",
+        "demo",
+        "--scope",
+        "user",
+        "--manager",
+        "gh-skill",
+    ])?;
+    assert_eq!(same.status.code(), Some(0), "{}", text(&same));
+    assert!(
+        text(&same).contains("= Not upgraded (unchanged)")
+            && text(&same).contains("1 skill(s) unchanged"),
+        "{}",
+        text(&same)
+    );
+
+    let bumped = Command::new(env!("CARGO_BIN_EXE_macops"))
+        .args([
+            "skill",
+            "upgrade",
+            "demo",
+            "--scope",
+            "user",
+            "--manager",
+            "gh-skill",
+        ])
+        .env("HOME", f.home())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", f.0.join("bin").display()),
+        )
+        .env("GH_BUMP", "1")
+        .output()?;
+    assert_eq!(bumped.status.code(), Some(0), "{}", text(&bumped));
+    assert!(
+        text(&bumped).contains("✓ Upgraded")
+            && text(&bumped).contains("Updated 1/1 skill(s): demo: v1 → v2"),
+        "{}",
+        text(&bumped)
+    );
+    Ok(())
+}
+
+#[test]
+fn s5_gh_skill_upgrade_verdicts_and_vercel_shared_root_readback() -> io::Result<()> {
+    run_s5_gh_skill_upgrade_case()?;
+    // Targeted Vercel upgrade via PTY reports shared-root readback for unchanged and updated.
+    for change in [false, true] {
+        let vf = Fixture::new()?;
+        vf.skill("demo")?;
+        vf.lock(r#"{"version":3,"skills":{"demo":{"source":"owner/pack"}}}"#)?;
+        let script = if change {
+            "#!/bin/sh\necho updated > \"$HOME/.agents/skills/demo/SKILL.md\"\nexit 0\n"
+        } else {
+            "#!/bin/sh\nexit 0\n"
+        };
+        vf.script("npx", script)?;
+        let py = r#"
+import fcntl, os, pty, select, subprocess, sys, termios, time
+mo, home, path = sys.argv[1:]
+m, s = pty.openpty()
+env = {"HOME": home, "PATH": path, "TERM": "xterm-256color", "NO_COLOR": "1"}
+p = subprocess.Popen([mo, "pack", "upgrade", "owner/pack", "--scope", "user", "--manager", "skills"], cwd=home, stdin=s, stdout=s, stderr=s, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0), env=env)
+os.close(s)
+buf, confirmed = bytearray(), False
+end = time.monotonic() + 8
+while time.monotonic() < end and p.poll() is None:
+    if select.select([m], [], [], 0.1)[0]:
+        try:
+            c = os.read(m, 4096)
+            if not c: break
+            buf.extend(c)
+        except OSError: break
+    if not confirmed and b"owner/pack" in buf and b"Enter confirm" in buf:
+        confirmed = True
+        os.write(m, b"\r")
+try:
+    rc = p.wait(timeout=3)
+finally:
+    if p.poll() is None: p.kill(); p.wait()
+    os.close(m)
+    sys.stdout.buffer.write(buf)
+assert confirmed
+sys.exit(rc)
+"#;
+        let path = format!("{}:/usr/bin:/bin", vf.0.join("bin").display());
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                py,
+                env!("CARGO_BIN_EXE_macops"),
+                vf.home().to_str().unwrap_or(""),
+                &path,
+            ])
+            .output()?;
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{body}");
+        assert!(
+            body.contains("selected shared root only"),
+            "missing shared root note:\n{body}"
+        );
+        if change {
+            assert!(
+                body.contains("✓ Upgraded") && body.contains("Updated 1/1 skill(s): demo"),
+                "{body}"
+            );
+        } else {
+            assert!(
+                body.contains("= Not upgraded (unchanged)")
+                    && body.contains("1 skill(s) unchanged"),
+                "{body}"
+            );
+        }
+    }
+    Ok(())
+}

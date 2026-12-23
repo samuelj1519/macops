@@ -1,12 +1,11 @@
 //! mise installation inventory and upgrade/uninstall execution for terminal agents.
 use super::{FileId, Res, Session, err, find_mise, reason, unverified, valid_version, verified};
 use crate::catalog::{self, BuiltinAgent, UserAgent};
-use crate::i18n::{self, t};
+use crate::i18n::{t, tf1, tf2};
 use crate::native_app::execution::Launch;
-use crate::terminal::operation::stop;
 use crate::{
     cli::ObjectArgs,
-    dispatch::{Operation, ReadbackOutcome},
+    dispatch::{ExecutionReport, Operation, ReadbackOutcome, stop_report},
     object::ObjectKey,
 };
 use std::collections::BTreeMap;
@@ -306,23 +305,195 @@ pub(crate) fn agent_inventory(
     }
     (inv, errs)
 }
+fn observe_agent_upgrade(before: &[Installed], after: &[Installed]) -> ReadbackOutcome {
+    if after.is_empty() {
+        return ReadbackOutcome::ConfirmedFailure {
+            exit_code: 5,
+            changed: true,
+            facts: t("mise_agents.obs.upgrade_missing").into(),
+        };
+    }
+    let sep = t("mise_agents.list_sep");
+    let before_vs: Vec<&str> = before.iter().map(|r| r.version.as_str()).collect();
+    let after_vs: Vec<&str> = after.iter().map(|r| r.version.as_str()).collect();
+    let cur = after_vs.join(sep);
+    if before_vs == after_vs {
+        return ReadbackOutcome::Verified {
+            changed: false,
+            facts: tf1("mise_agents.obs.unchanged", "versions", &cur),
+        };
+    }
+    let old = before_vs.join(sep);
+    let added: Vec<&str> = after_vs
+        .iter()
+        .copied()
+        .filter(|v| !before_vs.contains(v))
+        .collect();
+    let facts = if before_vs.len() == 1 && after_vs.len() == 1 {
+        tf2(
+            "mise_agents.obs.upgraded_replace",
+            "old",
+            before_vs[0],
+            "new",
+            after_vs[0],
+        )
+    } else if !added.is_empty() {
+        let added_s = added.join(sep);
+        tf2(
+            "mise_agents.obs.upgraded_added",
+            "added",
+            &added_s,
+            "current",
+            &cur,
+        )
+    } else {
+        tf2("mise_agents.obs.upgraded_changed", "old", &old, "new", &cur)
+    };
+    ReadbackOutcome::Verified {
+        changed: true,
+        facts,
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GlobalConfigState {
+    Declared(Vec<(String, Vec<String>)>),
+    Undeclared,
+    Unverified,
+}
+fn extract_tool_versions(val: &toml::Value) -> Option<Vec<String>> {
+    let clean = |s: &str| {
+        let trimmed = s.trim();
+        let bad = trimmed.is_empty()
+            || trimmed.chars().any(char::is_control)
+            || trimmed.contains("{{")
+            || trimmed.contains("{%");
+        (!bad).then(|| trimmed.to_owned())
+    };
+    let scalar = |v: &toml::Value| match v {
+        toml::Value::String(s) => clean(s),
+        toml::Value::Integer(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let one = |v: &toml::Value| match v {
+        toml::Value::Table(tbl) => tbl.get("version").and_then(scalar),
+        other => scalar(other),
+    };
+    match val {
+        toml::Value::Array(arr) => {
+            if arr.is_empty() {
+                return None;
+            }
+            arr.iter().map(one).collect()
+        }
+        other => one(other).map(|v| vec![v]),
+    }
+}
+fn parse_global_tool_requests(text: &str, tool_ids: &[&str]) -> GlobalConfigState {
+    let Ok(doc) = toml::from_str::<toml::Value>(text) else {
+        return GlobalConfigState::Unverified;
+    };
+    let Some(tools) = doc.get("tools").and_then(toml::Value::as_table) else {
+        return GlobalConfigState::Undeclared;
+    };
+    let mut entries = Vec::new();
+    for &tid in tool_ids {
+        if let Some(val) = tools.get(tid) {
+            let Some(vers) = extract_tool_versions(val) else {
+                return GlobalConfigState::Unverified;
+            };
+            entries.push((tid.to_owned(), vers));
+        }
+    }
+    if entries.is_empty() {
+        GlobalConfigState::Undeclared
+    } else {
+        GlobalConfigState::Declared(entries)
+    }
+}
+fn global_config_paths() -> Option<Vec<PathBuf>> {
+    if let Some(explicit) = super::ep("MISE_GLOBAL_CONFIG_FILE") {
+        return Some(vec![explicit]);
+    }
+    let dir = super::xdg_dir("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")?;
+    let mut paths = vec![dir.join("config.toml")];
+    let conf_d = dir.join("conf.d");
+    match crate::util::read_dir_checked(&conf_d) {
+        Ok(Some(entries)) => {
+            let mut dropins: Vec<PathBuf> = entries
+                .into_iter()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+                .collect();
+            dropins.sort();
+            paths.extend(dropins);
+        }
+        Ok(None) => {}
+        Err(_) => return None,
+    }
+    paths.push(dir.join("config.local.toml"));
+    Some(paths)
+}
+pub(crate) fn global_config_requests(tool_ids: &[&str]) -> GlobalConfigState {
+    let Some(paths) = global_config_paths() else {
+        return GlobalConfigState::Unverified;
+    };
+    let mut merged = BTreeMap::<String, Vec<String>>::new();
+    for path in paths {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return GlobalConfigState::Unverified,
+            Ok(_) => {}
+        }
+        let Ok(canon) = path.canonicalize() else {
+            return GlobalConfigState::Unverified;
+        };
+        let Ok(text) = crate::util::read_regular_limited(&canon, 1 << 20) else {
+            return GlobalConfigState::Unverified;
+        };
+        match parse_global_tool_requests(&text, tool_ids) {
+            GlobalConfigState::Declared(entries) => {
+                for (id, vers) in entries {
+                    merged.insert(id, vers);
+                }
+            }
+            GlobalConfigState::Undeclared => {}
+            GlobalConfigState::Unverified => return GlobalConfigState::Unverified,
+        }
+    }
+    let entries: Vec<_> = tool_ids
+        .iter()
+        .filter_map(|&id| merged.remove(id).map(|vs| (id.to_owned(), vs)))
+        .collect();
+    if entries.is_empty() {
+        GlobalConfigState::Undeclared
+    } else {
+        GlobalConfigState::Declared(entries)
+    }
+}
 pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Result<ExitCode> {
+    deliver_report(sel, action, preview).map(|r| r.exit_code)
+}
+pub(crate) fn deliver_report(
+    sel: &ObjectArgs,
+    action: Action,
+    preview: bool,
+) -> io::Result<ExecutionReport> {
     let Some(id) = sel.id.as_deref() else {
-        return stop(t("mise_agents.err.need_tool_id"));
+        return stop_report(t("mise_agents.err.need_tool_id"));
     };
     if sel.manager.as_deref() != Some("mise") || sel.scope.as_deref() != Some("global") {
-        return stop(t("mise_agents.err.need_manager_scope"));
+        return stop_report(t("mise_agents.err.need_manager_scope"));
     }
     let (spec, tool_id, dir, ver) = match action {
         Action::Upgrade { .. } => {
             let Some((spec, tool_id, dir)) = managed(id) else {
-                return stop(t("mise_agents.err.not_managed"));
+                return stop_report(t("mise_agents.err.not_managed"));
             };
             (spec, tool_id, dir, None)
         }
         Action::Uninstall => {
             let Some((spec, tool_id, dir, version)) = versioned(id) else {
-                return stop(t("mise_agents.err.uninstall_need_ver"));
+                return stop_report(t("mise_agents.err.uninstall_need_ver"));
             };
             (spec, tool_id, dir, Some(version))
         }
@@ -344,36 +515,50 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
     };
     let (s, bin, before) = match prep() {
         Ok(v) => v,
-        Err(e) => return crate::mise::report_error(e),
+        Err(e) => {
+            let code = crate::mise::report_error(e)?;
+            return Ok(ExecutionReport {
+                exit_code: code,
+                verified_changed: None,
+                banner: None,
+            });
+        }
     };
     let (vstr, mut args) = (
         vers(&before),
         vec!["--cd".into(), crate::util::disp(&s.neutral)],
     );
-    let (action_key, impact) = match action {
+    let (action_key, action_id, impact) = match action {
         Action::Uninstall => (
             "mise_agents.action.uninstall",
+            "Uninstall",
             t("mise_agents.impact.uninstall"),
         ),
         Action::Upgrade { bump: false } => (
             "mise_agents.action.upgrade",
+            "Upgrade",
             t("mise_agents.impact.upgrade"),
         ),
         Action::Upgrade { bump: true } => (
             "mise_agents.action.upgrade_bump",
+            "Upgrade (--bump)",
             t("mise_agents.impact.upgrade_bump"),
         ),
     };
-    let title = t(action_key);
     args.extend(action.args(id));
     let key = ObjectKey::new("mise", id, "global");
     let launch = s.global_launch();
-    let op = Operation::new(
-        (title, &key, impact),
+    let mut op = Operation::new(
+        (t(action_key), &key, impact),
         (&launch, &s.neutral, &args),
         (false, &["MISE_CEILING_PATHS"]),
     )
-    .with_action_id(i18n::t_en(action_key));
+    .with_action_id(action_id);
+    if matches!(action, Action::Upgrade { .. }) {
+        let hint =
+            matches!(action, Action::Upgrade { bump: false }).then_some("mise_agents.hint.bump");
+        op = op.with_upgrade(hint);
+    }
     let check = || {
         let ok = bin.still_mise()
             && scan_source(&s.data_dir, tool_id, dir, &spec.executable).is_ok_and(|a| a == before);
@@ -384,25 +569,176 @@ pub(crate) fn deliver(sel: &ObjectArgs, action: Action, preview: bool) -> io::Re
             Ok(v) => v,
             Err(e) => return ReadbackOutcome::Unverified(reason(&e)),
         };
-        let gone = ver.is_some_and(|v| !after.iter().any(|r| r.version == v));
-        if gone && let Some(v) = ver {
-            match crate::util::present(&s.data_dir.join("installs").join(dir).join(v)) {
-                Ok(true) => {
-                    return ReadbackOutcome::Unverified(
-                        t("mise_agents.err.target_unverified").into(),
-                    );
-                }
-                Ok(false) => {}
-                Err(e) => return ReadbackOutcome::Unverified(e),
-            }
+        if matches!(action, Action::Upgrade { .. }) {
+            return observe_agent_upgrade(&before, &after);
         }
-        let cur = vers(&after);
-        let chg = ver.map_or_else(|| cur != vstr, |_| gone);
-        let disp = [cur.as_str(), t("mise_agents.none")][usize::from(cur.is_empty())].into();
-        ReadbackOutcome::Verified {
-            changed: chg,
-            facts: disp,
-        }
+        observe_agent_uninstall(&s.data_dir, dir, ver, &vstr, &after)
     };
-    op.exec_outcome(preview, check, read)
+    op.exec_report(preview, check, read)
+}
+fn observe_agent_uninstall(
+    data_dir: &Path,
+    dir: &str,
+    ver: Option<&str>,
+    vstr: &str,
+    after: &[Installed],
+) -> ReadbackOutcome {
+    let gone = ver.is_some_and(|v| !after.iter().any(|r| r.version == v));
+    if gone && let Some(v) = ver {
+        match crate::util::present(&data_dir.join("installs").join(dir).join(v)) {
+            Ok(true) => {
+                return ReadbackOutcome::Unverified(t("mise_agents.err.target_unverified").into());
+            }
+            Ok(false) => {}
+            Err(e) => return ReadbackOutcome::Unverified(e),
+        }
+    }
+    let cur = after
+        .iter()
+        .map(|r| r.version.as_str())
+        .collect::<Vec<_>>()
+        .join(t("mise_agents.list_sep"));
+    let chg = ver.map_or_else(|| cur != vstr, |_| gone);
+    let disp = [cur.as_str(), t("mise_agents.none")][usize::from(cur.is_empty())].into();
+    ReadbackOutcome::Verified {
+        changed: chg,
+        facts: disp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_installed(ver: &str) -> Installed {
+        Installed {
+            tool_id: "aqua:openai/codex".into(),
+            version: ver.into(),
+            program: Program {
+                path: PathBuf::from(format!("/fixture/{ver}/codex")),
+                sig: (1, 1),
+            },
+        }
+    }
+
+    #[test]
+    fn observe_agent_upgrade_reports_all_transitions() {
+        let v1 = [make_installed("0.20.0")];
+        let v2 = [make_installed("0.21.0")];
+        let both = [make_installed("0.20.0"), make_installed("0.21.0")];
+
+        let same = observe_agent_upgrade(&v1, &v1);
+        assert_eq!(
+            same,
+            ReadbackOutcome::Verified {
+                changed: false,
+                facts: "Still at 0.20.0".into()
+            }
+        );
+
+        let replaced = observe_agent_upgrade(&v1, &v2);
+        assert_eq!(
+            replaced,
+            ReadbackOutcome::Verified {
+                changed: true,
+                facts: "Version changed 0.20.0 → 0.21.0".into()
+            }
+        );
+
+        let added = observe_agent_upgrade(&v1, &both);
+        assert_eq!(
+            added,
+            ReadbackOutcome::Verified {
+                changed: true,
+                facts: "Added 0.21.0 (installed: 0.20.0, 0.21.0)".into()
+            }
+        );
+
+        let gone = observe_agent_upgrade(&v1, &[]);
+        assert!(matches!(
+            gone,
+            ReadbackOutcome::ConfirmedFailure {
+                exit_code: 5,
+                changed: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_global_tool_requests_handles_all_toml_forms_and_edge_cases() {
+        let toml = r#"
+[tools]
+"aqua:openai/codex" = "0.20.0"
+"npm:foo" = ["1.0.0", { version = "2.0.0" }]
+"http:kimi" = { version = "latest" }
+"#;
+        assert_eq!(
+            parse_global_tool_requests(toml, &["aqua:openai/codex"]),
+            GlobalConfigState::Declared(vec![("aqua:openai/codex".into(), vec!["0.20.0".into()])])
+        );
+        assert_eq!(
+            parse_global_tool_requests(toml, &["npm:foo", "http:kimi"]),
+            GlobalConfigState::Declared(vec![
+                ("npm:foo".into(), vec!["1.0.0".into(), "2.0.0".into()]),
+                ("http:kimi".into(), vec!["latest".into()]),
+            ])
+        );
+        assert_eq!(
+            parse_global_tool_requests(toml, &["aqua:missing/tool"]),
+            GlobalConfigState::Undeclared
+        );
+        assert_eq!(
+            parse_global_tool_requests("[settings]\nfoo = 1\n", &["aqua:openai/codex"]),
+            GlobalConfigState::Undeclared
+        );
+        assert_eq!(
+            parse_global_tool_requests(
+                "[tools]\n\"aqua:openai/codex\" = \"{{ env.V }}\"\n",
+                &["aqua:openai/codex"]
+            ),
+            GlobalConfigState::Unverified
+        );
+        assert_eq!(
+            parse_global_tool_requests("not = [valid toml", &["aqua:openai/codex"]),
+            GlobalConfigState::Unverified
+        );
+        assert_eq!(
+            parse_global_tool_requests(
+                "[tools]\n\"aqua:openai/codex\" = []\n",
+                &["aqua:openai/codex"]
+            ),
+            GlobalConfigState::Unverified
+        );
+        // Real-world global config with hooks, env _.path/_.file templates, and tasks must still resolve static tools.
+        let rich = r#"
+[hooks]
+enter = "echo hi"
+
+[env]
+_.file = ".env"
+_.path = ["{{ env.HOME }}/bin"]
+
+[tasks.demo]
+run = "echo {{ arg(name='x') }}"
+
+[tools]
+"aqua:openai/codex" = "0.20.0"
+"http:other" = "{{ env.V }}"
+node = 22
+python = { version = 3 }
+"#;
+        assert_eq!(
+            parse_global_tool_requests(rich, &["aqua:openai/codex", "node", "python"]),
+            GlobalConfigState::Declared(vec![
+                ("aqua:openai/codex".into(), vec!["0.20.0".into()]),
+                ("node".into(), vec!["22".into()]),
+                ("python".into(), vec!["3".into()]),
+            ])
+        );
+        assert_eq!(
+            parse_global_tool_requests(rich, &["http:other"]),
+            GlobalConfigState::Unverified
+        );
+    }
 }

@@ -2,7 +2,10 @@
 use crate::i18n::{self, t, tf, tf1};
 use crate::native_app::execution::Launch;
 use crate::terminal::operation::stop_code;
-use crate::terminal::{self, operation as op, presentation::PanelLine};
+use crate::terminal::{
+    self, operation as op,
+    presentation::{PanelLine, Tone},
+};
 use crate::{mise, object::ObjectKey, output::sanitize, util};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -19,6 +22,34 @@ pub(crate) enum ProjectContext {
     OutsideRepo,
     Verified(Box<Worktree>, Identity),
     Unverified(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionKind {
+    Other,
+    Upgrade {
+        unchanged_hint: Option<&'static str>,
+    },
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutionReport {
+    pub(crate) exit_code: ExitCode,
+    pub(crate) verified_changed: Option<bool>,
+    pub(crate) banner: Option<String>,
+}
+impl ExecutionReport {
+    fn failed(exit_code: ExitCode) -> Self {
+        Self {
+            exit_code,
+            verified_changed: None,
+            banner: None,
+        }
+    }
+}
+pub(crate) fn banner_line(banner: &str) -> String {
+    tf1("op.last_action", "summary", banner)
+}
+pub(crate) fn stop_report(reason: &str) -> io::Result<ExecutionReport> {
+    op::stop(reason).map(ExecutionReport::failed)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReadbackOutcome {
@@ -275,6 +306,7 @@ pub(crate) fn print(line: &str) -> io::Result<()> {
 pub(crate) struct Operation<'a> {
     pub(crate) action: &'a str,
     pub(crate) action_id: &'a str,
+    pub(crate) kind: ActionKind,
     pub(crate) key: &'a ObjectKey,
     pub(crate) launch: &'a Launch,
     pub(crate) cwd: &'a Path,
@@ -292,6 +324,7 @@ impl<'a> Operation<'a> {
         Self {
             action,
             action_id: action,
+            kind: ActionKind::Other,
             key,
             launch,
             cwd,
@@ -303,6 +336,10 @@ impl<'a> Operation<'a> {
     }
     pub(crate) fn with_action_id(mut self, id: &'a str) -> Self {
         self.action_id = id;
+        self
+    }
+    pub(crate) fn with_upgrade(mut self, unchanged_hint: Option<&'static str>) -> Self {
+        self.kind = ActionKind::Upgrade { unchanged_hint };
         self
     }
     #[cfg(test)]
@@ -324,7 +361,15 @@ impl<'a> Operation<'a> {
         ok: impl FnOnce() -> Res,
         rd: impl Fn() -> ReadbackOutcome,
     ) -> io::Result<ExitCode> {
-        self.run_plan_outcome(p, ok, Some(&rd)).map(|o| o.0)
+        self.exec_report(p, ok, rd).map(|r| r.exit_code)
+    }
+    pub(crate) fn exec_report(
+        &self,
+        p: bool,
+        ok: impl FnOnce() -> Res,
+        rd: impl Fn() -> ReadbackOutcome,
+    ) -> io::Result<ExecutionReport> {
+        self.run_plan_report(p, ok, Some(&rd))
     }
     #[cfg(test)]
     pub(crate) fn run(
@@ -379,14 +424,28 @@ impl<'a> Operation<'a> {
         ok: impl FnOnce() -> Res,
         rd: Option<ReadFn<'_>>,
     ) -> Out {
+        self.run_plan_report(p, ok, rd)
+            .map(|r| (r.exit_code, r.verified_changed))
+    }
+    pub(crate) fn run_plan_report(
+        &self,
+        p: bool,
+        ok: impl FnOnce() -> Res,
+        rd: Option<ReadFn<'_>>,
+    ) -> io::Result<ExecutionReport> {
         use ExitCode as Ec;
         let preview = crate::cli::preview_only(p);
         show_preview(self, preview)?;
         if preview {
-            return Ok((Ec::SUCCESS, None));
+            return Ok(ExecutionReport {
+                exit_code: Ec::SUCCESS,
+                verified_changed: None,
+                banner: None,
+            });
         }
         if let Err(r) = ok() {
-            return stop_code(4, &tf1("dispatch.stop_reason", "reason", &r)).map(|c| (c, None));
+            return stop_code(4, &tf1("dispatch.stop_reason", "reason", &r))
+                .map(ExecutionReport::failed);
         }
         op::native(self.key.manager.as_str())?;
         let mut child = Command::new(&self.launch.program);
@@ -406,22 +465,42 @@ impl<'a> Operation<'a> {
                 child.env_remove(n);
             }
         }
-        let (code, ok) = match terminal::handoff(&mut child) {
-            Ok(st) => {
-                op::status(st)?;
-                (util::exit_code(st), st.success())
-            }
+        let st = match terminal::handoff(&mut child) {
+            Ok(st) => st,
             Err(terminal::HandoffError::Wait(e)) => {
                 let m = tf1("dispatch.handoff_wait_unknown", "err", &e.to_string());
                 op::unknown(io::stderr(), &m)?;
-                (Ec::from(6), false)
+                return match rd {
+                    None => Ok(ExecutionReport::failed(Ec::from(6))),
+                    Some(r) => {
+                        let rep = readback_with_banner("", self.key, Ec::from(6), false, r)?;
+                        Ok(ExecutionReport {
+                            exit_code: rep.exit_code,
+                            verified_changed: rep.verified_changed,
+                            banner: None,
+                        })
+                    }
+                };
             }
             Err(terminal::HandoffError::Start(e)) => {
                 let m = tf1("dispatch.handoff_start_failed", "err", &e.to_string());
-                return stop_code(6, &m).map(|c| (c, None));
+                return stop_code(6, &m).map(ExecutionReport::failed);
             }
         };
-        rd.map_or(Ok((code, None)), |r| readback(self.key, code, ok, r))
+        let (code, ok) = (util::exit_code(st), st.success());
+        match self.kind {
+            ActionKind::Other => {
+                op::status(st)?;
+                match rd {
+                    None => Ok(ExecutionReport::failed(code)),
+                    Some(r) => readback_with_banner(self.action, self.key, code, ok, r),
+                }
+            }
+            ActionKind::Upgrade { unchanged_hint } => match rd {
+                None => render_native_upgrade_verdict(self.key, st, code, ok),
+                Some(r) => render_upgrade_verdict(self.key, st, code, ok, unchanged_hint, r),
+            },
+        }
     }
 }
 fn show_preview(plan: &Operation<'_>, preview_only: bool) -> io::Result<()> {
@@ -491,65 +570,344 @@ fn show_preview(plan: &Operation<'_>, preview_only: bool) -> io::Result<()> {
     let note = [PanelLine::Note(plan.impact.into())];
     op::preview(&head, &fields, &cmd, &note, text)
 }
-fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out {
+fn format_readback_ok(key: &ObjectKey, changed: bool, facts: &str) -> String {
+    let st = i18n::pick(
+        changed,
+        "dispatch.readback_unchanged",
+        "dispatch.readback_changed",
+    );
+    let vs = [
+        ("id", key.id.as_str()),
+        ("scope", &key.scope),
+        ("state", st),
+        ("facts", facts),
+    ];
+    tf("dispatch.readback_ok", &vs)
+}
+fn evaluate_readback(key: &ObjectKey, read: ReadFn<'_>) -> io::Result<ReadbackOutcome> {
     for attempt in 0..2 {
-        match read() {
-            ReadbackOutcome::Verified { changed, facts } => {
-                let st = i18n::pick(
-                    changed,
-                    "dispatch.readback_unchanged",
-                    "dispatch.readback_changed",
-                );
-                let vs = [
-                    ("id", key.id.as_str()),
-                    ("scope", &key.scope),
-                    ("state", st),
-                    ("facts", &facts),
-                ];
-                let raw = tf("dispatch.readback_ok", &vs);
-                (if ok && changed { op::changed } else { op::fact })(&sanitize(&raw, false))?;
-                return Ok((code, Some(ok && changed)));
-            }
-            ReadbackOutcome::ConfirmedFailure {
-                exit_code,
-                changed,
-                facts,
-            } => {
-                if exit_code == 5 {
-                    let vs = [
-                        ("id", key.id.as_str()),
-                        ("scope", &key.scope),
-                        ("err", &facts),
-                    ];
-                    op::warning(&sanitize(&tf("dispatch.readback_unverified", &vs), false))?;
-                } else {
-                    let st = i18n::pick(
-                        changed,
-                        "dispatch.readback_unchanged",
-                        "dispatch.readback_changed",
-                    );
-                    let vs = [
-                        ("id", key.id.as_str()),
-                        ("scope", &key.scope),
-                        ("state", st),
-                        ("facts", &facts),
-                    ];
-                    op::fact(&sanitize(&tf("dispatch.readback_ok", &vs), false))?;
-                }
-                let final_code = if ok { ExitCode::from(exit_code) } else { code };
-                return Ok((final_code, Some(false)));
+        let outcome = read();
+        match &outcome {
+            ReadbackOutcome::Verified { .. } | ReadbackOutcome::ConfirmedFailure { .. } => {
+                return Ok(outcome);
             }
             ReadbackOutcome::Unverified(r) => {
-                let vs = [("id", key.id.as_str()), ("scope", &key.scope), ("err", &r)];
+                let vs = [("id", key.id.as_str()), ("scope", &key.scope), ("err", r)];
                 op::warning(&sanitize(&tf("dispatch.readback_unverified", &vs), false))?;
                 if attempt == 0 {
                     op::pending(t("dispatch.readback_retry"))?;
+                } else {
+                    return Ok(outcome);
                 }
             }
         }
     }
-    let final_code = if ok { ExitCode::from(5) } else { code };
-    Ok((final_code, None))
+    unreachable!("readback loop always returns on attempt 1")
+}
+fn readback_with_banner(
+    action: &str,
+    key: &ObjectKey,
+    code: ExitCode,
+    ok: bool,
+    read: ReadFn<'_>,
+) -> io::Result<ExecutionReport> {
+    match evaluate_readback(key, read)? {
+        ReadbackOutcome::Verified { changed, facts } => {
+            let raw = format_readback_ok(key, changed, &facts);
+            (if ok && changed { op::changed } else { op::fact })(&sanitize(&raw, false))?;
+            let banner = (ok && changed).then(|| {
+                let vs = [
+                    ("action", action),
+                    ("id", key.id.as_str()),
+                    ("facts", &facts),
+                ];
+                tf("dispatch.verdict_action_done", &vs)
+            });
+            Ok(ExecutionReport {
+                exit_code: code,
+                verified_changed: Some(ok && changed),
+                banner,
+            })
+        }
+        ReadbackOutcome::ConfirmedFailure {
+            exit_code,
+            changed,
+            facts,
+        } => {
+            if exit_code == 5 {
+                let vs = [
+                    ("id", key.id.as_str()),
+                    ("scope", &key.scope),
+                    ("err", &facts),
+                ];
+                op::warning(&sanitize(&tf("dispatch.readback_unverified", &vs), false))?;
+            } else {
+                let raw = format_readback_ok(key, changed, &facts);
+                op::fact(&sanitize(&raw, false))?;
+            }
+            let final_code = if ok { ExitCode::from(exit_code) } else { code };
+            Ok(ExecutionReport {
+                exit_code: final_code,
+                verified_changed: Some(false),
+                banner: None,
+            })
+        }
+        ReadbackOutcome::Unverified(_) => Ok(ExecutionReport {
+            exit_code: if ok { ExitCode::from(5) } else { code },
+            verified_changed: None,
+            banner: None,
+        }),
+    }
+}
+#[cfg(test)]
+fn readback(key: &ObjectKey, code: ExitCode, ok: bool, read: ReadFn<'_>) -> Out {
+    readback_with_banner("", key, code, ok, read).map(|r| (r.exit_code, r.verified_changed))
+}
+struct UpgradeVerdict {
+    exit_code: u8,
+    verified_changed: Option<bool>,
+    tone: Tone,
+    headline: String,
+    notes: Vec<(Tone, String)>,
+    readback_line: Option<String>,
+    warn_unverified: Option<String>,
+}
+fn exit_code_num(st: std::process::ExitStatus) -> u8 {
+    use std::os::unix::process::ExitStatusExt as _;
+    st.code()
+        .or_else(|| st.signal().map(|s| 128 + s))
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(1)
+}
+fn confirmed_failure_lines(
+    key: &ObjectKey,
+    exit_code: u8,
+    changed: bool,
+    facts: &str,
+) -> (Option<String>, Option<String>) {
+    if exit_code == 5 {
+        let vs = [
+            ("id", key.id.as_str()),
+            ("scope", &key.scope),
+            ("err", facts),
+        ];
+        (None, Some(tf("dispatch.readback_unverified", &vs)))
+    } else {
+        (Some(format_readback_ok(key, changed, facts)), None)
+    }
+}
+fn classify_failed_upgrade(
+    key: &ObjectKey,
+    native_code: u8,
+    interrupted: bool,
+    outcome: &ReadbackOutcome,
+) -> UpgradeVerdict {
+    let code_s = native_code.to_string();
+    let (tone, headline_key) = if interrupted {
+        (Tone::Warning, "dispatch.verdict_upgrade_interrupted")
+    } else {
+        (Tone::Error, "dispatch.verdict_upgrade_failed")
+    };
+    let headline = tf(headline_key, &[("code", code_s.as_str()), ("id", &key.id)]);
+    let note_for = |changed: bool, facts: &str| {
+        if changed {
+            (
+                Tone::Warning,
+                tf1("dispatch.post_fail_changed", "facts", facts),
+            )
+        } else {
+            (
+                Tone::Muted,
+                tf1("dispatch.post_fail_unchanged", "facts", facts),
+            )
+        }
+    };
+    let (verified_changed, notes, readback_line, warn_unverified) = match outcome {
+        ReadbackOutcome::Verified { changed, facts } => (
+            Some(false),
+            vec![note_for(*changed, facts)],
+            Some(format_readback_ok(key, *changed, facts)),
+            None,
+        ),
+        ReadbackOutcome::ConfirmedFailure {
+            exit_code,
+            changed,
+            facts,
+        } => {
+            let (rb, warn) = confirmed_failure_lines(key, *exit_code, *changed, facts);
+            (Some(false), vec![note_for(*changed, facts)], rb, warn)
+        }
+        ReadbackOutcome::Unverified(_) => (
+            None,
+            vec![(Tone::Warning, t("dispatch.post_fail_unverified").to_owned())],
+            None,
+            None,
+        ),
+    };
+    UpgradeVerdict {
+        exit_code: native_code,
+        verified_changed,
+        tone,
+        headline,
+        notes,
+        readback_line,
+        warn_unverified,
+    }
+}
+fn classify_upgrade_outcome(
+    key: &ObjectKey,
+    native_code: u8,
+    interrupted: bool,
+    unchanged_hint: Option<&'static str>,
+    outcome: &ReadbackOutcome,
+) -> UpgradeVerdict {
+    if native_code != 0 {
+        return classify_failed_upgrade(key, native_code, interrupted, outcome);
+    }
+    match outcome {
+        ReadbackOutcome::Verified {
+            changed: true,
+            facts,
+        } => UpgradeVerdict {
+            exit_code: 0,
+            verified_changed: Some(true),
+            tone: Tone::Success,
+            headline: tf(
+                "dispatch.verdict_upgraded",
+                &[("id", key.id.as_str()), ("facts", facts)],
+            ),
+            notes: Vec::new(),
+            readback_line: Some(format_readback_ok(key, true, facts)),
+            warn_unverified: None,
+        },
+        ReadbackOutcome::Verified {
+            changed: false,
+            facts,
+        } => {
+            let mut notes = vec![(Tone::Muted, t("dispatch.hint_upgrade_unchanged").to_owned())];
+            notes.extend(unchanged_hint.map(|k| (Tone::Warning, t(k).to_owned())));
+            UpgradeVerdict {
+                exit_code: 0,
+                verified_changed: Some(false),
+                tone: Tone::Active,
+                headline: tf(
+                    "dispatch.verdict_upgrade_unchanged",
+                    &[("id", key.id.as_str()), ("facts", facts)],
+                ),
+                notes,
+                readback_line: Some(format_readback_ok(key, false, facts)),
+                warn_unverified: None,
+            }
+        }
+        ReadbackOutcome::ConfirmedFailure {
+            exit_code,
+            changed,
+            facts,
+        } => {
+            let ec_s = exit_code.to_string();
+            let (readback_line, warn_unverified) =
+                confirmed_failure_lines(key, *exit_code, *changed, facts);
+            UpgradeVerdict {
+                exit_code: *exit_code,
+                verified_changed: Some(false),
+                tone: Tone::Error,
+                headline: tf(
+                    "dispatch.verdict_upgrade_anomaly",
+                    &[
+                        ("code", ec_s.as_str()),
+                        ("id", key.id.as_str()),
+                        ("facts", facts),
+                    ],
+                ),
+                notes: Vec::new(),
+                readback_line,
+                warn_unverified,
+            }
+        }
+        ReadbackOutcome::Unverified(_) => UpgradeVerdict {
+            exit_code: 5,
+            verified_changed: None,
+            tone: Tone::Warning,
+            headline: tf1("dispatch.verdict_upgrade_unverified", "id", &key.id),
+            notes: Vec::new(),
+            readback_line: None,
+            warn_unverified: None,
+        },
+    }
+}
+fn render_native_upgrade_verdict(
+    key: &ObjectKey,
+    st: std::process::ExitStatus,
+    code: ExitCode,
+    ok: bool,
+) -> io::Result<ExecutionReport> {
+    let code_s = exit_code_num(st).to_string();
+    let (tone, headline) = if ok {
+        (
+            Tone::Success,
+            tf1("dispatch.verdict_native_done", "id", &key.id),
+        )
+    } else if util::interrupted(st) {
+        (
+            Tone::Warning,
+            tf(
+                "dispatch.verdict_upgrade_interrupted",
+                &[("code", code_s.as_str()), ("id", key.id.as_str())],
+            ),
+        )
+    } else {
+        (
+            Tone::Error,
+            tf(
+                "dispatch.verdict_upgrade_failed",
+                &[("code", code_s.as_str()), ("id", key.id.as_str())],
+            ),
+        )
+    };
+    op::verdict_result(tone, &headline, st, &[], None)?;
+    Ok(ExecutionReport {
+        exit_code: code,
+        verified_changed: None,
+        banner: Some(headline),
+    })
+}
+fn render_upgrade_verdict(
+    key: &ObjectKey,
+    st: std::process::ExitStatus,
+    code: ExitCode,
+    ok: bool,
+    unchanged_hint: Option<&'static str>,
+    read: ReadFn<'_>,
+) -> io::Result<ExecutionReport> {
+    let outcome = evaluate_readback(key, read)?;
+    let native_num = if ok { 0 } else { exit_code_num(st) };
+    let v = classify_upgrade_outcome(
+        key,
+        native_num,
+        util::interrupted(st),
+        unchanged_hint,
+        &outcome,
+    );
+    if let Some(warn) = &v.warn_unverified {
+        op::warning(&sanitize(warn, false))?;
+    }
+    op::verdict_result(
+        v.tone,
+        &v.headline,
+        st,
+        &v.notes,
+        v.readback_line.as_deref(),
+    )?;
+    let final_code = if ok {
+        ExitCode::from(v.exit_code)
+    } else {
+        code
+    };
+    Ok(ExecutionReport {
+        exit_code: final_code,
+        verified_changed: v.verified_changed,
+        banner: Some(v.headline),
+    })
 }
 #[cfg(test)]
 mod tests;
